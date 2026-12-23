@@ -9,12 +9,12 @@ is, which matters for figures and presentations.
 Quick start
 -----------
 >>> import dodo
->>> models = dodo.rebuild("AF-P04637-F1-model_v6.pdb")   # doctest: +SKIP
->>> dodo.write_pdb(models, "p53_dodo.pdb")               # doctest: +SKIP
+>>> report = dodo.rebuild("AF-P04637-F1-model_v6.pdb")   # doctest: +SKIP
+>>> dodo.write_pdb(report.models, "p53_dodo.pdb")        # doctest: +SKIP
 
 Or from a sequence alone:
 
->>> models = dodo.build_from_sequence("MEEPQSDPSV...")   # doctest: +SKIP
+>>> report = dodo.build_from_sequence("MEEPQSDPSV...")   # doctest: +SKIP
 
 Importing is cheap
 ------------------
@@ -58,6 +58,10 @@ _LAZY_ATTRS: dict[str, str] = {
     "read_pdb": "dodo.io",
     "read_cif": "dodo.io",
     "write_pdb": "dodo.io",
+    "write_structure": "dodo.io",
+    "read_ensemble": "dodo.io",
+    "read_xtc": "dodo.io",
+    "write_xtc": "dodo.io",
     "fetch_alphafold": "dodo.io",
     "fetch_pdb": "dodo.io",
     "resolve_uniprot_accession": "dodo.io",
@@ -83,6 +87,9 @@ _LAZY_ATTRS: dict[str, str] = {
     "rebuild": "dodo.construct",
     "build_from_sequence": "dodo.construct",
     "RebuildReport": "dodo.construct",
+    # Backbones for alpha-carbon-only models and trajectories: the backbone step on its own.
+    "rebuild_backbone": "dodo.construct",
+    "CATraceReport": "dodo.construct",
 }
 
 # Every public subpackage. geometry, validate and engines were missing, which made
@@ -117,6 +124,7 @@ if TYPE_CHECKING:
     )
     from .construct import (
         Assembly,
+        CATraceReport,
         RebuildReport,
         RigidUnit,
         albatross_available,
@@ -124,6 +132,7 @@ if TYPE_CHECKING:
         find_rigid_units,
         predict_end_to_end,
         rebuild,
+        rebuild_backbone,
         reposition_folded_domains,
         target_dimensions,
         units_from_spec,
@@ -140,10 +149,14 @@ if TYPE_CHECKING:
         fetch_alphafold,
         fetch_pdb,
         read_cif,
+        read_ensemble,
         read_pdb,
         read_structure,
+        read_xtc,
         resolve_uniprot_accession,
         write_pdb,
+        write_structure,
+        write_xtc,
     )
     from .regions import (
         RegionAssignment,

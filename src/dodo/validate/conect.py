@@ -44,14 +44,22 @@ from typing import Final, Literal
 
 import numpy as np
 
+from .. import io as structure_io
 from ..constants import (
     BACKBONE_ATOMS,
     C_N_PEPTIDE_BOND_LENGTH,
     CA_CA_BOND_LENGTH,
     THREE_TO_ONE,
 )
-from ..exceptions import EmptyStructureError, MalformedRecordError, StructureFileError
+from ..exceptions import (
+    EmptyStructureError,
+    MalformedRecordError,
+    StructureFileError,
+    UnsupportedFormatError,
+)
 from ..io.pdb import decode_hybrid36
+from ._common import checked_limit, limited
+from .clashes import DISULFIDE_MAX_DISTANCE
 
 __all__ = [
     "MAX_BOND_LENGTH",
@@ -59,6 +67,7 @@ __all__ = [
     "ConectReport",
     "ConectViolation",
     "ConectViolationKind",
+    "read_pdb_lines",
     "validate_conect_file",
     "validate_conect_lines",
 ]
@@ -357,6 +366,12 @@ def _parse(lines: Iterable[str]) -> _ParsedFile:
             inside_model = True
 
         elif record == "ENDMDL":
+            # ENDMDL closes the frame whether or not a MODEL record opened it. Frames written
+            # with a bare ENDMDL between them and no MODEL records -- which DODO's own reader
+            # counts as separate models -- used to be poured into one frame here, so every
+            # serial looked duplicated and the bonds were reported as ambiguous instead of
+            # being measured in each frame.
+            current = None
             break_pending = True
             inside_model = False
 
@@ -366,6 +381,13 @@ def _parse(lines: Iterable[str]) -> _ParsedFile:
                 parsed.n_records_inside_models += 1
             _parse_conect(line, line_number, parsed)
 
+    # A frame opened by a coordinate record rather than by a MODEL record has no number of its
+    # own. With one frame that is "the file"; with several they are numbered by position, the
+    # way the reader numbers models, so a finding can say which frame it is about.
+    if len(parsed.frames) > 1:
+        for position, frame in enumerate(parsed.frames, start=1):
+            if frame.model_num is None:
+                frame.model_num = position
     return parsed
 
 
@@ -602,7 +624,7 @@ class ConectReport:
             parts.append(f"{len(self.violations)} violation(s): {detail}")
         return "; ".join(parts)
 
-    def describe(self, max_violations: int = 10) -> str:
+    def describe(self, max_violations: int | None = 10) -> str:
         """Full multi-line description: the summary, the notes, then the violations.
 
         Parameters
@@ -610,13 +632,15 @@ class ConectReport:
         max_violations
             Truncate the violation list after this many, with a count of the remainder.
             A file with no CONECT records at all produces one violation per bond, and an
-            unreadable message is no better than no message.
+            unreadable message is no better than no message. ``None`` lists them all; a
+            negative number is rejected.
         """
+        limit = checked_limit("max_violations", max_violations)
         lines = [self.summary()]
         lines.extend(f"  note: {note}" for note in self.notes)
-        for violation in self.violations[:max_violations]:
+        shown, remaining = limited(self.violations, limit)
+        for violation in shown:
             lines.append(f"  - {violation.message}")
-        remaining = len(self.violations) - max_violations
         if remaining > 0:
             lines.append(f"  - ... and {remaining} more violation(s)")
         return "\n".join(lines)
@@ -1141,17 +1165,32 @@ def validate_conect_lines(
         notes.append(
             f"{len(non_reciprocal)} of {len(undirected)} bond(s) are recorded from only "
             f"one of their two atoms. That is how DODO's writer emits every bond, so it "
-            f"is not reported; pass require_reciprocal=True to check a file from another "
-            f"writer."
+            f"is not reported. (To have each one reported, for a file from another writer, "
+            f"call validate_conect_file(path, require_reciprocal=True) from Python.)"
         )
 
     usable = _check_serials(frames, directed, violations)
     bonds = sorted(pair for pair in undirected if pair[0] in usable and pair[1] in usable)
+    longest, shortest, longest_frame, shortest_frame = _measure(frames, bonds)
 
-    for low_serial, high_serial in bonds:
+    n_interchain_disulfides = 0
+    for position, (low_serial, high_serial) in enumerate(bonds):
         left = reference.atoms[reference.by_serial[low_serial]]
         right = reference.atoms[reference.by_serial[high_serial]]
         if left.chain_id == right.chain_id:
+            continue
+        # A disulfide is the one bond that genuinely crosses chains in a protein -- the heavy
+        # and light chain of every antibody, the A and B chain of insulin -- and depositions
+        # record it in CONECT. The clash validator already treats two SG atoms within
+        # DISULFIDE_MAX_DISTANCE as bonded; calling the same pair a violation here made the
+        # two checks contradict each other about one bond. Same rule, same constant, and it
+        # has to hold in every frame.
+        if (
+            left.name == "SG"
+            and right.name == "SG"
+            and float(longest[position]) <= DISULFIDE_MAX_DISTANCE
+        ):
+            n_interchain_disulfides += 1
             continue
         line_number = directed.get(
             (low_serial, high_serial), directed.get((high_serial, low_serial), [0])
@@ -1171,13 +1210,20 @@ def validate_conect_lines(
                     f"(serial {low_serial}, chain {left.chain_id or '?'}) to "
                     f"{right.identity} (serial {high_serial}, chain "
                     f"{right.chain_id or '?'}), which are in different chains. DODO never "
-                    f"emits a bond across a chain break; if this file came from elsewhere "
-                    f"it may be a genuine inter-chain link such as a disulfide."
+                    f"emits a bond across a chain break. An inter-chain disulfide -- two SG "
+                    f"atoms within {DISULFIDE_MAX_DISTANCE:.2f} A -- is accepted, and this is "
+                    f"not one; if the file came from elsewhere it may be another kind of "
+                    f"genuine inter-chain link."
                 ),
             )
         )
+    if n_interchain_disulfides:
+        notes.append(
+            f"{n_interchain_disulfides} declared bond(s) cross chains between two SG atoms "
+            f"within {DISULFIDE_MAX_DISTANCE:.2f} A. Those are disulfide bridges, which the "
+            f"clash check treats as bonds too, so they are not reported."
+        )
 
-    longest, shortest, longest_frame, shortest_frame = _measure(frames, bonds)
     for index in np.flatnonzero(longest > max_bond_length):
         position = int(index)
         low_serial, high_serial = bonds[position]
@@ -1260,9 +1306,11 @@ def validate_conect_lines(
         notes.append(
             f"{len(missing)} backbone bond(s) implied by the coordinates have no CONECT "
             f"record, but this file declares no polymer backbone connectivity at all -- "
-            f"it is conect=False output, or a deposition, which never lists backbone "
-            f"bonds. They are counted in the completeness fraction and not reported. "
-            f"Pass require_backbone_conect=True to report them."
+            f"it was written without CONECT records (--no-conect, or conect=False from "
+            f"Python), or it is a deposition, which never lists backbone bonds. They are "
+            f"counted in the completeness fraction and not reported. (To have each one "
+            f"reported, call validate_conect_file(path, require_backbone_conect=True) from "
+            f"Python.)"
         )
     if enforce:
         for low_serial, high_serial, why, separation in missing:
@@ -1309,8 +1357,8 @@ def validate_conect_lines(
         )
     if parsed.n_conect_lines == 0:
         notes.append(
-            "This file has no CONECT records. That is valid output "
-            "(write_pdb(conect=False)), but a CA-only region in it will render as "
+            "This file has no CONECT records. That is valid output (--no-conect, or "
+            "conect=False from Python), but a CA-only region in it will render as "
             "disconnected dots, because a 3.81 A CA-CA bond is past the automatic "
             "bond-detection cutoff in VMD and PyMOL."
         )
@@ -1330,6 +1378,47 @@ def validate_conect_lines(
     )
 
 
+# ---------------------------------------------------------------------------
+# Reading a file the way the structure readers do
+#
+# CONECT is validated from the text of a file, so this module has to open files itself, and it
+# has to make the same decisions DODO's readers make or the two disagree about one file:
+# whether it is compressed, where its lines end, and whether it is PDB at all. Each used to be
+# decided differently here -- by not deciding. A gzipped file was read as its compressed bytes
+# and reported as having no atoms; a byte-order mark glued itself to the first record, which
+# lost an atom and produced a violation; an mmCIF was parsed as PDB columns.
+#
+# The decisions are not restated here. They are ``dodo.io.read_file_lines`` and
+# ``dodo.io.looks_like_mmcif``, the readers' own, called through the module so that there is one
+# definition of each and this check cannot drift from it.
+# ---------------------------------------------------------------------------
+
+
+def read_pdb_lines(path: str | Path) -> list[str] | None:
+    """Return the lines of a PDB-format file, or ``None`` if the file is mmCIF.
+
+    Opened by :func:`dodo.io.read_file_lines`, exactly as :func:`dodo.io.read_structure` opens
+    a file: gzip is recognised from the first two bytes rather than from the name, a UTF-8
+    byte-order mark is dropped, and lines end only at real line terminators. Decoded as
+    latin-1, which cannot fail: the format is ASCII, and a stray high byte in a header must not
+    stop a connectivity check.
+
+    Whether the file is mmCIF is decided by :func:`dodo.io.looks_like_mmcif`, from its content
+    -- a STAR construct before any PDB record -- so the answer does not depend on what the file
+    is called. CONECT is a PDB-format construct, so for an mmCIF there is nothing to validate
+    and the answer is ``None`` rather than an attempt to read STAR rows as fixed columns.
+
+    Raises
+    ------
+    StructureFileError
+        If the file cannot be read, or looks gzipped and does not decompress.
+    """
+    lines = structure_io.read_file_lines(path)
+    if structure_io.looks_like_mmcif(lines):
+        return None
+    return lines
+
+
 def validate_conect_file(
     path: str | Path,
     *,
@@ -1343,8 +1432,8 @@ def validate_conect_file(
     Parameters
     ----------
     path
-        The file to read. Decoded as latin-1, which cannot fail: the PDB format is ASCII,
-        and a stray high byte in a header must not stop a connectivity check.
+        The file to read, gzipped or not, whatever it is called: it is opened the way
+        :func:`dodo.io.read_structure` opens it. See :func:`read_pdb_lines`.
     max_bond_length, min_bond_length, require_reciprocal, require_backbone_conect
         See :func:`validate_conect_lines`.
 
@@ -1357,6 +1446,9 @@ def validate_conect_file(
     ------
     StructureFileError
         If the file cannot be read.
+    UnsupportedFormatError
+        If the file is mmCIF, which has no CONECT records. (A
+        :class:`~dodo.exceptions.StructureFileError`, so one ``except`` covers both.)
     EmptyStructureError
         If it has no ATOM or HETATM records.
     MalformedRecordError
@@ -1368,12 +1460,15 @@ def validate_conect_file(
     >>> print(report.describe())                   # doctest: +SKIP
     """
     target = Path(path)
-    try:
-        text = target.read_bytes().decode("latin-1")
-    except OSError as error:
-        raise StructureFileError(f"Cannot read {str(target)!r}: {error}.") from error
+    lines = read_pdb_lines(target)
+    if lines is None:
+        raise UnsupportedFormatError(
+            f"{target.name} is mmCIF, and CONECT records are a PDB-format construct: there are "
+            f"none in it to validate. (mmCIF records bonds in _struct_conn, which this check "
+            f"does not read.)"
+        )
     return validate_conect_lines(
-        text.splitlines(),
+        lines,
         source=target.name,
         max_bond_length=max_bond_length,
         min_bond_length=min_bond_length,

@@ -1,22 +1,31 @@
 """Tests for the compiled backbone-refinement kernel.
 
-The central test here is :meth:`TestEquivalence.test_objective_matches_the_numpy_scorer`, and the
-reason it is written the way it is matters more than the assertion.
+Two tests carry the claim that the kernel and the numpy path are the same refinement, and they
+are different kinds of test on purpose.
 
-The kernel was suspected of a bug because full runs of the two backends produce different
-coordinates. Four attempts to find it failed, and every one of them made the same mistake: they
-compared the END STATES of two independent runs. Refinement is a greedy search, so any difference --
-including a last-bit rounding difference -- gets amplified chaotically, and an end-state comparison
-therefore cannot distinguish a cause from its consequences. There was no bug to find.
-
-What settles it is comparing the objective as a PURE FUNCTION on byte-identical inputs, with the
-terms broken out. Done that way the answer is immediate: geometry, the Ramachandran term and the
-clash term agree exactly, the two N-CA-C angle terms differ by ~1e-13 where ``math.acos`` and
+:meth:`TestEquivalence.test_objective_matches_the_numpy_scorer` compares the objective as a PURE
+FUNCTION on byte-identical inputs, with the terms broken out: geometry, the Ramachandran term and
+the clash term agree exactly, the two N-CA-C angle terms differ by ~1e-13 where ``math.acos`` and
 ``np.arccos`` round differently, and both backends select the same candidate.
 
-That 1e-13 is also the explanation for the divergence: across the thousands of decisions in a sweep
-it eventually flips one that is nearly balanced. So the backends are not bit-comparable, and
-:meth:`TestEquivalence.test_quality_is_equivalent` is what guards what actually matters instead.
+:meth:`TestEquivalence.test_full_runs_land_on_the_same_coordinates` compares the END STATES of two
+independent full runs, and asks for agreement to 1e-9 A.
+
+For a long time only the first existed, because full runs of the two backends did NOT agree --
+by up to 1.00 A over 12 all-atom frames -- and this docstring explained that away: refinement is
+a greedy search, so the 1e-13 above "gets amplified chaotically", there was "no bug to find", and
+the backends were "not bit-comparable". That explanation was wrong, and MEASURED to be wrong.
+The kernel scored each unit's self-clashes against a copy of the backbone taken when the sweep
+BEGAN, while the numpy path reads the live buffer -- so within a sweep the kernel saw where a
+neighbour had been and numpy saw where the units before it had just put it. Two algorithms, not
+one algorithm with noise. A pure-function comparison cannot see that, because on a state that is
+not changing a snapshot and the live buffer are the same thing. With the snapshot kept current
+(``sweep_region`` now writes each accepted placement back into it), full runs agree to 8.5e-14 A
+over 20 frames and take the same number of sweeps on every one; and the same numpy path given a
+per-sweep snapshot reproduced the OLD kernel to 8.5e-14 A, which is what pins the cause.
+
+So rounding-level differences do not amplify in practice, and a divergence between the backends
+is a finding, not a fact of life.
 """
 
 from __future__ import annotations
@@ -35,6 +44,8 @@ from dodo.io import read_structure
 
 FIXTURES = Path(__file__).resolve().parents[1] / "data" / "structures"
 TRUTH = FIXTURES / "idr_frame_backbone.pdb"
+#: One hundred frames of all-atom IDR simulation, 47 to 368 residues each.
+FRAMES = Path(__file__).resolve().parents[1] / "data" / "backbone" / "frames"
 
 kernel = pytest.importorskip("dodo.construct.backbone_kernel")
 
@@ -43,6 +54,22 @@ def _truth() -> dict[str, np.ndarray]:
     structure = read_structure(TRUTH)
     names = np.asarray([str(n) for n in structure.atom_name])
     return {atom: structure.xyz[names == atom] for atom in ("N", "CA", "C", "O")}
+
+
+def _frame_trace(index: int) -> np.ndarray:
+    """Alpha carbons of one all-atom frame, restricted to residues that have a backbone."""
+    structure = read_structure(sorted(FRAMES.glob("*.pdb.gz"))[index])
+    names = structure.atom_name
+    has_all = np.ones(structure.n_residues, dtype=bool)
+    for atom in ("N", "CA", "C", "O"):
+        present = np.zeros(structure.n_residues, dtype=bool)
+        present[structure.residue_index[names == atom]] = True
+        has_all &= present
+    kept = np.flatnonzero(has_all)
+    assert np.all(np.diff(kept) == 1), "the capped residues are expected at the two ends only"
+    carbons = np.full((structure.n_residues, 3), np.nan)
+    carbons[structure.residue_index[names == "CA"]] = structure.xyz[names == "CA"]
+    return np.ascontiguousarray(carbons[kept])
 
 
 def _angles(n_xyz: np.ndarray, ca: np.ndarray, c_xyz: np.ndarray) -> np.ndarray:
@@ -86,11 +113,35 @@ class TestEquivalence:
             assert np.allclose(o_ref, (ox, oy, oz), atol=0.0), "O placement differs"
         assert start.n_xyz.shape == ca.shape
 
-    def test_quality_is_equivalent(self) -> None:
-        """The guard that matters, since the backends are not bit-comparable.
+    @pytest.mark.parametrize("frame", [None, 1, 5, 9])
+    def test_full_runs_land_on_the_same_coordinates(self, frame: int | None) -> None:
+        """Two independent full runs, one per backend, end in the same place to 1e-9 A.
 
-        Accuracy against all-atom truth, the N-CA-C angle distribution, and exact bonds -- all of
-        which must hold whichever backend ran.
+        The end-state comparison this file used to say could not be made (see the module
+        docstring). MEASURED over 20 frames after the kernel was made to score self-clashes
+        against live positions: 8.5e-14 A at worst, the same sweep count on every frame. Before
+        it, frames 1 and 5 here differed by 0.83 and 1.00 A and took 6 against 7 and 18 against 9
+        sweeps. 1e-9 A leaves four orders of magnitude for a platform that rounds differently and
+        is still nine orders below what a second algorithm produces.
+        """
+        ca = _truth()["CA"] if frame is None else _frame_trace(frame)
+        start = backbone_from_ca(ca)
+        numpy_run = refine_backbone(ca, start.n_xyz, start.c_xyz, backend="numpy")
+        kernel_run = refine_backbone(ca, start.n_xyz, start.c_xyz, backend="numba")
+        for atom in ("n_xyz", "c_xyz", "o_xyz"):
+            apart = float(np.max(np.abs(getattr(numpy_run, atom) - getattr(kernel_run, atom))))
+            assert apart <= 1e-9, f"{atom}: the backends ended {apart:.3e} A apart"
+        assert float(np.max(np.abs(numpy_run.azimuths - kernel_run.azimuths))) <= 1e-7
+        assert numpy_run.sweeps == kernel_run.sweeps
+        assert numpy_run.converged == kernel_run.converged
+        assert kernel_run.energy_after == pytest.approx(numpy_run.energy_after, rel=1e-9)
+
+    def test_quality_is_equivalent(self) -> None:
+        """Whichever backend ran, the result is a good backbone -- not only the same one.
+
+        Accuracy against all-atom truth, the N-CA-C angle distribution, and exact bonds. Agreement
+        between the backends is :meth:`test_full_runs_land_on_the_same_coordinates`; this is the
+        guard that they agree on something worth having.
         """
         truth = _truth()
         ca = truth["CA"]
@@ -172,15 +223,11 @@ class TestEnergyEquivalence:
         the objective by a fraction of itself, not by 1e-16 of itself.
 
         Obstacles are included because without them the clash term only sees the chain avoiding
-        itself -- and on this fixture the corrected backbone does so cleanly, so that case is
-        skipped (it used to be non-zero only through a first-unit mis-placement, now fixed) and the
-        clash equivalence is proven against obstacles instead.
+        itself. On this fixture that is small but not nothing: MEASURED 0.2532 from either
+        backend. The uncrowded clash case used to be skipped on the ground that the term was zero
+        there and the comparison proved nothing; it is not zero, so the case runs, and the
+        assertion below that the reference is non-zero is what keeps it honest.
         """
-        if term == "clash" and not crowded:
-            pytest.skip(
-                "the corrected backbone is self-avoiding here, so the clash term is zero without "
-                "obstacles; the crowded case proves the numpy/kernel clash equivalence"
-            )
         truth = _truth()
         ca = truth["CA"]
         start = backbone_from_ca(ca)
@@ -277,6 +324,489 @@ class TestBackendSelection:
         b = refine_backbone(ca, start.n_xyz, start.c_xyz, backend="numba", max_sweeps=0)
         assert np.array_equal(a.n_xyz, b.n_xyz)
         assert np.array_equal(a.c_xyz, b.c_xyz)
+
+
+class TestLiveSelfAvoidance:
+    """A unit is scored against where its neighbours ARE, not where they were when the sweep began.
+
+    The property the two backends used to differ in. Asserted directly on the compiled sweep as
+    well as through the end states, so that a regression is named rather than only detected.
+    """
+
+    def test_the_block_a_sweep_scores_against_follows_the_sweep(self) -> None:
+        """After a sweep, the self-avoidance block holds exactly the atoms the sweep left."""
+        from dodo.construct.backbone_refine import _RAMA_TABLE
+
+        ca = np.ascontiguousarray(_truth()["CA"])
+        start = backbone_from_ca(ca)
+        region = kernel.RegionKernel(ca, rama_table=_RAMA_TABLE)
+        n_live, c_live, o_live, azimuths = kernel.seed_region(ca, start.c_xyz, start.n_xyz)
+        block, tables = region._moving_tables(n_live, c_live, o_live)
+        before = block.copy()
+        kernel.sweep_region(
+            region.ca,
+            region.geometry,
+            n_live,
+            c_live,
+            o_live,
+            azimuths,
+            region._fixed_padded,
+            block,
+            region._fixed_idx,
+            tables,
+            region.rama_table,
+            180.0,
+            24,
+            region.angle_weight,
+            region.clash_weight,
+            region.rama_weight,
+            region.clash_distance,
+            region._contact2,
+            region._contact_step,
+            0,
+            ca.shape[0] - 1,
+            region._prior_az,
+            region._prior_k,
+            region._rama_class,
+        )
+        n_res = ca.shape[0]
+        assert not np.array_equal(block, before), "the sweep moved nothing, so this proves nothing"
+        # Every row a peptide unit owns: N of residues 1.., C and O of residues ..n-2.
+        assert np.array_equal(block[1:n_res], n_live[1:])
+        assert np.array_equal(block[n_res : 2 * n_res - 1], c_live[:-1])
+        assert np.array_equal(block[2 * n_res : 3 * n_res - 1], o_live[:-1])
+        # The pad row is what every unused table slot points at; it must never move.
+        assert np.array_equal(block[-1], before[-1])
+
+
+class TestPaddedRows:
+    """A neighbour row is real entries first, then padding -- and the clash loop stops at the pad.
+
+    MEASURED on p300: 6.6 of a row's 96 slots are real on average, so scanning every slot spent
+    93% of the clash loop on padding, and stopping at the first padded slot made refinement 2.2x
+    faster for bit-identical output. That is only sound while the layout holds, so both halves are
+    pinned: the search writes its rows contiguously, and the loop reads a row as ending there.
+    """
+
+    @pytest.mark.parametrize("crowded", [False, True])
+    def test_neighbour_rows_are_contiguous(self, crowded: bool) -> None:
+        """No real neighbour ever follows a padded slot, in either table."""
+        ca = np.ascontiguousarray(_truth()["CA"])
+        rng = np.random.default_rng(11)
+        obstacles = (
+            ca[rng.integers(0, ca.shape[0], 400)] + rng.normal(scale=3.0, size=(400, 3))
+            if crowded
+            else None
+        )
+        start = backbone_from_ca(ca)
+        region = kernel.RegionKernel(ca, obstacles=obstacles)
+        n_live, c_live, o_live, _ = kernel.seed_region(ca, start.c_xyz, start.n_xyz)
+        block, moving = region._moving_tables(n_live, c_live, o_live)
+        for name, table, sentinel in (
+            ("fixed", region._fixed_idx, region._fixed_padded.shape[0] - 1),
+            ("moving", moving, block.shape[0] - 1),
+        ):
+            padded = table == sentinel
+            assert (~padded).any(), f"the {name} table holds no neighbour at all"
+            # Once a slot is padding every later slot of the row is too.
+            assert np.all(padded[..., 1:] >= padded[..., :-1]), f"a gap in a {name} row"
+            assert table[~padded].max() < sentinel
+
+    @pytest.mark.parametrize("moving", [False, True])
+    def test_a_clash_row_ends_at_its_first_padded_slot(self, moving: bool) -> None:
+        """The loop reads the row's leading entries and nothing after the first pad.
+
+        Exercised on the plain-Python body of the compiled function, with a row that breaks the
+        layout on purpose -- a real index AFTER the pad -- which the search never produces and
+        which is the only way to see where the loop stops. Both things the loop returns are
+        checked: the summed overlap, and the count of neighbours inside the contact limit (2.0 A
+        here, so both real neighbours count), for a row of either table.
+        """
+        far = 2.9**2  # the larger of the clash distance and the contact limit, squared
+        points = np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.5, 0.0, 0.0], [1.0e6, 1.0e6, 1.0e6]]
+        )
+        sentinel = points.shape[0] - 1
+        contact_row = np.full(3, 2.0**2)
+        overlap_with_1 = (2.9 - 1.0) ** 2
+        overlap_with_2 = (2.9 - 1.5) ** 2
+
+        def clash(row: np.ndarray) -> tuple[float, int]:
+            # ``n_res`` of 3 puts both real rows in the first block of a moving table, and makes
+            # both of them the region's own alpha carbons in a fixed one.
+            total, below = kernel._clash.py_func(
+                0.0, 0.0, 0.0, points, row, 4, 2.9**2, 2.9, far, 3, contact_row, moving
+            )
+            return float(total), int(below)
+
+        total, below = clash(np.array([1, 2, sentinel, sentinel], dtype=np.int64))
+        assert total == pytest.approx(overlap_with_1 + overlap_with_2, rel=1e-15)
+        assert below == 2
+        total, below = clash(np.array([1, sentinel, 2, sentinel], dtype=np.int64))
+        assert total == pytest.approx(overlap_with_1, rel=1e-15)
+        assert below == 1
+        assert clash(np.full(4, sentinel, dtype=np.int64)) == (0.0, 0)
+
+
+def _within_bonds(n_res: int, bonds: int) -> np.ndarray:
+    """Return which backbone atom pairs are at most ``bonds`` bonds apart, ``(4n, 4n)``.
+
+    Atoms are N, CA, C, O per residue. Found by WALKING the bond graph -- N-CA, CA-C, C-O and
+    C to the next N -- that many steps out from every atom, so it does not lean on the position
+    arithmetic the refinement uses to count bonds.
+    """
+    size = 4 * n_res
+    bonded = np.zeros((size, size), dtype=np.int64)
+
+    def bond(first: int, second: int) -> None:
+        bonded[first, second] = bonded[second, first] = 1
+
+    for residue in range(n_res):
+        nitrogen, alpha, carbon, oxygen = (4 * residue + k for k in range(4))
+        bond(nitrogen, alpha)
+        bond(alpha, carbon)
+        bond(carbon, oxygen)
+        if residue + 1 < n_res:
+            bond(carbon, 4 * (residue + 1))
+    reached = np.eye(size, dtype=np.int64)
+    within = reached > 0
+    for _ in range(bonds):
+        reached = (reached @ bonded > 0).astype(np.int64)
+        within |= reached > 0
+    return within
+
+
+def _contact_limits_by_atom(n_res: int) -> np.ndarray:
+    """Return the validator's contact limit for every pair of N, CA, C, O atoms, ``(4n, 4n)``."""
+    from dodo.validate.clashes import contact_limit
+
+    elements = ["N", "C", "C", "O"] * n_res
+    table = {(a, b): contact_limit(a, b) for a in "NCO" for b in "NCO"}
+    return np.array([[table[a, b] for b in elements] for a in elements])
+
+
+def _contacts(
+    ca: np.ndarray, n_xyz: np.ndarray, c_xyz: np.ndarray, o_xyz: np.ndarray
+) -> list[tuple[int, int, float]]:
+    """Return backbone pairs more than three bonds apart and closer than the validator allows."""
+    from scipy.spatial.distance import cdist
+
+    n_res = ca.shape[0]
+    xyz = np.stack([n_xyz, ca, c_xyz, o_xyz], axis=1).reshape(-1, 3)
+    separation = cdist(xyz, xyz)
+    found = ~_within_bonds(n_res, 3) & (separation < _contact_limits_by_atom(n_res))
+    return [(int(a), int(b), float(separation[a, b])) for a, b in np.argwhere(np.triu(found))]
+
+
+class TestPairsMoreThanThreeBondsApart:
+    """Two backbone atoms more than three bonds apart are a contact, and are scored as one.
+
+    The clash term used to leave out everything within FOUR bonds, which hid the 1-5 pairs: a
+    carbonyl oxygen against the next residue's carbon, and a carbon against the next residue's
+    oxygen. Phi and psi set those and nothing else, and the validator checks them. MEASURED on 20
+    default rebuilds (dnmt3a, arf19, p300, the dimer; seeds 0-4): 743 such contacts between
+    adjacent rebuilt residues, the closest at 1.88 A, where 20 all-atom simulation frames have 3
+    in 4,623 junctions; 0 with the pairs scored and a contact below the validator's limit priced
+    as a step.
+    """
+
+    def test_the_bond_cutoff_is_the_validators(self) -> None:
+        """One number, held in three places because the kernel cannot import at compile time."""
+        from dodo.construct.backbone_refine import _BONDED_SEPARATION
+        from dodo.validate.clashes import EXCLUDE_WITHIN_BONDS
+
+        assert _BONDED_SEPARATION == EXCLUDE_WITHIN_BONDS
+        assert kernel.BONDED_WITHIN == EXCLUDE_WITHIN_BONDS
+
+    @pytest.mark.parametrize("backend", ["numpy", "kernel"])
+    @pytest.mark.parametrize("distance", [2.9, 2.0])
+    def test_the_clash_term_is_every_pair_more_than_three_bonds_apart(
+        self, backend: str, distance: float
+    ) -> None:
+        """The clash term equals a sum taken pair by pair over an explicit bond graph.
+
+        On a frame's unrefined backbone, which has such pairs to score: each atom a peptide unit
+        places against every alpha carbon and every other N, C and O that is not within three
+        bonds of it -- squared overlap inside the clash distance, plus the step for each one
+        inside the validator's limit for the two elements.
+
+        The second clash distance is BELOW every contact limit, where the two tests are of
+        different pairs: a contact is a contact at the validator's limit whatever distance the
+        overlap term was asked to start at. The kernel at first counted contacts only inside the
+        clash distance and the numpy path did not -- MEASURED at 2.0 A on this frame, an
+        objective of 0.0 from the kernel against 50,000.0.
+        """
+        from scipy.spatial.distance import cdist
+
+        from dodo.construct.backbone_refine import _CONTACT_PENALTY, _CONTACT_ROUNDING
+
+        ca = _frame_trace(1)
+        n_res = ca.shape[0]
+        start = backbone_from_ca(ca)
+        n_live, c_live, o_live, azimuths = kernel.seed_region(ca, start.c_xyz, start.n_xyz)
+        weights = {
+            "angle_weight": 0.0,
+            "clash_weight": 40.0,
+            "rama_weight": 0.0,
+            "clash_distance": distance,
+        }
+
+        xyz = np.stack([n_live, ca, c_live, o_live], axis=1).reshape(-1, 3)
+        separation = cdist(xyz, xyz)
+        bonds_apart_over_three = ~_within_bonds(n_res, 3)
+        placed_by_a_unit = np.zeros(4 * n_res, dtype=bool)
+        placed_by_a_unit[4 * np.arange(1, n_res)] = True  # N of every residue but the first
+        placed_by_a_unit[4 * np.arange(n_res - 1) + 2] = True  # C of every residue but the last
+        placed_by_a_unit[4 * np.arange(n_res - 1) + 3] = True  # and its O
+        scored = placed_by_a_unit[:, None] & bonds_apart_over_three
+        overlap = np.where(scored & (separation < distance), (distance - separation) ** 2, 0.0)
+        below = scored & (separation < _contact_limits_by_atom(n_res) + _CONTACT_ROUNDING)
+        # Halved, as the reported objective is: it sums each unit's score and then halves the
+        # total, because a unit's score covers the residues on both of its sides.
+        expected = (40.0 * float(overlap.sum()) + _CONTACT_PENALTY * int(below.sum())) / 2.0
+
+        # The pairs this is about must be in the sum, or the comparison proves nothing: 1-5 pairs
+        # inside 2.9 A, and at least one pair inside its contact limit.
+        four_apart = bonds_apart_over_three & _within_bonds(n_res, 4)
+        assert np.count_nonzero(scored & four_apart & (separation < 2.9)) > 10
+        assert below.any()
+
+        if backend == "kernel":
+            region = kernel.RegionKernel(ca, **weights)
+            measured = region.energy(n_live, c_live, o_live, azimuths)
+        else:
+            measured = refine_backbone(
+                ca, start.n_xyz, start.c_xyz, backend="numpy", max_sweeps=0, **weights
+            ).energy_before
+        assert measured == pytest.approx(expected, rel=1e-9)
+
+    @pytest.mark.parametrize(
+        ("frame", "backend"), [(None, "numpy"), (None, "numba"), (1, "numba"), (5, "numba")]
+    )
+    def test_no_backend_leaves_a_contact_the_validator_reports(
+        self, frame: int | None, backend: str
+    ) -> None:
+        """A refined backbone has no pair more than three bonds apart inside its contact limit.
+
+        MEASURED with the 1-5 pairs outside the objective: 1 contact on the 60-residue fixture
+        from either backend, 5 on each of the two frames.
+        """
+        ca = _truth()["CA"] if frame is None else _frame_trace(frame)
+        start = backbone_from_ca(ca)
+        result = refine_backbone(ca, start.n_xyz, start.c_xyz, backend=backend)
+        assert _contacts(ca, result.n_xyz, result.c_xyz, result.o_xyz) == []
+
+    def test_the_backends_agree_with_a_clash_distance_below_the_contact_limits(self) -> None:
+        """Full runs end in the same place when the overlap term starts inside the contact limits.
+
+        The default clash distance, 2.9 A, is above every contact limit, so there the two tests
+        of a pair's distance nest and an implementation that nests them is right by accident.
+        MEASURED at 2.5 A with the kernel's contact count nested inside its overlap test: 0.21 A
+        between the two backends' end states on this frame, 1.4e-14 A with the tests separate.
+        """
+        ca = _frame_trace(1)
+        start = backbone_from_ca(ca)
+        runs = [
+            refine_backbone(ca, start.n_xyz, start.c_xyz, backend=backend, clash_distance=2.5)
+            for backend in ("numpy", "numba")
+        ]
+        for atoms in ("n_xyz", "c_xyz", "o_xyz"):
+            apart = float(np.abs(getattr(runs[0], atoms) - getattr(runs[1], atoms)).max())
+            assert apart <= 1e-9, f"{atoms} differs by {apart:.3e} A between the backends"
+        assert _contacts(ca, runs[1].n_xyz, runs[1].c_xyz, runs[1].o_xyz) == []
+
+
+class TestFixedEnds:
+    """Both backends refine a region between fixed neighbours, and do the same thing.
+
+    The end residues are a folded residue's own atoms and the units joining them to the region
+    are never turned (``fixed_first`` / ``fixed_last``); the compiled sweep and energy leave
+    those units out, exactly as the numpy loop does.
+    """
+
+    @staticmethod
+    def _fixed(frame: int | None):
+        """Return a frame's table placement with its end residues and seam atoms from truth."""
+        if frame is None:
+            truth = _truth()
+        else:
+            structure = read_structure(sorted(FRAMES.glob("*.pdb.gz"))[frame])
+            names = structure.atom_name
+            complete = np.ones(structure.n_residues, dtype=bool)
+            atoms = {}
+            for atom in ("N", "CA", "C", "O"):
+                rows = np.full((structure.n_residues, 3), np.nan)
+                rows[structure.residue_index[names == atom]] = structure.xyz[names == atom]
+                atoms[atom] = rows
+                complete &= np.isfinite(rows).all(axis=1)
+            truth = {atom: rows[complete] for atom, rows in atoms.items()}
+        ca = np.ascontiguousarray(truth["CA"])
+        start = backbone_from_ca(ca)
+        n, c, o = start.n_xyz.copy(), start.c_xyz.copy(), start.o_xyz.copy()
+        for row in (0, -1):
+            n[row], c[row], o[row] = truth["N"][row], truth["C"][row], truth["O"][row]
+        n[1] = truth["N"][1]
+        c[-2], o[-2] = truth["C"][-2], truth["O"][-2]
+        return ca, n, c, o
+
+    @pytest.mark.parametrize("frame", [None, 1, 5])
+    def test_the_backends_agree_between_fixed_ends(self, frame: int | None) -> None:
+        """MEASURED over eight frames with both ends fixed: 5.7e-14 A at worst, sweeps equal."""
+        ca, n, c, o = self._fixed(frame)
+        runs = [
+            refine_backbone(ca, n, c, o_xyz=o, fixed_first=True, fixed_last=True, backend=backend)
+            for backend in ("numpy", "numba")
+        ]
+        assert runs[0].sweeps == runs[1].sweeps > 0
+        for atoms in ("n_xyz", "c_xyz", "o_xyz"):
+            apart = float(np.abs(getattr(runs[0], atoms) - getattr(runs[1], atoms)).max())
+            assert apart <= 1e-9, f"{atoms} differs by {apart:.3e} A between the backends"
+        assert runs[0].energy_after == pytest.approx(runs[1].energy_after, rel=1e-9)
+
+    def test_the_kernel_leaves_the_fixed_atoms_exactly_as_given(self) -> None:
+        ca, n, c, o = self._fixed(1)
+        result = refine_backbone(
+            ca, n, c, o_xyz=o, fixed_first=True, fixed_last=True, backend="numba"
+        )
+        assert result.backend == "numba"
+        for atoms, given, rows in (
+            (result.n_xyz, n, (0, 1, -1)),
+            (result.c_xyz, c, (0, -2, -1)),
+            (result.o_xyz, o, (0, -2, -1)),
+        ):
+            for row in rows:
+                assert np.array_equal(atoms[row], given[row])
+
+    def test_a_fixed_unit_has_no_score_of_its_own(self) -> None:
+        """The compiled energy sums the units that turn and no others.
+
+        Pinned against the kernel asked for the same state with every unit counted: the two
+        differ, and by the two end units' scores.
+        """
+        from dodo.construct.backbone_refine import _RAMA_TABLE
+
+        ca, n, c, _ = self._fixed(None)
+        n_live, c_live, o_live, azimuths = kernel.seed_region(ca, c, n)
+        whole = kernel.RegionKernel(ca, rama_table=_RAMA_TABLE)
+        inner = kernel.RegionKernel(ca, rama_table=_RAMA_TABLE, swept=(1, ca.shape[0] - 2))
+        ends = sum(
+            kernel.RegionKernel(ca, rama_table=_RAMA_TABLE, swept=(unit, unit + 1)).energy(
+                n_live, c_live, o_live, azimuths
+            )
+            for unit in (0, ca.shape[0] - 2)
+        )
+        everything = whole.energy(n_live, c_live, o_live, azimuths)
+        assert ends > 0.0
+        assert inner.energy(n_live, c_live, o_live, azimuths) == pytest.approx(
+            everything - ends, rel=1e-12
+        )
+
+
+class TestAzimuthPrior:
+    """The placement prior is the same term in the compiled kernel as in the numpy path."""
+
+    @pytest.mark.parametrize("frame", [None, 1])
+    def test_the_backends_agree_with_a_prior(self, frame: int | None) -> None:
+        """Strengths from nothing to very strong, mixed along the chain: ends within 1e-9 A."""
+        ca = np.ascontiguousarray(_truth()["CA"] if frame is None else _frame_trace(frame))
+        start = backbone_from_ca(ca)
+        strength = np.random.default_rng(5).choice([0.0, 0.5, 8.0, 400.0], size=ca.shape[0] - 1)
+        runs = [
+            refine_backbone(ca, start.n_xyz, start.c_xyz, backend=backend, azimuth_prior=strength)
+            for backend in ("numpy", "numba")
+        ]
+        plain = refine_backbone(ca, start.n_xyz, start.c_xyz, backend="numba")
+        assert runs[0].sweeps == runs[1].sweeps
+        for atoms in ("n_xyz", "c_xyz", "o_xyz"):
+            apart = float(np.abs(getattr(runs[0], atoms) - getattr(runs[1], atoms)).max())
+            assert apart <= 1e-9, f"{atoms} differs by {apart:.3e} A between the backends"
+        assert runs[0].energy_after == pytest.approx(runs[1].energy_after, rel=1e-9)
+        assert not np.allclose(runs[1].c_xyz, plain.c_xyz), "the prior changed nothing"
+
+    def test_the_compiled_energy_carries_the_prior(self) -> None:
+        """A unit turned 60 degrees from its prior's centre costs ``k (1 - cos 60) / 2``."""
+        ca = np.ascontiguousarray(_truth()["CA"])
+        start = backbone_from_ca(ca)
+        n_live, c_live, o_live, azimuths = kernel.seed_region(ca, start.c_xyz, start.n_xyz)
+        region = kernel.RegionKernel(ca)
+        before = region.energy(n_live, c_live, o_live, azimuths)
+        strength = np.zeros(ca.shape[0] - 1)
+        strength[17] = 10.0
+        centre = azimuths.copy()
+        centre[17] -= 60.0
+        region.set_prior(centre, strength)
+        after = region.energy(n_live, c_live, o_live, azimuths)
+        assert after - before == pytest.approx(10.0 * (1.0 - np.cos(np.radians(60.0))) / 2.0)
+
+
+class TestResidueClasses:
+    """The kernel scores each residue on the map of its class, as the numpy path does."""
+
+    def test_the_backends_agree_with_mixed_classes(self) -> None:
+        from dodo.construct.backbone_refine import _RAMA_TABLES
+
+        ca = np.ascontiguousarray(_frame_trace(1))
+        start = backbone_from_ca(ca)
+        classes = np.random.default_rng(9).integers(0, _RAMA_TABLES.shape[0], size=ca.shape[0])
+        runs = [
+            refine_backbone(ca, start.n_xyz, start.c_xyz, backend=backend, residue_classes=classes)
+            for backend in ("numpy", "numba")
+        ]
+        plain = refine_backbone(ca, start.n_xyz, start.c_xyz, backend="numba")
+        assert runs[0].sweeps == runs[1].sweeps
+        for atoms in ("n_xyz", "c_xyz", "o_xyz"):
+            apart = float(np.abs(getattr(runs[0], atoms) - getattr(runs[1], atoms)).max())
+            assert apart <= 1e-9, f"{atoms} differs by {apart:.3e} A between the backends"
+        assert not np.allclose(runs[1].c_xyz, plain.c_xyz), "the classes changed nothing"
+
+    def test_the_compiled_energy_reads_each_residues_own_map(self) -> None:
+        """Ramachandran term only: the kernel's reading is the numpy scorer's, class by class."""
+        from dodo.construct.backbone_refine import _RAMA_TABLES
+
+        ca = np.ascontiguousarray(_truth()["CA"])
+        start = backbone_from_ca(ca)
+        classes = np.random.default_rng(3).integers(0, _RAMA_TABLES.shape[0], size=ca.shape[0])
+        only = {"angle_weight": 0.0, "clash_weight": 0.0, "rama_weight": 20.0}
+        reference = refine_backbone(
+            ca,
+            start.n_xyz,
+            start.c_xyz,
+            backend="numpy",
+            max_sweeps=0,
+            residue_classes=classes,
+            **only,
+        ).energy_before
+        region = kernel.RegionKernel(ca, rama_table=_RAMA_TABLES, rama_classes=classes, **only)
+        compiled = region.energy(*kernel.seed_region(ca, start.c_xyz, start.n_xyz))
+        assert reference > 0.0
+        assert compiled == pytest.approx(reference, rel=1e-12)
+        one_map = kernel.RegionKernel(ca, **only).energy(
+            *kernel.seed_region(ca, start.c_xyz, start.n_xyz)
+        )
+        assert abs(one_map - compiled) > 1.0
+
+
+def test_the_neighbour_shell_is_the_one_the_numpy_path_uses() -> None:
+    """Both backends, and the caller that pre-selects obstacles, must agree on the shell's reach."""
+    from dodo.construct.backbone_refine import DEFAULT_CLASH_DISTANCE, NEIGHBOUR_SHELL
+
+    region = kernel.RegionKernel(np.ascontiguousarray(_truth()["CA"]))
+    assert region._reach == DEFAULT_CLASH_DISTANCE + NEIGHBOUR_SHELL
+
+
+def test_the_neighbour_cap_is_its_own_error() -> None:
+    """The one kernel failure the numpy path can take over from has a type of its own.
+
+    Still a ``GeometryError`` -- what it has always been to a caller that asked for the kernel by
+    name -- and it carries the count that overflowed, so a fallback can say what happened.
+    """
+    ca = np.array([[i * CA_CA_BOND_LENGTH, 0.0, 0.0] for i in range(6)])
+    rng = np.random.default_rng(0)
+    crowd = ca[3] + rng.normal(scale=0.4, size=(kernel.MAX_NEIGHBOURS * 3, 3))
+    with pytest.raises(kernel.NeighbourCapError) as caught:
+        kernel.RegionKernel(ca, obstacles=crowd)
+    assert isinstance(caught.value, GeometryError)
+    assert caught.value.needed is not None and caught.value.needed > kernel.MAX_NEIGHBOURS
 
 
 def test_the_neighbour_cap_raises_rather_than_truncating() -> None:

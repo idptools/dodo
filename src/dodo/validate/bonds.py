@@ -43,6 +43,16 @@ from scipy.spatial import cKDTree
 from ..constants import CA_CA_BOND_LENGTH
 from ..exceptions import GeometryError
 from ..structure import Structure
+from ._common import (
+    GENERATED_CODE,
+    INPUT_CODE,
+    UNKNOWN_CODE,
+    checked_limit,
+    contiguous_junctions,
+    limited,
+    residue_provenance,
+)
+from .conect import MAX_BOND_LENGTH
 from .reference import (
     BOND_CUTOFF,
     CA_CA_SHORT_LENGTH,
@@ -56,6 +66,7 @@ __all__ = [
     "DEFAULT_ABSOLUTE_TOLERANCE",
     "DEFAULT_CA_CA_TOLERANCE",
     "DEFAULT_TOLERANCE_SIGMA",
+    "SEAM_MAX_LENGTH",
     "BondClass",
     "BondReport",
     "BondViolation",
@@ -124,6 +135,33 @@ DEFAULT_ABSOLUTE_TOLERANCE: Final[float] = 0.06
 #: (testing_translation.pdb) contains CA-CA distances of 0.000 A and 56.2 A.
 DEFAULT_CA_CA_TOLERANCE: Final[float] = 0.20
 
+#: Longest C(i)-N(i+1) distance still reported as a strained ``"seam"`` rather than as a chain
+#: break, in Angstroms.
+#:
+#: DERIVED: it is :data:`dodo.validate.conect.MAX_BOND_LENGTH`, 1.3 x
+#: :data:`~dodo.constants.CA_CA_BOND_LENGTH` plus the coordinate-rounding margin = 4.958 A.
+#:
+#: *Why that number.* A seam bond is "drawn and reported": the writer emits a CONECT record for
+#: it, and 4.958 A is the longest bond :func:`~dodo.validate.conect.validate_conect_lines`
+#: accepts from a CONECT record -- the writer's own "these two are bonded" distance. A seam
+#: longer than this is therefore ALREADY a ``bond_too_long`` violation the moment the model is
+#: written and the file validated. Using the same number here makes validating a model in
+#: process and validating its file agree about which seams are acceptable; before, the file
+#: check rejected what this one waved through.
+#:
+#: *Why it is wide enough.* The CHANGELOG records what strained seams looked like before they
+#: were closed during generation -- "visible 2.6-4.3 A C-N gaps" -- and the whole of that range
+#: sits inside the bound. Geometry agrees: the rebuilt alpha carbon is still one virtual bond
+#: from the anchor's, so a placed atom aimed straight at its fixed partner leaves at most
+#: ``CA_CA + CA_C - N_CA`` = 3.81 + 1.525 - 1.458 = 3.877 A (N side; 3.743 A on the C side),
+#: and the aim is limited by the residue's own N-CA-C angle, which is what took the measured
+#: gaps a little past that.
+#:
+#: *What it is for.* Beyond it the junction is not a seam that could not quite close; the
+#: region is not attached. The exemption used to have no ceiling at all, so a rebuilt region
+#: translated 300 A from both of its anchors validated as ``ok``.
+SEAM_MAX_LENGTH: Final[float] = MAX_BOND_LENGTH
+
 #: Elements skipped by the unexpected-contact check.
 #:
 #: The reference table contains no hydrogen bonds, because it was measured from structures that
@@ -168,7 +206,9 @@ BondClass = Literal["intra_residue", "peptide", "ca_ca", "none"]
 #:
 #: ``"seam"`` means the finding is the peptide bond at a rebuilt-region/folded-domain junction,
 #: whose strain is inherited from the rigidly-repositioned folded atom rather than caused by DODO's
-#: rebuild -- approximate by construction, and attributed to neither side alone.
+#: rebuild -- approximate by construction, and attributed to neither side alone. Only a junction
+#: within :data:`SEAM_MAX_LENGTH` gets it; a longer one is a chain break attributed to
+#: ``"rebuilt"``.
 #:
 #: Note that :attr:`dodo.structure.Domain.rebuilt` is deliberately *not* the signal: the pipeline
 #: sets it on folded domains too, because there it means "already placed" for clash checking.
@@ -189,10 +229,12 @@ class BondViolation:
     kind
         Which check failed. ``"bond_length"`` is a measured distance outside the accepted window;
         ``"chain_break"`` is a C-N pair between consecutively numbered residues too far apart to
-        be a bond at all; ``"missing_atom"`` is an atom the residue type requires that is absent
-        from a residue meant to have it; ``"unexpected_contact"`` is a pair of atoms in one
-        residue closer than :data:`dodo.validate.reference.BOND_CUTOFF` that is not a bond of
-        that residue type; ``"non_finite"`` is a NaN or infinite coordinate.
+        be a bond at all; ``"seam"`` is the same thing at a rebuilt-region/folded-domain junction
+        and no further apart than :data:`SEAM_MAX_LENGTH`, which is reported but does not count
+        against :attr:`BondReport.ok`; ``"missing_atom"`` is an atom the residue type requires
+        that is absent from a residue meant to have it; ``"unexpected_contact"`` is a pair of
+        atoms in one residue closer than :data:`dodo.validate.reference.BOND_CUTOFF` that is
+        not a bond of that residue type; ``"non_finite"`` is a NaN or infinite coordinate.
     bond_class
         Which of the three bond classes this concerns, or ``"none"``.
     residue_indices
@@ -318,6 +360,19 @@ class BondReport:
         skipped, records out of order.
     tolerance_sigma, absolute_tolerance, ca_ca_tolerance
         The tolerances used, echoed so a report is self-describing.
+    provenance_known
+        Whether the structure carried region assignments, so each finding's ``provenance`` is a
+        fact (``"rebuilt"``, ``"input"`` or ``"seam"``) rather than ``"unknown"``. True for a
+        model straight from :func:`~dodo.rebuild`; False for anything read from a file. This is
+        what tells :attr:`~dodo.validate.StructureReport.n_inherited_bond_violations` whether it
+        may read provenance off the findings or has to infer it.
+    likely_built_residues
+        :attr:`incomplete_residues` plus the residues that carry no signature of their own but
+        sit among residues that do: a glycine is complete with a bare backbone, so a glycine
+        DODO built looks exactly like one it did not, and it is counted here when the nearest
+        residue on either side whose type *can* tell (same chain) is incomplete. This is the set
+        the file inference uses to decide what DODO probably built. It errs toward "built", so
+        that a defect is only called inherited when nothing nearby suggests otherwise.
     """
 
     violations: tuple[BondViolation, ...]
@@ -339,6 +394,8 @@ class BondReport:
     tolerance_sigma: float
     absolute_tolerance: float
     ca_ca_tolerance: float
+    provenance_known: bool = False
+    likely_built_residues: frozenset[int] = frozenset()
 
     # -- state ---------------------------------------------------------------
 
@@ -350,6 +407,11 @@ class BondReport:
         rebuilt-region/folded-domain junction, strained because the folded neighbour was
         repositioned as a rigid body, not a defect DODO's rebuild introduced. It is still reported
         in :attr:`violations` (and surfaced on the run summary), just not treated as invalidating.
+
+        That tolerance is bounded. A junction is only a seam while its C-N distance is within
+        :data:`SEAM_MAX_LENGTH`; past that it is a ``"chain_break"`` and does count. And at a
+        seam the alpha carbons are held to their virtual bond, so a rebuilt region that has come
+        away from its neighbour is reported even when its C and N happen to be close.
         """
         return not any(v.kind != "seam" for v in self.violations)
 
@@ -447,7 +509,7 @@ class BondReport:
         parts.append("valid" if self.ok else f"{len(self.violations)} violations")
         return ", ".join(parts)
 
-    def describe(self, max_violations: int = 10) -> str:
+    def describe(self, max_violations: int | None = 10) -> str:
         """Full multi-line description: summary, deviation distribution, then the findings.
 
         Parameters
@@ -455,8 +517,10 @@ class BondReport:
         max_violations
             Truncate the list after this many, worst first, with a count of the remainder. A
             badly broken 8,000-residue model produces thousands of findings and an unreadable
-            message; the worst few are what identifies the failure.
+            message; the worst few are what identifies the failure. ``None`` lists them all; a
+            negative number is rejected (see :func:`~dodo.validate._common.checked_limit`).
         """
+        limit = checked_limit("max_violations", max_violations)
         lines = [self.summary()]
         for name, stats in self.distribution().items():
             lines.append(
@@ -470,9 +534,9 @@ class BondReport:
                 "  violations by kind: "
                 + ", ".join(f"{kind} {n}" for kind, n in sorted(counts.items()))
             )
-        for violation in self.by_severity()[:max_violations]:
+        shown, remaining = limited(self.by_severity(), limit)
+        for violation in shown:
             lines.append(f"  - {violation.message}")
-        remaining = len(self.violations) - max_violations
         if remaining > 0:
             lines.append(f"  - ... and {remaining} more violation(s)")
         for note in self.notes:
@@ -632,29 +696,65 @@ _PROVENANCE_NAMES: Final[tuple[Provenance, Provenance, Provenance]] = (
 )
 
 
-#: Per-residue provenance codes produced by :func:`_residue_provenance`.
-_UNKNOWN_CODE, _INPUT_CODE, _GENERATED_CODE = 0, 1, 2
+#: Per-residue provenance codes, and the function that produces them. Shared with the clash
+#: validator, which attributes its findings the same way; see :mod:`dodo.validate._common`.
+_UNKNOWN_CODE, _INPUT_CODE, _GENERATED_CODE = UNKNOWN_CODE, INPUT_CODE, GENERATED_CODE
+_residue_provenance = residue_provenance
 
 
-def _residue_provenance(structure: Structure) -> np.ndarray:
-    """Per-residue provenance codes: 0 unknown, 1 input, 2 generated by DODO.
+def _infer_built_residues(
+    structure: Structure, incomplete: np.ndarray, *, carries_signature: np.ndarray
+) -> np.ndarray:
+    """Which residues DODO probably built, judged from the atoms alone.
 
-    Code 2 means DODO produced these coordinates and is answerable for their geometry, so it is
-    keyed on :meth:`~dodo.structure.Domain.generated_spans` rather than on region kind.
+    A residue with fewer atoms than its type requires is DODO's signature -- it builds a
+    backbone and never a side chain. But some residues cannot show it: glycine needs nothing
+    past its backbone (and a residue type the reference does not know carries no expectation at
+    all), so a built one and an untouched one are atom-for-atom alike. Read alone, every
+    glycine counts as not built, and a peptide bond DODO left stretched between two rebuilt
+    glycines was reported as inherited from the input.
 
-    Keying it on kind, as this once did, mislabelled two whole categories as DODO's work: folded
-    domains are only translated and rotated, and a region whose build *failed* keeps its input
-    coordinates. On AF-Q9BTC0-F1 that attributed six of AlphaFold's own short CA-CA bonds and a
-    0.634 A atom pair to DODO, all of them present in the input file at identical values.
+    Such a residue takes its answer from its surroundings: it is counted as built when the
+    nearest residue on either side that *can* show the signature, within the same chain, is
+    incomplete. Either side, not both, because the conclusion drawn from this set is "DODO did
+    not build this", and a glycine at the edge of a rebuilt region should not be the one that
+    licenses it.
     """
-    codes = np.zeros(structure.n_residues, dtype=np.int8)
-    for domain in structure.domains:
-        # Everything inside a recognised region is at least known to be input geometry.
-        codes[domain.span.start : domain.span.stop] = _INPUT_CODE
+    built = incomplete.copy()
+    n = structure.n_residues
+    boundaries = np.flatnonzero(np.diff(structure.chain_index)) + 1
+    starts = np.concatenate([[0], boundaries]).tolist()
+    stops = np.concatenate([boundaries, [n]]).tolist()
+    for start, stop in zip(starts, stops, strict=True):
+        tells = carries_signature[start:stop]
+        if tells.all() or not tells.any():
+            continue
+        length = stop - start
+        position = np.arange(length)
+        before = np.maximum.accumulate(np.where(tells, position, -1))
+        after = np.minimum.accumulate(np.where(tells, position, length)[::-1])[::-1]
+        chain_incomplete = incomplete[start:stop]
+        built_before = (before >= 0) & chain_incomplete[np.maximum(before, 0)]
+        built_after = (after < length) & chain_incomplete[np.minimum(after, length - 1)]
+        built[start:stop] |= ~tells & (built_before | built_after)
+    return built
+
+
+def _generated_span_ids(structure: Structure) -> np.ndarray:
+    """Per-residue index of the DODO-generated span a residue lies in, or -1 for none.
+
+    Two residues with the same non-negative id were generated as one region, so the junction
+    between them is a bond DODO built, whatever their residue numbers say. Two different ids --
+    or an id and -1 -- are two separately built things, and a numbering gap between those may
+    be a real chain break.
+    """
+    ids = np.full(structure.n_residues, -1, dtype=np.int64)
+    counter = 0
     for domain in structure.domains:
         for span in domain.generated_spans():
-            codes[span.start : span.stop] = _GENERATED_CODE
-    return codes
+            ids[span.start : span.stop] = counter
+            counter += 1
+    return ids
 
 
 def _validated_tolerance(name: str, value: float, *, allow_zero: bool = True) -> float:
@@ -942,27 +1042,34 @@ def _consecutive_pairs(structure: Structure) -> tuple[np.ndarray, np.ndarray]:
         return empty, empty
     first = np.arange(structure.n_residues - 1, dtype=np.int64)
     same_chain = structure.chain_index[:-1] == structure.chain_index[1:]
-    delta = structure.residue_number[1:] - structure.residue_number[:-1]
-    # Insertion codes make 10 and 10A consecutive in the polymer at the same residue number, so
-    # a zero delta with different codes is contiguous too. Without that clause every insertion
-    # would be reported as a chain break.
-    different_icode = structure.insertion_code[1:] != structure.insertion_code[:-1]
-    contiguous = (delta == 1) | ((delta == 0) & different_icode)
-    return first[same_chain & contiguous], first[same_chain & ~contiguous]
+    # The numbering rule itself -- consecutive numbers, or one number with two insertion codes
+    # -- lives in _common, because the clash validator asks the same question.
+    contiguous = contiguous_junctions(structure)
+    return first[contiguous], first[same_chain & ~contiguous]
 
 
-def _check_peptide_bonds(context: _Context, pairs: np.ndarray) -> tuple[int, np.ndarray]:
-    """Check C(i)-N(i+1) for every consecutively numbered pair that has both atoms."""
+def _check_peptide_bonds(
+    context: _Context, pairs: np.ndarray
+) -> tuple[int, np.ndarray, np.ndarray]:
+    """Check C(i)-N(i+1) for every consecutively numbered pair that has both atoms.
+
+    Returns the number checked, their signed deviations, and the first residue of every pair
+    classified as a ``"seam"`` -- which :func:`_check_ca_ca_bonds` needs, because a seam is the
+    one junction where the peptide bond is admitted not to hold and the virtual bond has to
+    vouch for the connection instead.
+    """
     tolerance = max(context.tolerance_sigma * PEPTIDE_BOND_SD, context.absolute_tolerance)
     low = PEPTIDE_BOND_LENGTH - tolerance
     high = PEPTIDE_BOND_LENGTH + tolerance
+    no_seams = np.zeros(0, dtype=np.int64)
 
     c_index = context.atom_slot[pairs, _C_COL]
     n_index = context.atom_slot[pairs + 1, _N_COL]
     rows = np.flatnonzero((c_index >= 0) & (n_index >= 0))
     if rows.size == 0:
-        return 0, np.zeros(0, dtype=np.float64)
+        return 0, np.zeros(0, dtype=np.float64), no_seams
 
+    seams: list[int] = []
     measured = np.linalg.norm(context.xyz[c_index[rows]] - context.xyz[n_index[rows]], axis=1)
     for hit in np.flatnonzero((measured < low) | (measured > high)).tolist():
         first = int(pairs[rows[hit]])
@@ -970,7 +1077,8 @@ def _check_peptide_bonds(context: _Context, pairs: np.ndarray) -> tuple[int, np.
         # A C-N pair beyond the bonding cutoff is not a stretched bond, it is a chain that is not
         # connected at all -- a different defect with a different fix, so it gets its own kind.
         if distance > BOND_CUTOFF:
-            _add_chain_break(context, first, distance)
+            if _add_chain_break(context, first, distance):
+                seams.append(first)
         else:
             _add_length_violation(
                 context,
@@ -983,10 +1091,10 @@ def _check_peptide_bonds(context: _Context, pairs: np.ndarray) -> tuple[int, np.
                 low=low,
                 high=high,
             )
-    return int(measured.size), measured - PEPTIDE_BOND_LENGTH
+    return int(measured.size), measured - PEPTIDE_BOND_LENGTH, np.asarray(seams, dtype=np.int64)
 
 
-def _add_chain_break(context: _Context, first: int, distance: float) -> None:
+def _add_chain_break(context: _Context, first: int, distance: float) -> bool:
     """Report a C-N pair too far apart to be a bond, between consecutively numbered residues.
 
     A pair that straddles a generated<->input boundary is not a chain break but a SEAM: the rebuilt
@@ -997,10 +1105,17 @@ def _add_chain_break(context: _Context, first: int, distance: float) -> None:
     reported, but not counted against :attr:`BondReport.ok` and not blamed on ``"rebuilt"``. Keyed
     strictly on the generated<->input boundary, so a genuine chain break in non-DODO input (which
     has no generated residues) is never masked.
+
+    Only up to :data:`SEAM_MAX_LENGTH`. A seam is a bond that could not quite be closed; past
+    that distance nothing is being bridged, the rebuilt region has come away from its neighbour,
+    and it is reported as the chain break it is.
+
+    Returns True when the pair was classified as a seam.
     """
     labels = (context.label(first), context.label(first + 1))
     codes = {int(context.provenance[first]), int(context.provenance[first + 1])}
-    if codes == {_INPUT_CODE, _GENERATED_CODE}:
+    at_generated_boundary = codes == {_INPUT_CODE, _GENERATED_CODE}
+    if at_generated_boundary and distance <= SEAM_MAX_LENGTH:
         context.violations.append(
             BondViolation(
                 kind="seam",
@@ -1023,7 +1138,27 @@ def _add_chain_break(context: _Context, first: int, distance: float) -> None:
                 ),
             )
         )
-        return
+        return True
+    detached = (
+        f" One of the two was rebuilt by DODO and the other was not, but {distance:.3f} A is "
+        f"past the {SEAM_MAX_LENGTH:.3f} A a strained seam can span, so this is not a seam that "
+        f"could not quite be closed: the rebuilt region is not attached to its neighbour."
+        if at_generated_boundary
+        else ""
+    )
+    # Almost every pair that reaches here is consecutive in the file's numbering. The exception
+    # is a junction inside one generated region that spans a numbering gap, which is checked
+    # because DODO built a bond there; saying it was "numbered consecutively" would be untrue.
+    structure = context.structure
+    delta = int(structure.residue_number[first + 1]) - int(structure.residue_number[first])
+    same_number_new_icode = delta == 0 and str(structure.insertion_code[first]) != str(
+        structure.insertion_code[first + 1]
+    )
+    relation = (
+        "are numbered consecutively"
+        if delta == 1 or same_number_new_icode
+        else "are consecutive residues of one region DODO generated"
+    )
     context.violations.append(
         BondViolation(
             kind="chain_break",
@@ -1038,28 +1173,42 @@ def _add_chain_break(context: _Context, first: int, distance: float) -> None:
             accepted_high=BOND_CUTOFF,
             provenance=context.provenance_of(first, first + 1),
             message=(
-                f"Residues {labels[0]} and {labels[1]} are numbered consecutively but their C-N "
+                f"Residues {labels[0]} and {labels[1]} {relation} but their C-N "
                 f"distance is {distance:.3f} A, beyond the {BOND_CUTOFF:.2f} A bonding cutoff, so "
                 f"the chain is broken there rather than merely strained (a peptide bond is "
-                f"{PEPTIDE_BOND_LENGTH:.3f} A)."
+                f"{PEPTIDE_BOND_LENGTH:.3f} A).{detached}"
             ),
         )
     )
+    return False
 
 
 def _check_ca_ca_bonds(
-    context: _Context, pairs: np.ndarray, *, tolerance: float, strict: bool
+    context: _Context,
+    pairs: np.ndarray,
+    *,
+    tolerance: float,
+    strict: bool,
+    seams: np.ndarray | None = None,
 ) -> tuple[int, np.ndarray, int]:
     """Check the CA-CA virtual bond for consecutive residues.
 
     Skipped wherever a real peptide bond was measured, unless ``strict``. See the module
     docstring: the virtual bond is a surrogate for connectivity, and where the covalent bond
     itself is available the surrogate only disagrees with reality.
+
+    Except at a seam. ``seams`` names the pairs whose peptide bond was found long and excused
+    as a strained seam; there the covalent bond is, by the validator's own admission, not
+    vouching for the connection, so the surrogate has to. Skipping it there as well left
+    nothing at all checking that a rebuilt region was still attached: translated 3 A, its C-N
+    distances stay inside the seam bound while its alpha carbons sit 6 A from their anchors.
     """
     ca_index = context.atom_slot[:, _CA_COL]
     has_peptide = (context.atom_slot[pairs, _C_COL] >= 0) & (
         context.atom_slot[pairs + 1, _N_COL] >= 0
     )
+    if seams is not None and seams.size:
+        has_peptide &= ~np.isin(pairs, seams)
     checkable = (ca_index[pairs] >= 0) & (ca_index[pairs + 1] >= 0)
     skipped = int(np.count_nonzero(checkable & has_peptide))
     selected = pairs[checkable] if strict else pairs[checkable & ~has_peptide]
@@ -1079,6 +1228,7 @@ def _check_ca_ca_bonds(
     rebuilt = (context.provenance[selected] == 2) | (context.provenance[selected + 1] == 2)
     low = np.where(rebuilt, CA_CA_BOND_LENGTH - tolerance, CA_CA_SHORT_LENGTH - tolerance)
     high = np.where(rebuilt, CA_CA_BOND_LENGTH + tolerance, CA_CA_TRANS_LENGTH + tolerance)
+    seam_firsts = set() if seams is None else set(seams.tolist())
 
     for hit in np.flatnonzero((measured < low) | (measured > high)).tolist():
         first = int(selected[hit])
@@ -1089,6 +1239,12 @@ def _check_ca_ca_bonds(
             detail = (
                 " -- they are effectively the same point, which is what a region grafted onto "
                 "the wrong anchor looks like"
+            )
+        elif first in seam_firsts:
+            detail = (
+                " -- this junction is a rebuilt-region/folded-domain seam, where a long C-N bond "
+                "is excused only while the alpha carbons are still one virtual bond apart; they "
+                "are not, so the rebuilt region has come away from its neighbour"
             )
         elif not rebuilt[hit]:
             detail = (
@@ -1326,17 +1482,37 @@ def validate_bonds(
         _check_unexpected_contacts(context)
 
     pairs, gaps = _consecutive_pairs(structure)
+    # Residue numbering says where the INPUT has unmodelled residues. It says nothing about
+    # what DODO built: inside one generated region every consecutive pair is a bond DODO made,
+    # whether or not the numbers on either side of it are consecutive. Those junctions used to
+    # be skipped with the rest of the numbering gaps, so a region rebuilt straight across a gap
+    # could be pulled apart there by 25 A and still validate.
+    if gaps.size:
+        span_ids = _generated_span_ids(structure)
+        built = (span_ids[gaps] >= 0) & (span_ids[gaps] == span_ids[gaps + 1])
+        if built.any():
+            pairs = np.sort(np.concatenate([pairs, gaps[built]]))
+            examples = ", ".join(
+                f"{context.label(int(i))} to {context.label(int(i) + 1)}" for i in gaps[built][:3]
+            )
+            context.notes.append(
+                f"{int(built.sum())} consecutive residue pair(s) are not consecutive in the "
+                f"deposited numbering but lie inside one region DODO generated ({examples}). "
+                f"DODO built a bond there, so it was checked like any other."
+            )
+            gaps = gaps[~built]
     n_peptide = 0
     peptide_deviations = np.zeros(0, dtype=np.float64)
     n_ca_ca = 0
     ca_ca_deviations = np.zeros(0, dtype=np.float64)
     n_skipped = 0
     if pairs.size:
+        seams = None
         if check_peptide:
-            n_peptide, peptide_deviations = _check_peptide_bonds(context, pairs)
+            n_peptide, peptide_deviations, seams = _check_peptide_bonds(context, pairs)
         if check_ca_ca:
             n_ca_ca, ca_ca_deviations, n_skipped = _check_ca_ca_bonds(
-                context, pairs, tolerance=ca_ca, strict=strict_ca_ca
+                context, pairs, tolerance=ca_ca, strict=strict_ca_ca, seams=seams
             )
 
     n_unknown = _note_unknown_residues(context)
@@ -1354,6 +1530,7 @@ def validate_bonds(
     known = context.type_code >= 0
     required = np.where(known, _TYPE_REQUIRED_TIER[np.where(known, context.type_code, 0)], 0)
     incomplete = (context.residue_tier < required) | context.ca_only
+    likely_built = _infer_built_residues(structure, incomplete, carries_signature=required > 0)
     n_partial = int(np.count_nonzero((context.residue_tier < required) & ~context.ca_only))
     if n_partial:
         context.notes.append(
@@ -1378,6 +1555,7 @@ def validate_bonds(
         n_residues=structure.n_residues,
         n_ca_only_residues=n_ca_only,
         incomplete_residues=frozenset(int(i) for i in np.flatnonzero(incomplete)),
+        likely_built_residues=frozenset(int(i) for i in np.flatnonzero(likely_built)),
         n_partial_residues=n_partial,
         n_unknown_residues=n_unknown,
         n_sequence_gaps=int(gaps.size),
@@ -1386,4 +1564,5 @@ def validate_bonds(
         tolerance_sigma=sigma,
         absolute_tolerance=floor,
         ca_ca_tolerance=ca_ca,
+        provenance_known=bool(structure.domains),
     )

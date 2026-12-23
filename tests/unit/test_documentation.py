@@ -22,6 +22,7 @@ import io
 import re
 import shutil
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -43,11 +44,13 @@ def _python_blocks(document: str) -> list[str]:
 
 
 @pytest.fixture
-def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cif_from_pdb: Callable[[str], Path]
+) -> Path:
     """Create a directory containing the filenames the examples refer to."""
     shutil.copy(FIXTURES / "dnmt3a.pdb", tmp_path / "model.pdb")
     shutil.copy(FIXTURES / "dnmt3a_dimer.pdb", tmp_path / "complex.pdb")
-    shutil.copy(FIXTURES / "arf19.cif", tmp_path / "model.cif")
+    shutil.copy(cif_from_pdb("arf19"), tmp_path / "model.cif")
     shutil.copy(FIXTURES / "dnmt3a.pdb", tmp_path / "AF-P04637-F1-model_v6.pdb")
     monkeypatch.chdir(tmp_path)
     return tmp_path
@@ -96,7 +99,7 @@ def test_the_documented_target_dimension_is_still_what_dodo_produces() -> None:
 
 
 def test_no_document_advertises_a_removed_extra() -> None:
-    """No user-facing extras ship now. Removed ones must not reappear in prose."""
+    """The one user-facing extra that ships is ``xtc``. Removed ones must not reappear in prose."""
     removed = ("[predictors]", "[lookup]", "[viz]", "[all]", "[albatross]")
     for document in (*DOCUMENTS, "CHANGELOG.md", "docs/algorithm.md", "docs/validation.md"):
         text = (REPO_ROOT / document).read_text()

@@ -240,16 +240,23 @@ class TestConstruction:
             structure.validate()
 
     def test_missing_ca_reports_which_residues(self) -> None:
+        # One residue without a CA in a chain that otherwise has them. This used to be a chain
+        # with no CA at all, which is now a different message -- "the chain is not protein",
+        # see TestResiduesWithoutAnAlphaCarbon -- so the fixture gained a complete residue to
+        # stay the case its name describes.
         s = Structure.from_atom_records(
-            xyz=np.zeros((2, 3)),
-            atom_name=["N", "C"],  # no CA
-            element=["N", "C"],
-            residue_name=["ALA", "GLY"],
-            residue_number=[1, 2],
-            chain_id=["A", "A"],
+            xyz=np.zeros((3, 3)),
+            atom_name=["CA", "N", "C"],  # residue 2 has no CA
+            element=["C", "N", "C"],
+            residue_name=["SER", "ALA", "ALA"],
+            residue_number=[1, 2, 2],
+            chain_id=["A", "A", "A"],
         )
-        with pytest.raises(EmptyStructureError, match="no CA atom"):
+        with pytest.raises(EmptyStructureError, match="no CA atom") as raised:
             _ = s.ca_xyz
+        assert str(raised.value) == (
+            "1 residue(s) have no CA atom: ALA2. DODO needs an alpha carbon for every residue."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -522,9 +529,7 @@ class TestChainDomainValidation:
         with pytest.raises(InvalidRegionError, match="outside its domain"):
             chain.validate_domains()
 
-    def test_an_out_of_bounds_span_is_reported_not_crashed_on(
-        self, structure: Structure
-    ) -> None:
+    def test_an_out_of_bounds_span_is_reported_not_crashed_on(self, structure: Structure) -> None:
         """The message must survive formatting a span that runs off the end.
 
         These branches exist to report exactly that, and labelling residues by their file
@@ -601,3 +606,637 @@ class TestIndexConvention:
         )
         assert s.residue_label(0) == "A:GLU142"
         assert s.residue_label(1) == "A:GLU142B"
+
+
+# ---------------------------------------------------------------------------
+# Regressions from the December 2026 review
+# ---------------------------------------------------------------------------
+
+
+def two_chains(n_a: int = 8, n_b: int = 10) -> Structure:
+    """Two straight CA-only chains, each numbered from 1, with chain B 50 A off the axis."""
+    n = n_a + n_b
+    xyz = np.zeros((n, 3))
+    xyz[:, 0] = CA_CA_BOND_LENGTH * np.arange(n)
+    xyz[n_a:, 1] = 50.0
+    return Structure.from_atom_records(
+        xyz=xyz,
+        atom_name=["CA"] * n,
+        element=["C"] * n,
+        residue_name=["GLY"] * n,
+        residue_number=list(range(1, n_a + 1)) + list(range(1, n_b + 1)),
+        chain_id=["A"] * n_a + ["B"] * n_b,
+    )
+
+
+def with_a_loop(structure: Structure) -> Domain:
+    """Give the first chain one folded domain holding one loop, and return that domain."""
+    chain = structure.chains[0]
+    domain = Domain(
+        structure,
+        Span(chain.span.start, chain.span.stop),
+        DomainKind.FOLDED,
+        loops=(Span(3, 6, n_anchor=2, c_anchor=6),),
+    )
+    chain.domains = [domain]
+    return domain
+
+
+class TestCopiesShareNoMutableState:
+    """A copy of a structure must not share a domain's ``rebuilt_loops`` set with its source.
+
+    ``dataclasses.replace`` copies references, so every copy held the *same* set. In a
+    multi-model ``rebuild`` each model works on a copy of one base structure: model 1 marking a
+    loop rebuilt marked it in the base and in every later model, so a loop that then failed in
+    model 2 was still stripped to a backbone and labelled as DODO's work.
+    """
+
+    def test_copy_gives_each_domain_its_own_set(self, structure: Structure) -> None:
+        original = with_a_loop(structure)
+        clone = structure.copy().chains[0].domains[0]
+        assert clone.rebuilt_loops is not original.rebuilt_loops
+
+    def test_marking_a_loop_in_a_copy_does_not_reach_the_original(
+        self, structure: Structure
+    ) -> None:
+        original = with_a_loop(structure)
+        clone = structure.copy().chains[0].domains[0]
+        clone.rebuilt_loops.add(0)
+        assert original.rebuilt_loops == set()
+        assert original.generated_spans() == (), "the original generated nothing"
+        assert clone.generated_spans() == (Span(3, 6, n_anchor=2, c_anchor=6),)
+
+    def test_marking_a_loop_in_the_original_does_not_reach_an_earlier_copy(
+        self, structure: Structure
+    ) -> None:
+        original = with_a_loop(structure)
+        clone = structure.copy().chains[0].domains[0]
+        original.rebuilt_loops.add(0)
+        assert clone.rebuilt_loops == set()
+
+    def test_a_copy_keeps_what_was_already_marked(self, structure: Structure) -> None:
+        """Independent, not emptied: the state at the time of the copy travels with it."""
+        original = with_a_loop(structure)
+        original.rebuilt_loops.add(0)
+        assert structure.copy().chains[0].domains[0].rebuilt_loops == {0}
+
+    def test_select_atoms_gives_each_domain_its_own_set(self, structure: Structure) -> None:
+        original = with_a_loop(structure)
+        kept = structure.select_atoms(np.ones(structure.n_atoms, dtype=bool))
+        selected = kept.chains[0].domains[0]
+        assert selected.rebuilt_loops is not original.rebuilt_loops
+        selected.rebuilt_loops.add(0)
+        assert original.rebuilt_loops == set()
+
+
+class TestSelectResiduesKeepsAnchorsInTheirChain:
+    """Dropping residues must never hand a region an anchor in another chain.
+
+    An anchor is the fixed residue a region is built from. Residue indices run on across
+    chains, so "the residue before this one" at the start of a chain is the last residue of the
+    chain before it -- which the region is not bonded to.
+    """
+
+    def test_idr_left_at_its_chain_start_becomes_terminal(self) -> None:
+        s = two_chains(8, 10)
+        s.chains[0].domains = [Domain(s, Span(0, 8), DomainKind.FOLDED)]
+        s.chains[1].domains = [
+            Domain(s, Span(8, 11), DomainKind.FOLDED),
+            Domain(s, Span(11, 15, n_anchor=10, c_anchor=15), DomainKind.IDR),
+            Domain(s, Span(15, 18), DomainKind.FOLDED),
+        ]
+        keep = np.ones(s.n_residues, dtype=bool)
+        keep[8:11] = False  # everything N-terminal of the IDR in ITS chain
+
+        kept = s.select_residues(keep)
+
+        chain_b = kept.chains[1]
+        idr = chain_b.domains[0]
+        assert idr.kind is DomainKind.IDR
+        assert idr.span.start == chain_b.span.start == 8
+        assert idr.span.n_anchor is None, "index 7 is chain A's last residue, not an anchor"
+        assert idr.span.c_anchor == 12
+        assert idr.span.is_terminal
+
+    def test_idr_left_at_its_chain_end_becomes_terminal(self) -> None:
+        s = two_chains(8, 10)
+        s.chains[0].domains = [
+            Domain(s, Span(0, 3), DomainKind.FOLDED),
+            Domain(s, Span(3, 6, n_anchor=2, c_anchor=6), DomainKind.IDR),
+            Domain(s, Span(6, 8), DomainKind.FOLDED),
+        ]
+        s.chains[1].domains = [Domain(s, Span(8, 18), DomainKind.FOLDED)]
+        keep = np.ones(s.n_residues, dtype=bool)
+        keep[6:8] = False  # everything C-terminal of the IDR in chain A
+
+        kept = s.select_residues(keep)
+
+        idr = kept.chains[0].domains[1]
+        assert idr.span.n_anchor == 2
+        assert idr.span.c_anchor is None, "index 6 is now chain B's first residue"
+
+    def test_loop_anchor_stays_in_its_chain(self) -> None:
+        s = two_chains(8, 12)
+        s.chains[0].domains = [Domain(s, Span(0, 8), DomainKind.FOLDED)]
+        s.chains[1].domains = [
+            Domain(
+                s,
+                Span(8, 20),
+                DomainKind.FOLDED,
+                loops=(Span(10, 14, n_anchor=9, c_anchor=14),),
+            )
+        ]
+        keep = np.ones(s.n_residues, dtype=bool)
+        keep[8:10] = False  # the loop now starts its chain
+
+        loop = s.select_residues(keep).chains[1].domains[0].loops[0]
+
+        assert loop.n_anchor is None
+        assert loop.c_anchor == 12
+
+    def test_an_anchor_dropped_inside_the_chain_still_moves_to_its_neighbour(self) -> None:
+        """The behaviour that was right must stay: the nearest survivor in the SAME chain."""
+        s = two_chains(8, 10)
+        s.chains[0].domains = [
+            Domain(s, Span(0, 3), DomainKind.FOLDED),
+            Domain(s, Span(3, 6, n_anchor=2, c_anchor=6), DomainKind.IDR),
+            Domain(s, Span(6, 8), DomainKind.FOLDED),
+        ]
+        s.chains[1].domains = [Domain(s, Span(8, 18), DomainKind.FOLDED)]
+        keep = np.ones(s.n_residues, dtype=bool)
+        keep[2] = False  # the IDR's own N anchor
+
+        idr = s.select_residues(keep).chains[0].domains[1]
+
+        assert (idr.span.start, idr.span.stop) == (2, 5)
+        assert idr.span.n_anchor == 1
+        assert idr.span.c_anchor == 5
+
+
+class TestClashMaskRespectsChainBoundaries:
+    def test_neighbouring_index_in_another_chain_is_not_exempt(self) -> None:
+        """Chain B's first residue sitting on chain A's last is a clash, not a bonded pair."""
+        s = two_chains(6, 6)
+        query = s.ca_xyz[[5]] + np.array([1.0, 0.0, 0.0])  # 1 A from A's last alpha carbon
+        chain_a = np.zeros(s.n_atoms, dtype=bool)
+        chain_a[:6] = True
+
+        clashing = s.clash_mask(
+            query, query_residue_index=[6], obstacle_atom_mask=chain_a, exclude_within=2
+        )
+
+        assert clashing.tolist() == [True]
+
+    def test_neighbouring_index_in_the_same_chain_is_still_exempt(self) -> None:
+        s = two_chains(6, 6)
+        query = s.ca_xyz[[4]] + np.array([1.0, 0.0, 0.0])
+        chain_a = np.zeros(s.n_atoms, dtype=bool)
+        chain_a[:6] = True
+
+        clashing = s.clash_mask(
+            query, query_residue_index=[5], obstacle_atom_mask=chain_a, exclude_within=2
+        )
+
+        assert clashing.tolist() == [False]
+
+    def test_a_residue_index_outside_the_structure_is_rejected(self, structure: Structure) -> None:
+        with pytest.raises(GeometryError, match="must name residues of this structure"):
+            structure.clash_mask(np.zeros((1, 3)), query_residue_index=[structure.n_residues])
+
+
+class TestIdentifiersAreNeverSilentlyClipped:
+    """numpy clips a string to its dtype without a word; ``from_atom_records`` must not."""
+
+    @staticmethod
+    def build(**overrides: object) -> Structure:
+        fields: dict[str, object] = {
+            "xyz": np.zeros((4, 3)),
+            "atom_name": ["CA"] * 4,
+            "element": ["C"] * 4,
+            "residue_name": ["ALA"] * 4,
+            "residue_number": [1, 2, 3, 4],
+            "chain_id": ["A"] * 4,
+        }
+        fields.update(overrides)
+        return Structure.from_atom_records(**fields)  # type: ignore[arg-type]
+
+    def test_chain_ids_sharing_their_first_four_characters_stay_two_chains(self) -> None:
+        """'AAAAA' and 'AAAAB' used to be stored as 'AAAA' twice, which merged the chains."""
+        s = self.build(chain_id=["AAAAA", "AAAAA", "AAAAB", "AAAAB"])
+        assert [(c.chain_id, len(c)) for c in s.chains] == [("AAAAA", 2), ("AAAAB", 2)]
+        assert s.chain_index.tolist() == [0, 0, 1, 1]
+        assert s.notes == []
+
+    def test_a_long_chain_id_is_kept_whole(self) -> None:
+        s = self.build(chain_id=["Nup98_copy_17"] * 4)
+        assert [c.chain_id for c in s.chains] == ["Nup98_copy_17"]
+
+    def test_a_clipped_residue_name_is_noted(self) -> None:
+        """'GLYX' stored as 'GLY' reads as a different, real residue; say that it happened."""
+        s = self.build(residue_name=["GLYX", "ALA", "ALA", "ALA"])
+        assert s.residue_name.tolist() == ["GLY", "ALA", "ALA", "ALA"]
+        notes = [note for note in s.notes if "residue name" in note]
+        assert len(notes) == 1
+        assert "GLYX->GLY" in notes[0]
+
+    def test_a_clipped_atom_name_is_noted(self) -> None:
+        s = self.build(atom_name=["CA", "CA", "CA", "CA_ALT"])
+        assert s.atom_name.tolist() == ["CA", "CA", "CA", "CA_A"]
+        assert any("atom name" in note and "CA_ALT->CA_A" in note for note in s.notes)
+
+    def test_a_clipped_element_is_noted(self) -> None:
+        s = self.build(element=["C", "C", "C", "CAL"])
+        assert s.element.tolist() == ["C", "C", "C", "CA"]
+        assert any("element" in note and "CAL->CA" in note for note in s.notes)
+
+    def test_insertion_codes_differing_past_the_first_character_stay_two_residues(self) -> None:
+        """Clipped to one character both read 'A'; decided before clipping they are two."""
+        s = self.build(
+            residue_number=[10, 10, 10, 10],
+            insertion_code=["AB", "AB", "AC", "AC"],
+        )
+        assert s.n_residues == 2
+        assert any("insertion code" in note for note in s.notes)
+
+    def test_values_that_fit_produce_no_note(self) -> None:
+        s = self.build(
+            atom_name=["N", "CA", "C", "OXT"],
+            element=["N", "C", "C", "O"],
+            residue_name=["ALA"] * 4,
+            residue_number=[1, 1, 1, 1],
+            insertion_code=["A"] * 4,
+            chain_id=["AAAA"] * 4,
+        )
+        assert s.notes == []
+        assert s.atom_name.dtype == np.dtype("<U4")
+        assert s.element.dtype == np.dtype("<U2")
+        assert s.residue_name.dtype == np.dtype("<U3")
+        assert s.insertion_code.dtype == np.dtype("<U1")
+
+    def test_arrays_are_accepted_as_well_as_lists(self) -> None:
+        s = self.build(
+            atom_name=np.array(["CA"] * 4),
+            element=np.array(["C"] * 4),
+            residue_name=np.array(["ALA"] * 4),
+            residue_number=np.array([1, 2, 3, 4]),
+            chain_id=np.array(["A"] * 4),
+            b_factor=np.array([1.0, 2.0, 3.0, 4.0]),
+            occupancy=np.ones(4),
+        )
+        assert s.n_residues == 4
+        assert s.b_factor.tolist() == [1.0, 2.0, 3.0, 4.0]
+
+
+class TestRepeatedIdentifierScan:
+    def test_repeats_are_reported_once_each_in_first_repeat_order(self) -> None:
+        """The note names each repeated identifier once, in the order it first repeated."""
+        numbers = [1, 2, 3, 2, 1, 2, 3]
+        s = Structure.from_atom_records(
+            xyz=np.zeros((7, 3)),
+            atom_name=["CA"] * 7,
+            element=["C"] * 7,
+            residue_name=["ALA"] * 7,
+            residue_number=numbers,
+            chain_id=["A"] * 7,
+        )
+        note = next(note for note in s.notes if "more than one run" in note)
+        assert note.startswith("3 residue identifier(s)")
+        assert "(A:2, A:1, A:3)" in note
+
+    def test_many_repeated_identifiers_do_not_cost_quadratic_time(self) -> None:
+        """40,000 repeated residues: a list scan makes 800 million comparisons, a set none.
+
+        Bounded by a generous wall-clock ceiling -- measured on one machine, the list version
+        took 6.45 s for this and the set version 0.034 s -- so the test fails on the quadratic
+        form, by a factor of four, without being a benchmark of the linear one.
+        """
+        import time
+
+        n = 40_000
+        numbers = list(range(n)) * 2
+        started = time.perf_counter()
+        s = Structure.from_atom_records(
+            xyz=np.zeros((2 * n, 3)),
+            atom_name=["CA"] * (2 * n),
+            element=["C"] * (2 * n),
+            residue_name=["ALA"] * (2 * n),
+            residue_number=numbers,
+            chain_id=["A"] * (2 * n),
+        )
+        elapsed = time.perf_counter() - started
+        assert any(note.startswith(f"{n} residue identifier(s)") for note in s.notes)
+        assert elapsed < 1.5, f"from_atom_records took {elapsed:.2f} s on {n} repeated residues"
+
+
+class TestSequencesAreSlicedBeforeTheyAreBuilt:
+    def test_chain_and_domain_sequences_match_the_structure_sequence(self) -> None:
+        s = Structure.from_atom_records(
+            xyz=np.zeros((7, 3)),
+            atom_name=["CA"] * 7,
+            element=["C"] * 7,
+            residue_name=["MET", "GLY", "MSE", "ALA", "TRP", "XYZ", "LYS"],
+            residue_number=[1, 2, 3, 1, 2, 3, 4],
+            chain_id=["A"] * 3 + ["B"] * 4,
+        )
+        whole = s.sequence
+        assert whole == "MGMAWXK"
+        assert [chain.sequence for chain in s.chains] == ["MGM", "AWXK"]
+        for start in range(s.n_residues):
+            for stop in range(start, s.n_residues + 1):
+                domain = Domain(s, Span(start, stop), DomainKind.IDR)
+                assert domain.sequence == whole[start:stop]
+
+    def test_a_domain_sequence_does_not_read_the_whole_structure(self) -> None:
+        """A domain's sequence must cost the domain, not the structure.
+
+        Counted, not timed: residue names are wrapped so every name that gets converted is
+        tallied, and a 5-residue domain of a 400-residue structure must convert 5.
+        """
+        s = make_structure(400, all_atom=False)
+        domain = Domain(s, Span(100, 105), DomainKind.IDR)
+        chain = s.chains[0]
+        converted: list[int] = []
+
+        class Counting(np.ndarray):
+            def __iter__(self):  # type: ignore[no-untyped-def]
+                converted.append(self.shape[0])
+                return super().__iter__()
+
+        s.residue_name = s.residue_name.view(Counting)
+
+        assert domain.sequence == "AAAAA"
+        assert converted == [5]
+        converted.clear()
+        assert chain.sequence == "A" * 400
+        assert converted == [400]
+
+
+def _all_dodo_errors() -> list[type]:
+    """Every DodoError subclass defined anywhere in the package, by importing all of it."""
+    import importlib
+    import pkgutil
+
+    import dodo
+    from dodo.exceptions import DodoError
+
+    for module in pkgutil.walk_packages(dodo.__path__, "dodo."):
+        try:
+            importlib.import_module(module.name)
+        except ImportError:  # an optional dependency; its exceptions cannot be raised either
+            continue
+
+    found: dict[str, type] = {}
+
+    def collect(cls: type) -> None:
+        for sub in cls.__subclasses__():
+            found[f"{sub.__module__}.{sub.__qualname__}"] = sub
+            collect(sub)
+
+    collect(DodoError)
+    return [found[name] for name in sorted(found)]
+
+
+def _an_instance(cls: type) -> BaseException:
+    """Build one instance of an exception class, exercising its own constructor arguments."""
+    from dodo import exceptions as E
+
+    special = {
+        E.MalformedRecordError: lambda: E.MalformedRecordError("bad field", 12, "ATOM  ..."),
+        E.UnsatisfiableTargetError: lambda: E.UnsatisfiableTargetError(
+            "too far", target=10.0, achievable=5.0
+        ),
+        E.ExhaustedAttemptsError: lambda: E.ExhaustedAttemptsError("gave up", attempts=7),
+        E.MissingDependencyError: lambda: E.MissingDependencyError(
+            "xtclib", "Reading XTC trajectories", extra="xtc"
+        ),
+    }
+    if cls in special:
+        return special[cls]()
+    return cls("something went wrong")  # type: ignore[no-any-return]
+
+
+class TestExceptionsSurviveAProcessBoundary:
+    """Every DodoError must pickle and unpickle, because that is how one leaves a worker.
+
+    ``add-backbone`` builds frames in a process pool, and an exception raised in a worker
+    reaches the caller by pickle. One that cannot be rebuilt arrives as a broken pool and a
+    misleading "workers could not start" instead of as itself.
+    """
+
+    @pytest.mark.parametrize("cls", _all_dodo_errors(), ids=lambda cls: cls.__name__)
+    def test_round_trip_keeps_type_message_and_attributes(self, cls: type) -> None:
+        import pickle
+
+        original = _an_instance(cls)
+        restored = pickle.loads(pickle.dumps(original))
+        assert type(restored) is cls
+        assert str(restored) == str(original)
+        assert restored.args == original.args
+        assert vars(restored) == vars(original)
+
+    def test_the_list_of_exceptions_is_not_empty(self) -> None:
+        """Guard the parametrisation: an empty list would make the test above pass vacuously."""
+        names = {cls.__name__ for cls in _all_dodo_errors()}
+        assert {"GeometryError", "MissingDependencyError", "StructureFileError"} <= names
+
+    def test_missing_dependency_keeps_its_fields(self) -> None:
+        import pickle
+
+        from dodo.exceptions import MissingDependencyError
+
+        original = MissingDependencyError("xtclib", "Reading XTC trajectories", extra="xtc")
+        restored = pickle.loads(pickle.dumps(original))
+        assert (restored.package, restored.purpose, restored.extra) == (
+            "xtclib",
+            "Reading XTC trajectories",
+            "xtc",
+        )
+        assert "pip install 'idptools-dodo[xtc]'" in str(restored)
+
+
+class TestUnsatisfiableTargetMessage:
+    """The limit that was hit is named for what it is."""
+
+    def test_a_target_beyond_the_limit_names_a_maximum(self) -> None:
+        from dodo.exceptions import UnsatisfiableTargetError
+
+        message = str(UnsatisfiableTargetError("too extended", target=100.0, achievable=38.1))
+        assert "requested 100.0 A, maximum achievable 38.1 A" in message
+
+    def test_a_target_below_the_limit_names_a_minimum(self) -> None:
+        """A request that is too COMPACT hits a floor; calling it a maximum was wrong."""
+        from dodo.exceptions import UnsatisfiableTargetError
+
+        message = str(UnsatisfiableTargetError("too compact", target=1.0, achievable=5.0))
+        assert "requested 1.0 A, minimum achievable 5.0 A" in message
+        assert "maximum" not in message
+
+    def test_no_numbers_no_suffix(self) -> None:
+        from dodo.exceptions import UnsatisfiableTargetError
+
+        assert str(UnsatisfiableTargetError("no numbers")) == "no numbers"
+
+
+def protein_and_dna() -> Structure:
+    """Build a three-residue peptide (chain A) beside three nucleotides (chain B)."""
+    protein = [
+        (name, res, "A", i + 1)
+        for i, res in enumerate(["GLY", "SER", "ALA"])
+        for name in ("N", "CA", "C", "O")
+    ]
+    dna = [
+        (name, res, "B", i + 1)
+        for i, res in enumerate(["DA", "DT", "DG"])
+        for name in ("P", "O5'", "C5'", "N1")
+    ]
+    atoms = protein + dna
+    xyz = np.zeros((len(atoms), 3))
+    xyz[:, 0] = 1.5 * np.arange(len(atoms))
+    return Structure.from_atom_records(
+        xyz=xyz,
+        atom_name=[a[0] for a in atoms],
+        element=[a[0][0] for a in atoms],
+        residue_name=[a[1] for a in atoms],
+        residue_number=[a[3] for a in atoms],
+        chain_id=[a[2] for a in atoms],
+    )
+
+
+class TestResiduesWithoutAnAlphaCarbon:
+    """A chain with no alpha carbon anywhere is not a protein, and the error says so.
+
+    The refusal used to read "3 residue(s) have no CA atom: DA1, DT2, DG3", which lists the
+    symptom residue by residue without saying what the chain is or what to do about it.
+    """
+
+    def test_a_chain_with_none_is_named_and_called_not_protein(self) -> None:
+        structure = protein_and_dna()
+        with pytest.raises(EmptyStructureError) as raised:
+            _ = structure.ca_xyz
+        message = str(raised.value)
+        assert message.startswith("Chain 'B' is not protein: none of its 3 residue(s)")
+        assert "DA x1" in message and "DT x1" in message and "DG x1" in message
+        assert "DNA, RNA or a lipid" in message
+        assert "Chain 'A'" not in message, "the protein chain is not the problem"
+        assert "have no CA atom" not in message, "no stray residues to report here"
+
+    def test_it_says_what_to_do_and_what_it_says_works(self) -> None:
+        """The message names a call. Run that call: the result must be usable."""
+        import re
+
+        structure = protein_and_dna()
+        with pytest.raises(EmptyStructureError) as raised:
+            _ = structure.ca_indices
+        message = str(raised.value)
+        assert "Remove the chain from the file" in message
+        call = re.search(r"structure\.select_residues\((.+)\)\.$", message)
+        assert call is not None, message
+
+        protein_only = structure.select_residues(
+            eval(call.group(1), {"structure": structure, "np": np})
+        )
+
+        assert [chain.chain_id for chain in protein_only.chains] == ["A"]
+        assert protein_only.ca_xyz.shape == (3, 3)
+
+    def test_several_non_protein_chains_are_all_named_and_all_removed_by_the_advice(self) -> None:
+        import re
+
+        base = protein_and_dna()
+        chain_of_atom = base.chain_index[base.residue_index]
+        ids = np.array(["B", "A", "C"])  # DNA, protein, DNA
+        order = np.concatenate([np.flatnonzero(chain_of_atom == 1), np.arange(base.n_atoms)])
+        structure = Structure.from_atom_records(
+            xyz=base.xyz[order],
+            atom_name=base.atom_name[order],
+            element=base.element[order],
+            residue_name=base.residue_name[base.residue_index[order]],
+            residue_number=base.residue_number[base.residue_index[order]],
+            chain_id=np.repeat(ids, [12, 12, 12]),
+        )
+        with pytest.raises(EmptyStructureError) as raised:
+            _ = structure.ca_xyz
+        message = str(raised.value)
+        assert "Chain 'B' is not protein" in message and "Chain 'C' is not protein" in message
+        call = re.search(r"structure\.select_residues\((.+)\)\.$", message)
+        assert call is not None, message
+        kept = structure.select_residues(eval(call.group(1), {"structure": structure, "np": np}))
+        assert [chain.chain_id for chain in kept.chains] == ["A"]
+        assert kept.ca_xyz.shape == (3, 3)
+
+    def test_the_error_and_the_readers_note_say_the_same_thing(self) -> None:
+        """Read from a file, the reader's note and the refusal open with the same sentence."""
+        from dodo.io import parse_pdb_lines
+
+        # ATOM records throughout, which is how RCSB writes a nucleic-acid chain. (DODO's own
+        # writer would emit HETATM for them, and the reader drops non-polymer HETATM.)
+        source = protein_and_dna()
+        lines = []
+        for atom in range(source.n_atoms):
+            residue = int(source.residue_index[atom])
+            chain = source.chains[int(source.chain_index[residue])].chain_id
+            x, y, z = source.xyz[atom]
+            number = int(source.residue_number[residue])
+            lines.append(
+                f"ATOM  {atom + 1:5d} {source.atom_name[atom]!s:<4} "
+                f"{source.residue_name[residue]!s:>3} {chain}{number:4d}"
+                f"    {x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {source.element[atom]!s:>2}"
+            )
+        structure = parse_pdb_lines(lines)
+        assert [(c.chain_id, len(c)) for c in structure.chains] == [("A", 3), ("B", 3)]
+        note = next(note for note in structure.notes if "is not protein" in note)
+        with pytest.raises(EmptyStructureError) as raised:
+            _ = structure.ca_xyz
+
+        first_sentence = note.split(" DODO models")[0]
+        assert first_sentence.startswith("Chain 'B' is not protein: none of its 3 residue(s)")
+        assert first_sentence.endswith("as for DNA, RNA or a lipid.")
+        assert str(raised.value).startswith(first_sentence)
+        assert "DODO models polypeptides only -- one alpha carbon per residue --" in note
+        assert "DODO models polypeptides only -- one alpha carbon per residue --" in str(
+            raised.value
+        )
+
+    def test_a_structure_with_no_alpha_carbons_at_all_is_not_told_to_keep_its_protein(self) -> None:
+        structure = protein_and_dna()
+        dna_only = structure.select_residues(structure.chain_index == 1)
+        with pytest.raises(EmptyStructureError) as raised:
+            _ = dna_only.ca_xyz
+        message = str(raised.value)
+        assert "Chain 'B' is not protein" in message
+        assert "No chain of this structure has alpha carbons at all." in message
+        assert "select_residues" not in message
+
+    def test_a_stray_residue_beside_a_non_protein_chain_is_reported_as_well(self) -> None:
+        structure = protein_and_dna()
+        keep = np.ones(structure.n_atoms, dtype=bool)
+        keep[5] = False  # the CA of A:SER2
+        assert str(structure.atom_name[5]) == "CA"
+        with pytest.raises(EmptyStructureError) as raised:
+            _ = structure.select_atoms(keep).ca_xyz
+        message = str(raised.value)
+        assert message.startswith("Chain 'B' is not protein")
+        assert "In addition, 1 residue(s) have no CA atom: A:SER2." in message
+
+    def test_a_single_residue_without_ca_in_a_protein_chain_keeps_the_plain_message(self) -> None:
+        """An incomplete residue is not a non-protein chain, and is not described as one."""
+        structure = make_structure(6)
+        keep = structure.atom_name != "CA"
+        keep |= structure.residue_index != 3
+        with pytest.raises(EmptyStructureError) as raised:
+            _ = structure.select_atoms(keep).ca_xyz
+        assert str(raised.value) == (
+            "1 residue(s) have no CA atom: ALA4. DODO needs an alpha carbon for every residue."
+        )
+        assert "protein" not in str(raised.value)
+
+    def test_a_structure_without_chain_views_keeps_the_plain_message(self) -> None:
+        structure = protein_and_dna()
+        structure.chains = []
+        with pytest.raises(
+            EmptyStructureError, match=r"3 residue\(s\) have no CA atom: DA1, DT2, DG3"
+        ):
+            _ = structure.ca_xyz
+
+    def test_alpha_carbons_everywhere_is_still_no_error(self) -> None:
+        assert make_structure(5).ca_indices.tolist() == [1, 5, 9, 13, 17]

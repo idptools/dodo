@@ -31,12 +31,19 @@ Three ways a pair of domains ends up in one unit
    ``assign_regions_from_spec`` this took a C-N bond from 1.334 A to 93.479 A while reporting
    "their relative position is not ours to change".
 2. **A link that will not be rebuilt.** Residues between two folded domains that DODO is going
-   to skip -- anything under ``min_length`` -- keep their input coordinates, so they are a rigid
-   link and their neighbours are one unit. Without this, ``rebuild(min_length=50)`` on dnmt3a
-   stretched a peptide bond to 33.605 A.
+   to leave alone -- anything under ``min_length``, or a region with residues missing from the
+   middle of it -- keep their input coordinates, so they are a rigid link and their neighbours
+   are one unit. Without this, ``rebuild(min_length=50)`` on dnmt3a stretched a peptide bond to
+   33.605 A.
 3. **An interface.** Two domains in contact. This is the complex case, and it is the only one of
    the three that is a judgement call rather than a fact; see
    :data:`~dodo.constants.INTERFACE_MIN_RESIDUE_PAIRS` for why the threshold errs toward locking.
+
+The link itself, and any *terminal* region left alone the same way, rides along with the unit
+as a **passenger** (:attr:`RigidUnit.passengers`): it is not a folded domain, but it is bonded
+to one and its coordinates are final, so it has to move when that domain does. Holding the two
+flanking domains together was not enough -- the unit moved and the link stayed where the input
+had it, 125 and 132 A from the domains at its two ends on p300 under ``min_length=51``.
 
 Rules 1 and 2 are properties of the chain, so they hold for a single-chain input too. Rule 3 is
 restricted to pairs of domains in *different* chains by default: two folded domains of one chain
@@ -62,7 +69,7 @@ from ..constants import (
 from ..exceptions import GeometryError, InvalidRegionError
 from ..geometry.transforms import superpose
 from ..structure import Domain, DomainKind, Structure
-from .unmodelled import skipped_for_length
+from .unmodelled import NumberingBreak, kept_as_input, numbering_breaks
 
 __all__ = [
     "Assembly",
@@ -149,6 +156,14 @@ class RigidUnit:
     domains: list[Domain]
     #: Why each merge happened, in the order the merges were made. Report text.
     reasons: tuple[str, ...] = ()
+    #: Regions that are not folded domains but move with this unit all the same: disordered
+    #: regions that will keep their input coordinates (see
+    #: :func:`~dodo.construct.unmodelled.kept_as_input`) and are bonded to one of its domains.
+    #:
+    #: They are not members -- a unit is still counted, reported and joined by its folded
+    #: domains -- but every coordinate operation below covers them, because a region that is not
+    #: going to be rebuilt has no other way of following the domain it is attached to.
+    passengers: list[Domain] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.domains:
@@ -170,15 +185,22 @@ class RigidUnit:
         return self.domains[0].structure
 
     @property
+    def bodies(self) -> list[Domain]:
+        """Everything that moves when this unit does, in residue order: domains and passengers."""
+        if not self.passengers:
+            return self.domains
+        return sorted([*self.domains, *self.passengers], key=lambda d: d.span.start)
+
+    @property
     def n_atoms(self) -> int:
-        """Total atoms across every domain of this unit."""
-        return sum(len(d.xyz) for d in self.domains)
+        """Total atoms across every domain and passenger of this unit."""
+        return sum(len(d.xyz) for d in self.bodies)
 
     @property
     def atom_mask(self) -> np.ndarray:
         """Boolean mask over the parent structure's atoms selecting this unit."""
         mask = np.zeros(self.structure.n_atoms, dtype=bool)
-        for domain in self.domains:
+        for domain in self.bodies:
             mask[domain.atom_slice] = True
         return mask
 
@@ -188,7 +210,16 @@ class RigidUnit:
 
         A copy, not a view: a unit's domains occupy disjoint slices of the parent array.
         """
-        return np.concatenate([d.xyz for d in self.domains], axis=0)
+        return np.concatenate([d.xyz for d in self.bodies], axis=0)
+
+    def snapshot(self) -> list[np.ndarray]:
+        """Copy the coordinates of everything this unit moves, to :meth:`restore` later."""
+        return [body.xyz.copy() for body in self.bodies]
+
+    def restore(self, snapshot: list[np.ndarray]) -> None:
+        """Put back coordinates taken with :meth:`snapshot`."""
+        for body, coords in zip(self.bodies, snapshot, strict=True):
+            body.xyz[:] = coords
 
     def chain_ids(self) -> tuple[str, ...]:
         """Chain ids this unit spans, in structure order, without repeats."""
@@ -212,8 +243,8 @@ class RigidUnit:
         return centre, float(np.linalg.norm(coords - centre, axis=1).max())
 
     def translate(self, vector: Sequence[float] | np.ndarray) -> None:
-        """Translate every domain of the unit."""
-        for domain in self.domains:
+        """Translate every domain and passenger of the unit."""
+        for domain in self.bodies:
             domain.translate(vector)
 
     def rotate(self, rotation: np.ndarray, about: np.ndarray) -> None:
@@ -223,7 +254,7 @@ class RigidUnit:
         centroid, which for a multi-domain unit is the one thing it must never be.
         """
         about = np.asarray(about, dtype=np.float64)
-        for domain in self.domains:
+        for domain in self.bodies:
             domain.rotate(rotation, about=about)
 
     def describe(self, structure: Structure | None = None) -> str:
@@ -236,7 +267,12 @@ class RigidUnit:
             last = int(structure.residue_number[domain.span.stop - 1])
             parts.append(f"{chain_id}:{first}-{last}")
         reasons = f" [{'; '.join(self.reasons)}]" if self.reasons else ""
-        return f"unit {self.index}: " + ", ".join(parts) + reasons
+        carried = (
+            f" (carrying {len(self.passengers)} region(s) that keep their input coordinates)"
+            if self.passengers
+            else ""
+        )
+        return f"unit {self.index}: " + ", ".join(parts) + reasons + carried
 
 
 @dataclass(slots=True)
@@ -263,9 +299,7 @@ class Assembly:
 
     def same_unit(self, first: Domain, second: Domain) -> bool:
         """Report whether both domains move together."""
-        return (
-            self._unit_of_start[first.span.start] == self._unit_of_start[second.span.start]
-        )
+        return self._unit_of_start[first.span.start] == self._unit_of_start[second.span.start]
 
     @property
     def locked_interfaces(self) -> list[Interface]:
@@ -357,10 +391,16 @@ def _contacts_between_domains(
     Returns ``{(i, j): (residue_pairs, atom_pairs)}`` for pairs with at least one contact, where
     ``i < j`` index into ``domains``.
 
-    Two-stage by design. A bounding-sphere test rejects most pairs for the cost of one vector
-    norm, which is what keeps this tractable on an assembly: on a large complex the great
-    majority of domain pairs are nowhere near each other, and building a spatial index for those
-    is pure waste. Only survivors get a KD-tree query.
+    Two-stage by design. A bounding-sphere test rejects most pairs cheaply, which is what keeps
+    this tractable on an assembly: on a large complex the great majority of domain pairs are
+    nowhere near each other, and building a spatial index for those is pure waste. Only
+    survivors get a KD-tree query.
+
+    The bounding-sphere test itself runs off a KD-tree of the sphere centres, queried at the
+    largest reach any pair could have and then filtered with each pair's own. It used to compare
+    every centre with every other through an ``(n, n, 3)`` array, which is where the memory went
+    on an assembly: MEASURED at 256 MB for 2,000 domains and 2.9 GB for 6,752, against 0.1 and
+    0.3 MB here, with the same contacts found in the same order.
 
     Every pair is measured, including the intra-chain pairs that will not be locked: a contact
     DODO is prepared to break is exactly what a user needs to see in the report, and the
@@ -378,9 +418,16 @@ def _contacts_between_domains(
         centres[k] = coords.mean(axis=0)
         radii[k] = np.linalg.norm(coords - centres[k], axis=1).max()
 
-    separation = np.linalg.norm(centres[:, None, :] - centres[None, :, :], axis=-1)
-    reachable = separation <= (radii[:, None] + radii[None, :] + radius)
-    candidates = np.triu(reachable, k=1)
+    # Every pair within the largest reach any pair could have (a hair more, so that the tree's
+    # own rounding can only ever admit a pair, never lose one), then the exact per-pair test.
+    widest = 2.0 * float(radii.max()) + radius
+    pairs = cKDTree(centres).query_pairs(widest * (1.0 + 1e-9) + 1e-9, output_type="ndarray")
+    first, second = pairs[:, 0], pairs[:, 1]
+    separation = np.linalg.norm(centres[first] - centres[second], axis=1)
+    pairs = pairs[separation <= (radii[first] + radii[second] + radius)]
+    # query_pairs returns i < j in no particular order; restore row-major order so that units,
+    # interfaces and progress come out exactly as they did from the dense comparison.
+    pairs = pairs[np.lexsort((pairs[:, 1], pairs[:, 0]))]
 
     trees: dict[int, cKDTree] = {}
 
@@ -389,8 +436,7 @@ def _contacts_between_domains(
             trees[k] = cKDTree(domains[k].xyz)
         return trees[k]
 
-    for i, j in zip(*np.nonzero(candidates), strict=True):
-        i, j = int(i), int(j)
+    for i, j in pairs.tolist():
         if on_progress is not None:
             on_progress(1)
         hits = tree_for(i).sparse_distance_matrix(tree_for(j), radius, output_type="ndarray")
@@ -485,6 +531,8 @@ def find_rigid_units(
     joined = _DisjointSet(len(domains))
     index_of_start = {d.span.start: k for k, d in enumerate(domains)}
     reasons: dict[int, list[str]] = {}
+    # Once for the whole structure: every rule-2 decision below and every passenger needs it.
+    breaks = numbering_breaks(structure)
 
     def merge(a: int, b: int, reason: str) -> None:
         root_a, root_b = joined.find(a), joined.find(b)
@@ -517,13 +565,11 @@ def find_rigid_units(
             # over whatever is actually there so a caller-supplied assignment cannot slip past.
             gap = [
                 d
-                for d in structure.chains[
-                    int(structure.chain_index[previous.span.start])
-                ].domains
+                for d in structure.chains[int(structure.chain_index[previous.span.start])].domains
                 if previous.span.stop <= d.span.start and d.span.stop <= current.span.start
             ]
             if gap and all(
-                d.kind is DomainKind.IDR and skipped_for_length(structure, d.span, min_length)
+                d.kind is DomainKind.IDR and kept_as_input(structure, d.span, min_length, breaks)
                 for d in gap
             ):
                 merge(a, b, REASON_UNBUILT_LINK)
@@ -569,11 +615,14 @@ def find_rigid_units(
             replace(interface, preserved=joined.find(i) == joined.find(j))
             for interface, (i, j) in zip(assembly.interfaces, interface_members, strict=True)
         ]
-        if not lock_intra_chain_interfaces:
+        # Not under lock_chains: there every folded domain of a chain is already in one unit,
+        # so "were not locked" would be untrue of an arrangement that is being held.
+        if not lock_intra_chain_interfaces and not lock_chains:
             assembly.notes.append(
                 "intra-chain contacts between folded domains were not locked; that arrangement "
                 "is what folded-domain repositioning exists to re-sample. Pass "
-                "lock_intra_chain_interfaces=True to hold them too."
+                "lock_intra_chain_interfaces=True (--lock-intra-chain-interfaces on the command "
+                "line) to hold them too."
             )
     else:
         assembly.notes.append(
@@ -582,7 +631,40 @@ def find_rigid_units(
         )
 
     _build_units(assembly, domains, joined, reasons)
+    _attach_passengers(assembly, structure, min_length=min_length, breaks=breaks)
     return assembly
+
+
+def _attach_passengers(
+    assembly: Assembly,
+    structure: Structure,
+    *,
+    min_length: int,
+    breaks: Sequence[NumberingBreak],
+) -> None:
+    """Give every region that keeps its input coordinates to the unit it is bonded to.
+
+    A kept region between two folded domains has already put them in one unit (rule 2), so it
+    joins that one. A kept region at a chain terminus joins the unit of its only folded
+    neighbour. A kept region with no folded neighbour at all -- a chain that is one short
+    disordered region -- is bonded to nothing that moves, and stays where it is.
+    """
+    for chain in structure.chains:
+        ordered = sorted(chain.domains, key=lambda d: d.span.start)
+        for position, domain in enumerate(ordered):
+            if domain.kind is not DomainKind.IDR:
+                continue
+            if not kept_as_input(structure, domain.span, min_length, breaks):
+                continue
+            neighbours = []
+            if position > 0 and ordered[position - 1].span.stop == domain.span.start:
+                neighbours.append(ordered[position - 1])
+            if position + 1 < len(ordered) and ordered[position + 1].span.start == domain.span.stop:
+                neighbours.append(ordered[position + 1])
+            for neighbour in neighbours:
+                if neighbour.kind is DomainKind.FOLDED:
+                    assembly.unit_of(neighbour).passengers.append(domain)
+                    break
 
 
 def _build_units(
@@ -660,8 +742,7 @@ def units_from_spec(
             chain = by_chain.get(str(chain_id))
             if chain is None:
                 raise InvalidRegionError(
-                    f"Chain {chain_id!r} is not in this structure. "
-                    f"Available: {sorted(by_chain)}."
+                    f"Chain {chain_id!r} is not in this structure. Available: {sorted(by_chain)}."
                 )
             chain_index = next(
                 k for k, other in enumerate(structure.chains) if other.chain_id == chain.chain_id
@@ -687,6 +768,9 @@ def units_from_spec(
 
     assembly = Assembly(notes=["rigid units supplied by the caller; no contacts were measured"])
     _build_units(assembly, domains, joined, reasons)
+    _attach_passengers(
+        assembly, structure, min_length=min_length, breaks=numbering_breaks(structure)
+    )
     return assembly
 
 

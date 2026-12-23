@@ -20,10 +20,12 @@ Two conventions, stated once and enforced everywhere
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from itertools import pairwise
+from typing import Final
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -37,6 +39,7 @@ from .constants import (
 from .exceptions import EmptyStructureError, GeometryError, InvalidRegionError
 
 __all__ = [
+    "IDENTIFIER_WIDTHS",
     "Chain",
     "Domain",
     "DomainKind",
@@ -53,6 +56,100 @@ __all__ = [
 _PREDICTED_METHODS: frozenset[str] = frozenset(
     {"THEORETICAL MODEL", "PREDICTED", "COMPUTATIONAL MODEL", "IN SILICO MODEL"}
 )
+
+
+#: Characters of each per-atom / per-residue identifier a :class:`Structure` stores.
+#:
+#: These four are fixed-width on purpose: the PDB writer lays each one into a fixed column
+#: (atom name 13-16, residue name 18-20, insertion code 27, element 77-78), so a wider value
+#: cannot be written without shifting every column after it. A value longer than its width is
+#: clipped by :meth:`Structure.from_atom_records` and the clipping is recorded in
+#: :attr:`Structure.notes` -- it is never silent.
+#:
+#: Chain ids are deliberately absent. They are held as Python strings on :class:`Chain`, not in
+#: an array, and both writers handle any length (PDB remaps to single characters and says so,
+#: mmCIF writes them as they are), so they are never clipped at all.
+IDENTIFIER_WIDTHS: Final[dict[str, int]] = {
+    "atom_name": 4,
+    "element": 2,
+    "residue_name": 3,
+    "insertion_code": 1,
+}
+
+
+#: The chain-id width that is read without a second pass. Not a limit: a longer id is read at
+#: its own width. Four covers every PDB id and the ``label_asym_id`` of all but the largest
+#: mmCIF assemblies, so the common case costs one conversion.
+_USUAL_CHAIN_ID_WIDTH: Final[int] = 4
+
+
+def _one_letter(residue_names: np.ndarray) -> str:
+    """One-letter sequence for an array of three-letter residue names."""
+    return "".join(THREE_TO_ONE.get(str(name), "X") for name in residue_names)
+
+
+def _probe(values: object, width: int) -> tuple[np.ndarray, np.ndarray | None]:
+    """Read strings at ``width + 1`` characters and say which of them are longer than ``width``.
+
+    numpy clips a string that does not fit its dtype without raising or warning, so "did
+    anything get clipped" cannot be asked of the stored array. Reading at the natural width
+    answers it but costs twice the conversion (measured 2.0 ms against 1.1 ms for 61,511
+    names). Reading one character wider costs nothing extra and answers it just as well: a
+    value is over-wide exactly when it has a character in the extra position.
+
+    Returns the probe array and a mask of the over-wide entries, or ``None`` for the mask when
+    there are none -- which is every call on ordinary input.
+    """
+    probe = np.ascontiguousarray(values, dtype=f"U{width + 1}")
+    if probe.ndim != 1 or probe.shape[0] == 0:
+        return probe, None
+    # A numpy unicode array is four bytes per character, zero-padded on the right.
+    over_wide = probe.view(np.uint32).reshape(probe.shape[0], width + 1)[:, width] != 0
+    return probe, (over_wide if over_wide.any() else None)
+
+
+def _fixed_width(
+    values: object, field_name: str, notes: list[str]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Store identifiers at their field's fixed width, noting any that had to be clipped.
+
+    Returns the stored array and the same values unclipped, for anything that has to be
+    decided on what the caller actually passed.
+    """
+    width = IDENTIFIER_WIDTHS[field_name]
+    probe, over_wide = _probe(values, width)
+    stored = probe.astype(f"<U{width}")
+    if over_wide is None:
+        return stored, probe
+    full = np.asarray(values, dtype=np.str_)
+    clipped = np.unique(full[over_wide])
+    label = field_name.replace("_", " ")
+    examples = ", ".join(f"{value!s}->{value[:width]!s}" for value in clipped[:5])
+    more = f" and {clipped.size - 5} more" if clipped.size > 5 else ""
+    notes.append(
+        f"{clipped.size} {label}(s) are longer than the {width} character(s) a Structure "
+        f"stores for that field and were clipped ({examples}{more}). A clipped label can read "
+        f"as a different one, so check what the input calls these."
+    )
+    return stored, full
+
+
+def _full_width(values: object, usual_width: int) -> np.ndarray:
+    """Read strings at whatever width holds them whole, cheaply when they are short."""
+    probe, over_wide = _probe(values, usual_width)
+    return probe if over_wide is None else np.asarray(values, dtype=np.str_)
+
+
+def _rebound(domain: Domain, structure: Structure) -> Domain:
+    """Copy ``domain`` onto ``structure``, sharing no mutable state with the original.
+
+    ``dataclasses.replace`` copies field *references*, so the copy used to hold the very same
+    ``rebuilt_loops`` set as its source. Every copy of a structure therefore shared one set per
+    domain: marking a loop rebuilt in one model of an ensemble marked it in the base structure
+    and in every model built afterwards, and through ``rebuild(structure, strategy="preset")``
+    in the caller's own structure too.
+    """
+    return replace(domain, structure=structure, rebuilt_loops=set(domain.rebuilt_loops))
 
 
 def classify_experimental_method(declared: str | None) -> str | None:
@@ -212,7 +309,7 @@ class Domain:
         * **A region whose build failed.** Its input coordinates are deliberately left in
           place, so it is input geometry too.
 
-        Both used to be reported as DODO's work. 
+        Both used to be reported as DODO's work.
         """
         spans: list[Span] = []
         if self.kind is DomainKind.IDR and self.rebuilt:
@@ -244,8 +341,14 @@ class Domain:
 
     @property
     def sequence(self) -> str:
-        """One-letter sequence of this domain."""
-        return self.structure.sequence[self.span.slice]
+        """One-letter sequence of this domain.
+
+        Sliced before it is joined. Building the whole structure's sequence and slicing the
+        string cost one pass over every residue per call, which is quadratic when it is asked
+        once per region: measured at 696 chains and 186,744 residues, 12.1 s for one call per
+        IDR against 0.9 ms this way, for the identical strings.
+        """
+        return _one_letter(self.structure.residue_name[self.span.slice])
 
     @property
     def n_terminal_ca(self) -> np.ndarray | None:
@@ -340,8 +443,12 @@ class Chain:
 
     @property
     def sequence(self) -> str:
-        """Observed one-letter sequence of this chain."""
-        return self.structure.sequence[self.span.slice]
+        """Observed one-letter sequence of this chain.
+
+        Sliced before it is joined, for the reason given on :attr:`Domain.sequence`: one call
+        per chain used to cost 16 s at 696 chains, against 24 ms now.
+        """
+        return _one_letter(self.structure.residue_name[self.span.slice])
 
     @property
     def ca_xyz(self) -> np.ndarray:
@@ -563,22 +670,81 @@ class Structure:
         EmptyStructureError
             If any residue has no alpha carbon. Every downstream geometric operation
             assumes one exists, so failing here with a clear message beats failing
-            later with an index error.
+            later with an index error. When a whole chain has none, the message says the
+            chain is not protein, names it, and says how to leave it out.
         """
         is_ca = self.atom_name == "CA"
         idx = np.full(self.n_residues, -1, dtype=np.int64)
         idx[self.residue_index[is_ca]] = np.flatnonzero(is_ca)
-        missing = np.flatnonzero(idx < 0)
-        if missing.size:
-            preview = ", ".join(
-                f"{self.residue_name[i]}{self.residue_number[i]}" for i in missing[:5]
+        if idx.size and int(idx.min()) < 0:
+            raise EmptyStructureError(self._missing_ca_message(idx < 0))
+        return idx
+
+    def _missing_ca_message(self, lacking: np.ndarray) -> str:
+        """Explain residues with no alpha carbon, telling a non-protein chain from a defect.
+
+        Two different situations end here and they need different advice. A residue or two
+        without a CA inside a protein chain is an incomplete model. A chain in which NO residue
+        has one is not a protein at all -- DNA, RNA, a lipid written as ATOM records -- and
+        listing "DA1, DT2, DG3 have no CA atom" for it describes the symptom residue by
+        residue without ever saying what the thing is or what to do about it. The reader
+        already says so in its notes (``Chain 'B' is not protein: ...``); this says the same
+        thing, in the same words, at the point where the structure is actually refused.
+        """
+        non_protein = [
+            chain for chain in self.chains if len(chain) and bool(lacking[chain.span.slice].all())
+        ]
+        elsewhere = lacking.copy()
+        for chain in non_protein:
+            elsewhere[chain.span.slice] = False
+        stray = np.flatnonzero(elsewhere)
+
+        parts: list[str] = []
+        if non_protein:
+            for chain in non_protein[:5]:
+                names = Counter(str(name) for name in self.residue_name[chain.span.slice])
+                listed = ", ".join(f"{name} x{count}" for name, count in names.most_common(5))
+                if len(names) > 5:
+                    listed += f" and {len(names) - 5} more"
+                parts.append(
+                    f"Chain {chain.chain_id!r} is not protein: none of its {len(chain)} "
+                    f"residue(s) ({listed}) has an alpha carbon, as for DNA, RNA or a lipid."
+                )
+            if len(non_protein) > 5:
+                parts.append(f"So are {len(non_protein) - 5} more chain(s).")
+            parts.append(
+                "DODO models polypeptides only -- one alpha carbon per residue -- so it cannot "
+                "work on this structure while such a chain is in it."
             )
-            more = f" (and {missing.size - 5} more)" if missing.size > 5 else ""
-            raise EmptyStructureError(
-                f"{missing.size} residue(s) have no CA atom: {preview}{more}. "
+            if len(non_protein) == len(self.chains):
+                parts.append("No chain of this structure has alpha carbons at all.")
+            else:
+                indices = sorted({int(self.chain_index[c.span.start]) for c in non_protein})
+                keep = (
+                    f"structure.chain_index != {indices[0]}"
+                    if len(indices) == 1
+                    else f"~np.isin(structure.chain_index, {indices})"
+                )
+                parts.append(
+                    f"Remove the chain from the file, or keep only the protein chains in "
+                    f"Python with structure.select_residues({keep})."
+                )
+        if stray.size:
+            # Chain-qualified only when chains are already being discussed; on its own this
+            # sentence is the message it has always been.
+            preview = ", ".join(
+                self.residue_label(int(i))
+                if non_protein
+                else f"{self.residue_name[i]}{self.residue_number[i]}"
+                for i in stray[:5]
+            )
+            more = f" (and {stray.size - 5} more)" if stray.size > 5 else ""
+            prefix = "In addition, " if non_protein else ""
+            parts.append(
+                f"{prefix}{stray.size} residue(s) have no CA atom: {preview}{more}. "
                 f"DODO needs an alpha carbon for every residue."
             )
-        return idx
+        return " ".join(parts)
 
     @property
     def ca_xyz(self) -> np.ndarray:
@@ -604,7 +770,7 @@ class Structure:
     @property
     def sequence(self) -> str:
         """One-letter sequence of the whole structure, in residue order."""
-        return "".join(THREE_TO_ONE.get(str(name), "X") for name in self.residue_name)
+        return _one_letter(self.residue_name)
 
     @property
     def atom_masses(self) -> np.ndarray:
@@ -712,12 +878,16 @@ class Structure:
             ``(n_query, 3)`` candidate positions.
         query_residue_index
             Residue index each query point belongs to. When given together with
-            ``exclude_within``, contacts to residues within that separation are not
-            counted as clashes -- adjacent residues are covalently bonded at 3.8 A and
-            next-nearest are angle-constrained to 5-7.5 A, so counting either as a
+            ``exclude_within``, contacts to residues within that separation **in the same
+            chain** are not counted as clashes -- adjacent residues are covalently bonded at
+            3.8 A and next-nearest are angle-constrained to 5-7.5 A, so counting either as a
             clash makes every valid backbone look like a collision. The pre-rewrite
             whole-structure clash check had no such exclusion and duly reported every
             peptide bond.
+
+            The exemption stops at a chain boundary. Residue indices run on across chains,
+            so the last residue of one chain and the first of the next differ by one without
+            being bonded; exempting them hid a real collision between two chain termini.
         cutoff
             Clash distance in Angstroms.
         obstacle_atom_mask
@@ -764,12 +934,24 @@ class Structure:
                 f"query_residue_index has {query_residue_index.size} entries but there "
                 f"are {query_xyz.shape[0]} query points."
             )
+        if query_residue_index.size and (
+            int(query_residue_index.min()) < 0 or int(query_residue_index.max()) >= self.n_residues
+        ):
+            raise GeometryError(
+                f"query_residue_index must name residues of this structure (0 to "
+                f"{self.n_residues - 1}), got values from {int(query_residue_index.min())} to "
+                f"{int(query_residue_index.max())}."
+            )
         obstacle_residues = self.residue_index[obstacle_indices]
+        obstacle_chains = self.chain_index[obstacle_residues]
+        query_chains = self.chain_index[query_residue_index]
         for i, hits in enumerate(neighbours):
             if not hits:
                 continue
             separation = np.abs(obstacle_residues[hits] - query_residue_index[i])
-            clashing[i] = bool(np.any(separation > exclude_within))
+            # Sequence neighbours are exempt only where they can be bonded: in the same chain.
+            exempt = (separation <= exclude_within) & (obstacle_chains[hits] == query_chains[i])
+            clashing[i] = bool(np.any(~exempt))
         return clashing
 
     def radius_of_gyration(self, span: Span | None = None, mass_weighted: bool = False) -> float:
@@ -889,7 +1071,7 @@ class Structure:
                 uniprot_id=chain.uniprot_id,
                 full_sequence=chain.full_sequence,
             )
-            new_chain.domains = [replace(domain, structure=new) for domain in chain.domains]
+            new_chain.domains = [_rebound(domain, new) for domain in chain.domains]
             new.chains.append(new_chain)
 
         new.validate()
@@ -963,20 +1145,30 @@ class Structure:
             notes=list(self.notes),
         )
 
-        def clip(span: Span, *, with_anchors: bool) -> Span | None:
-            """Map a span through the remap, dropping residues that did not survive."""
+        def clip(span: Span, *, within: Span | None = None) -> Span | None:
+            """Map a span through the remap, dropping residues that did not survive.
+
+            ``within`` is the surviving span of the chain the region belongs to. Given, the
+            result carries anchors; omitted, it carries none.
+            """
             surviving = remap[span.start : span.stop]
             surviving = surviving[surviving >= 0]
             if surviving.size == 0:
                 return None
             start, stop = int(surviving[0]), int(surviving[-1]) + 1
-            if not with_anchors:
+            if within is None:
                 return Span(start, stop)
             # An anchor is a fixed residue OUTSIDE the span. If it was dropped, the nearest
             # surviving residue on that side becomes the anchor -- and if there is none, the
             # span is now terminal, which is exactly what a None anchor means.
-            n_anchor = start - 1 if start > 0 else None
-            c_anchor = stop if stop < new.n_residues else None
+            #
+            # "On that side" means in the same CHAIN. Residue indices run on across chains, so
+            # `start - 1` at the first surviving residue of a chain is the last residue of the
+            # chain before it: a residue the region is not bonded to and must not be built from.
+            # Bounding by the structure instead of by the chain handed a region of chain B an
+            # anchor in chain A.
+            n_anchor = start - 1 if start > within.start else None
+            c_anchor = stop if stop < within.stop else None
             if span.n_anchor is None:
                 n_anchor = None
             if span.c_anchor is None:
@@ -985,7 +1177,7 @@ class Structure:
 
         kept_chain_indices: list[int] = []
         for chain_index, chain in enumerate(self.chains):
-            chain_span = clip(chain.span, with_anchors=False)
+            chain_span = clip(chain.span)
             if chain_span is None:
                 continue
             kept_chain_indices.append(chain_index)
@@ -997,7 +1189,7 @@ class Structure:
                 full_sequence=chain.full_sequence,
             )
             for domain in chain.domains:
-                domain_span = clip(domain.span, with_anchors=True)
+                domain_span = clip(domain.span, within=chain_span)
                 if domain_span is None:
                     continue
                 # Loop indices are positional, and `rebuilt_loops` holds indices -- so a
@@ -1006,7 +1198,7 @@ class Structure:
                 loops: list[Span] = []
                 rebuilt_loops: set[int] = set()
                 for old_index, original in enumerate(domain.loops):
-                    clipped = clip(original, with_anchors=True)
+                    clipped = clip(original, within=chain_span)
                     if clipped is None:
                         continue
                     if old_index in domain.rebuilt_loops:
@@ -1062,7 +1254,7 @@ class Structure:
                 uniprot_id=chain.uniprot_id,
                 full_sequence=chain.full_sequence,
             )
-            new_chain.domains = [replace(domain, structure=new) for domain in chain.domains]
+            new_chain.domains = [_rebound(domain, new) for domain in chain.domains]
             new.chains.append(new_chain)
         return new
 
@@ -1155,14 +1347,14 @@ class Structure:
         cls,
         *,
         xyz: np.ndarray,
-        atom_name: Sequence[str],
-        element: Sequence[str],
-        residue_name: Sequence[str],
-        residue_number: Sequence[int],
-        chain_id: Sequence[str],
-        insertion_code: Sequence[str] | None = None,
-        b_factor: Sequence[float] | None = None,
-        occupancy: Sequence[float] | None = None,
+        atom_name: Sequence[str] | np.ndarray,
+        element: Sequence[str] | np.ndarray,
+        residue_name: Sequence[str] | np.ndarray,
+        residue_number: Sequence[int] | np.ndarray,
+        chain_id: Sequence[str] | np.ndarray,
+        insertion_code: Sequence[str] | np.ndarray | None = None,
+        b_factor: Sequence[float] | np.ndarray | None = None,
+        occupancy: Sequence[float] | np.ndarray | None = None,
         source: str | None = None,
     ) -> Structure:
         """Build a :class:`Structure` from flat per-atom records.
@@ -1178,6 +1370,12 @@ class Structure:
         chain id from being merged, which is how the pre-rewrite reader silently lost
         half the atoms in an interleaved file.
 
+        Chain ids are kept at whatever length they arrive, so two chains can never merge
+        because their ids share a prefix. Atom names, element symbols, residue names and
+        insertion codes are stored at the fixed widths in :data:`IDENTIFIER_WIDTHS`; a longer
+        value is clipped, and the clipping is recorded in :attr:`notes` rather than applied
+        silently. Residue boundaries are decided before any clipping.
+
         All input sequences must have the same length as ``xyz``.
         """
         xyz = np.ascontiguousarray(xyz, dtype=np.float64)
@@ -1185,14 +1383,30 @@ class Structure:
         if n == 0:
             raise EmptyStructureError(f"No atoms to build a structure from (source: {source!r}).")
 
-        atom_name_arr = np.asarray(atom_name, dtype="<U4")
-        element_arr = np.asarray([str(e).upper() for e in element], dtype="<U2")
-        residue_name_arr = np.asarray(residue_name, dtype="<U3")
+        # Nothing is decided on a clipped value. Three things used to go wrong when the arrays
+        # were created at their storage width directly, because numpy clips a string to its
+        # dtype without a word:
+        #
+        # * chain ids "AAAAA" and "AAAAB" both became "AAAA", and the two chains merged;
+        # * insertion codes sharing a first character merged two residues into one;
+        # * a residue name "GLYX" became "GLY" -- a different, real residue.
+        #
+        # Chain ids now keep their full length (see IDENTIFIER_WIDTHS for why that is safe),
+        # residue boundaries are found on the unclipped insertion codes, and every clipped label
+        # is recorded in the notes.
+        clip_notes: list[str] = []
+        atom_name_arr, _ = _fixed_width(atom_name, "atom_name", clip_notes)
+        element_arr, _ = _fixed_width([str(e).upper() for e in element], "element", clip_notes)
+        residue_name_arr, _ = _fixed_width(residue_name, "residue_name", clip_notes)
         residue_number_arr = np.asarray(residue_number, dtype=np.int64)
-        chain_id_arr = np.asarray(chain_id, dtype="<U4")
-        insertion_arr = np.asarray(
-            [""] * n if insertion_code is None else insertion_code, dtype="<U1"
-        )
+        chain_id_arr = _full_width(chain_id, _USUAL_CHAIN_ID_WIDTH)
+        if insertion_code is None:
+            insertion_arr = np.zeros(n, dtype=f"<U{IDENTIFIER_WIDTHS['insertion_code']}")
+            insertion_full = insertion_arr
+        else:
+            insertion_arr, insertion_full = _fixed_width(
+                insertion_code, "insertion_code", clip_notes
+            )
         b_factor_arr = np.asarray(np.zeros(n) if b_factor is None else b_factor, dtype=np.float64)
         occupancy_arr = np.asarray(np.ones(n) if occupancy is None else occupancy, dtype=np.float64)
 
@@ -1209,12 +1423,14 @@ class Structure:
             if arr.shape[0] != n:
                 raise GeometryError(f"{label} has {arr.shape[0]} entries but xyz has {n} atoms.")
 
-        # A new residue begins wherever the identifying triple changes.
+        # A new residue begins wherever the identifying triple changes. Decided on the insertion
+        # codes as given, not as stored: two codes that differ only past the stored width are
+        # still two residues.
         changed = np.ones(n, dtype=bool)
         changed[1:] = (
             (chain_id_arr[1:] != chain_id_arr[:-1])
             | (residue_number_arr[1:] != residue_number_arr[:-1])
-            | (insertion_arr[1:] != insertion_arr[:-1])
+            | (insertion_full[1:] != insertion_full[:-1])
         )
         residue_index_arr = np.cumsum(changed) - 1
         n_residues = int(residue_index_arr[-1]) + 1
@@ -1271,21 +1487,26 @@ class Structure:
         # the pre-rewrite reader silently discarded roughly half the atoms of an
         # interleaved file -- but a repeated key still signals a malformed input, so
         # say so instead of leaving the caller to wonder why the residue count is high.
-        identifiers = [
-            (str(chain), int(number), str(icode))
-            for chain, number, icode in zip(
-                chain_ids_per_residue,
-                structure.residue_number,
-                structure.insertion_code,
+        identifiers = list(
+            zip(
+                chain_ids_per_residue.tolist(),
+                structure.residue_number.tolist(),
+                structure.insertion_code.tolist(),
                 strict=True,
             )
-        ]
+        )
+        # A dict, for an ordered set: first-repeat order is what the note prints, and membership
+        # has to be O(1). This was a list, so every repeated residue was searched for in the
+        # list of all the others -- 1.9 s on a 62,248-residue assembly whose copies reuse chain
+        # ids, against 4.5 ms.
         seen: set[tuple[str, int, str]] = set()
-        repeated_ids: list[tuple[str, int, str]] = []
+        repeated: dict[tuple[str, int, str], None] = {}
         for identifier in identifiers:
-            if identifier in seen and identifier not in repeated_ids:
-                repeated_ids.append(identifier)
+            if identifier in seen:
+                repeated.setdefault(identifier, None)
             seen.add(identifier)
+        repeated_ids = list(repeated)
+        structure.notes.extend(clip_notes)
         if repeated_ids:
             examples = ", ".join(
                 f"{chain}:{number}{icode}" for chain, number, icode in repeated_ids[:5]

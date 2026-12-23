@@ -18,8 +18,12 @@ import pytest
 
 from dodo.cli import main
 from dodo.constants import (
+    BACKBONE_ANGLE_OBSERVED_MAX,
+    BACKBONE_ANGLE_OBSERVED_MIN,
     C_O_BOND_LENGTH,
     CA_C_BOND_LENGTH,
+    CA_CA_BOND_LENGTH,
+    CA_CA_BOND_TOLERANCE,
     CA_CLASH_DISTANCE,
     N_CA_BOND_LENGTH,
 )
@@ -410,22 +414,55 @@ class TestAnchorObstacles:
                 assert key in strict, f"anchor side-chain {name} is never exempt"
                 assert key in relaxed, f"anchor side-chain {name} is never exempt"
 
-    @pytest.mark.slow
-    def test_a_relaxed_build_says_so(self) -> None:
+    def test_no_fixture_region_needs_the_relaxed_pass(self) -> None:
+        """The strict pass is the normal case, not a formality that always fails.
+
+        It used to fail every time: with the seam atoms in the request, the atom the first
+        residue had to be within reach of was also an obstacle 3.2 A wide. Measured before
+        pins, 52 of 52 regions on these three fixtures at seeds 1-4 were built relaxed, and
+        this test's predecessor could only check that the note was worded properly. Counted at
+        seeds 0-11 now: 0 of 156.
+        """
+        for name in ("dnmt3a", "arf19", "p300"):
+            for seed in (0, 1, 2):
+                report = rebuild(
+                    FIXTURES / f"{name}.pdb", seed=seed, backbone=False, progress=False
+                )
+                assert report.n_built == len(report.outcomes)
+                relaxed = [o for o in report.outcomes if o.relaxed_anchors]
+                assert not relaxed, (name, seed, relaxed)
+                assert "relaxed anchor exemption" not in report.summary()
+
+    def test_a_region_that_needs_the_relaxed_pass_says_so(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Whenever the fallback is used it must be visible, not silent.
 
-        The relaxed pass lets a region sit closer to its anchors' backbone than the clash
-        distance. That is a deliberate trade -- an unbuilt region is far more visible in a figure
-        than a marginal contact -- but the user has to be able to tell it happened.
+        Residues 843-845 of dnmt3a, cut out and rebuilt: three residues in a turn so tight that
+        no point of the circle leaves the one between the pins bridgeable, and the two the walk
+        then builds from the N-side pin cannot clear the backbone of the residues they close
+        onto. Nothing is forced here -- the strict walk is watched failing on its own.
         """
-        report = rebuild(DNMT3A, seed=0)
-        for outcome in report.outcomes:
-            if outcome.built and outcome.reason:
-                assert "relaxed anchor exemption" in outcome.reason, outcome.reason
-        # And the wording reaches the summary a CLI user actually reads.
-        relaxed = [o for o in report.outcomes if o.built and o.reason]
-        if relaxed:
-            assert "relaxed anchor exemption" in report.summary()
+        import dodo.construct.pipeline as pipeline
+
+        real = pipeline._walk_to_target
+        walks: list[tuple[int, bool]] = []
+
+        def spy(**kwargs: object) -> object:
+            result = real(**kwargs)
+            walks.append((len(kwargs["obstacles"]), result[0] is not None))  # type: ignore[arg-type, index]
+            return result
+
+        monkeypatch.setattr(pipeline, "_walk_to_target", spy)
+        _, report, outcome = _gap_rebuilt(843, 845)
+        (strict, strict_built), (relaxed, relaxed_built) = walks
+        assert not strict_built and relaxed_built
+        assert relaxed < strict, "the walk that worked had fewer atoms to avoid"
+        assert outcome.built and outcome.relaxed_anchors
+        assert outcome.reason.startswith("built against a relaxed anchor exemption")
+        summary = report.summary()
+        assert "1 region(s) needed a relaxed anchor exemption to be buildable" in summary
+        assert "843-845" in summary.split("needed a relaxed anchor exemption")[1]
 
     def test_proline_cd_is_exempt(self) -> None:
         """Proline's CD is bonded to its own backbone N, so it is 1-3 from the preceding C.
@@ -732,24 +769,54 @@ class TestForwardObstacleVisibility:
                 )
 
     @pytest.mark.slow
-    @pytest.mark.parametrize("seed", [0, 1, 2])
-    def test_a_failed_region_does_not_keep_an_earlier_build_on_top_of_it(self, seed: int) -> None:
-        # testing_translation.pdb has a 280-residue terminal IDR whose build fails on a broken
-        # input chain, and a connecting IDR that is built BEFORE it. Without the repair pass the
-        # connecting IDR landed 1.37-2.79 A from it, in output the report called built.
-        report = rebuild(
-            FIXTURES / "testing_translation.pdb",
-            n_models=1,
-            seed=seed,
-            backbone=False,
-            progress=False,
+    def test_a_failed_region_does_not_keep_an_earlier_build_on_top_of_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # dnmt3a's loop and connecting IDR are built BEFORE its 282-residue terminal IDR, so
+        # when that last build fails they have been placed without sight of the coordinates it
+        # keeps. The failure is forced -- the walk raises for that one region, as it does for
+        # real when a region is crowded out -- because no checked-in file fails naturally any
+        # more: this test used to lean on testing_translation.pdb, whose terminal IDR fails on
+        # out-of-order records, but that file's connecting IDR spans a break in the chain and is
+        # no longer built at all (see TestNumberingBreaks), leaving nothing built before the
+        # failure. MEASURED with the repair pass disabled, at these seeds: the connecting IDR
+        # lands 1.18, 1.31 and 0.72 A from the kept region. (Seeds re-picked when seam pins
+        # changed which conformer each seed draws; of seeds 0-15, five put an early build on
+        # the kept region without the repair pass and none does with it.)
+        import dodo.construct.pipeline as pipeline
+        from dodo.engines.walk import SelfAvoidingWalk
+        from dodo.exceptions import ExhaustedAttemptsError
+
+        generate = SelfAvoidingWalk.generate
+
+        def failing(self: object, request: object, obstacles: object, rng: object) -> object:
+            # 281 with its last residue pinned to the folded domain, 282 in the unpinned
+            # fallback the pipeline tries when that fails: both have to fail.
+            if request.n_residues in (281, 282):  # type: ignore[attr-defined]
+                raise ExhaustedAttemptsError("forced failure of the terminal IDR", attempts=40)
+            return generate(self, request, obstacles, rng)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(SelfAvoidingWalk, "generate", failing)
+
+        def closest(seed: int) -> float:
+            report = rebuild(DNMT3A, n_models=1, seed=seed, backbone=False, progress=False)
+            assert report.failures, "the forced failure did not happen"
+            return _min_built_to_kept_input(report.models[0], report)
+
+        seeds = (6, 7, 11)
+        repaired = [closest(seed) for seed in seeds]
+        with monkeypatch.context() as patch:
+            patch.setattr(pipeline, "_repair_forward_contacts", lambda *_a, **_k: None)
+            unrepaired = [closest(seed) for seed in seeds]
+        assert min(unrepaired) < CA_CLASH_DISTANCE, (
+            "none of these seeds puts an early build on the failed region any more, so this "
+            "no longer tests the repair pass; pick seeds that do"
         )
-        assert report.failures, "fixture must have a failed region for this to mean anything"
-        closest = _min_built_to_kept_input(report.models[0], report)
-        assert closest >= CA_CLASH_DISTANCE, (
-            f"a built region sits {closest:.2f} A from a region that kept its input "
-            f"coordinates (limit {CA_CLASH_DISTANCE})"
-        )
+        for seed, distance in zip(seeds, repaired, strict=True):
+            assert distance >= CA_CLASH_DISTANCE, (
+                f"seed {seed}: a built region sits {distance:.2f} A from a region that kept its "
+                f"input coordinates (limit {CA_CLASH_DISTANCE})"
+            )
 
     def test_a_clean_structure_pays_for_no_retries(self) -> None:
         # The repair pass must cost nothing when there is nothing to repair: one build attempt
@@ -996,9 +1063,7 @@ class TestReportDistinguishesItsNotes:
 
         report = RebuildReport(
             models=[object()],  # type: ignore[list-item]
-            placements=[
-                DomainPlacement(chain_id="A", residues=(1, 10), moved=True, clashing=True)
-            ],
+            placements=[DomainPlacement(chain_id="A", residues=(1, 10), moved=True, clashing=True)],
             units=[
                 UnitPlacement(
                     index=0,
@@ -1406,6 +1471,26 @@ class TestBackboneFlag:
     adds atoms without quietly returning a different conformation.
     """
 
+    @pytest.mark.parametrize("backbone", [False, True])
+    def test_missing_anchor_carbon_does_not_abort_rebuild(self, backbone: bool) -> None:
+        from dodo.regions import assign_regions
+
+        structure = read_structure(DNMT3A)
+        assign_regions(structure)
+        linker = next(d for d in structure.idrs() if not d.span.is_terminal)
+        anchor = linker.span.n_anchor
+        assert anchor is not None
+        carbon = (structure.residue_index == anchor) & (structure.atom_name == "C")
+        assert carbon.sum() == 1
+        assert np.any((structure.residue_index == anchor) & (structure.atom_name == "O"))
+        partial = structure.select_atoms(~carbon)
+        report = rebuild(partial, strategy="preset", backbone=backbone, seed=0, progress=False)
+        assert report.ok, report.summary()
+        assert report.n_built > 0
+        model = report.models[0]
+        # The missing folded atom must stay missing; only generated regions gain atoms.
+        assert "C" not in model.atom_name[model.atom_slice_for_residues(anchor, anchor + 1)]
+
     def test_on_by_default(self) -> None:
         report = build_from_sequence("GRNQNGGGYQNYNNQGYQGHGG", seed=0)
         assert {str(n) for n in report.models[0].atom_name} == {"N", "CA", "C", "O"}
@@ -1584,10 +1669,16 @@ class TestBackboneDoesNotDamageInputGeometry:
         assert np.array_equal(plain.ca_xyz, fancy.ca_xyz)
 
 
+#: Seeds :class:`TestBackboneBaseline` sums over.
+_BASELINE_SEEDS = range(20)
+
+#: Per fixture: the most contacts the backbone may introduce over :data:`_BASELINE_SEEDS` in all,
+#: and the fewest of those seeds that must come out with none. See :class:`TestBackboneBaseline`
+#: for the measurement both are derived from, and for what they would be over ten seeds.
 _BACKBONE_BASELINE: dict[str, tuple[int, int]] = {
-    "dnmt3a": (2, 0),
-    "arf19": (0, 0),
-    "p300": (3, 0),  # clashes 4 -> 3: finer coupled-clash azimuth grid (5 deg vs 15 deg)
+    "dnmt3a": (34, 14),
+    "arf19": (34, 9),
+    "p300": (62, 6),
 }
 
 
@@ -1662,51 +1753,126 @@ class TestEndToEndToleranceIsDisclosed:
 
 
 class TestBackboneBaseline:
-    """Frozen 2026-08 baseline for ``--backbone`` quality on the committed corpus (BB-0 floor).
+    """What ``--backbone`` adds to a rebuild, on the committed corpus.
 
-    The ceilings below are measured **ratchets**: they may only move down. Seam ceilings are now
-    zero; clash ceilings retain the best committed seed-0 result. Raising one to make a change pass
-    hides a regression. Impossible contacts are a hard invariant, never a ratchet.
+    **Exact, at every seed:** nothing physically impossible, no bond defect in anything DODO
+    rebuilt, the strained seams the report lists are the ones the validator finds (none), and
+    no steric contact across a seam -- between a rebuilt residue and the folded residue it is
+    bonded to, by the validator's own rule, which leaves out atoms within three bonds.
+
+    **Statistical, over twenty seeds:** the steric contacts the backbone introduces. This used
+    to be frozen at seed 0 -- dnmt3a 2, arf19 0, p300 3 -- as a ratchet, and a single seed is
+    the wrong thing to freeze: the contacts come from non-neighbouring alpha carbons the walk
+    leaves 3.2-3.4 A apart (which :data:`~dodo.constants.CA_CLASH_DISTANCE` permits), there is
+    rarely one and occasionally a cluster, and which seed draws the cluster changes whenever
+    anything upstream of the walk changes what a seed draws.
+
+    MEASURED on the tree of 2026-12-22 with the engine and the backbone final, seeds 0-299,
+    contacts with the backbone minus contacts without, per seed:
+
+        =======  =====  =====  ====  ===============  ======================
+        fixture  mean   sd     max   seeds with none  in 20 seeds: total /
+                                                      seeds with none
+        =======  =====  =====  ====  ===============  ======================
+        dnmt3a   0.27   1.25   14    92.0%            5.4 / 18.4
+        arf19    0.57   1.30   8     77.0%            11.4 / 15.4
+        p300     1.23   2.21   13    64.0%            24.6 / 12.8
+        =======  =====  =====  ====  ===============  ======================
+
+    In those 900 runs: no impossible pair, no rebuilt-bond defect, no strained seam, no contact
+    across a seam. A contact between two REBUILT neighbours does happen -- in 3 of the 900
+    (arf19 seed 33, p300 seeds 22 and 242: the C of one residue 2.3-2.6 A from the O of the
+    next) -- so that is counted with the rest and not asserted to be zero.
+
+    **The bounds** in :data:`_BACKBONE_BASELINE` are computed, not resampled: seeds are taken
+    as independent draws from the 300 measured, the distribution of a twenty-seed total is that
+    one convolved with itself twenty times and the count of clean seeds is binomial, and each
+    bound is the first value a draw goes beyond less than once in a thousand. So a change that
+    re-rolls what every seed draws, and nothing else, fails a fixture about once in 750.
+
+    **What it can and cannot see**, as the chance of failing when the rate of introduced
+    contacts is multiplied (each seed standing for that many measured ones):
+
+        =======  ============  ====  ====  ====  ====
+        fixture  bounds        x2    x3    x4    x5
+        =======  ============  ====  ====  ====  ====
+        dnmt3a   34, 14 clean  3%    15%   36%   58%
+        arf19    34, 9 clean   12%   56%   89%   98%
+        p300     62, 6 clean   22%   80%   99%   100%
+        =======  ============  ====  ====  ====  ====
+
+    It is a guard against the backbone going badly wrong and not a ratchet: a doubling passes
+    four times in five even on p300, and dnmt3a's contacts are too rare for twenty seeds to
+    say much at all. Tightening it means more seeds, not a smaller number.
+
+    Twenty seeds and not ten, which it was. Over ten the same rule gives 25 and 6 clean, 23 and
+    3, 40 and 2, and sees half as much (p300: 9%, 43%, 78%, 94%). And seeds 0-9 of p300 happen
+    to be a one-in-200 draw for clean seeds -- 2 of 10, exactly its floor -- so the test sat on
+    its own bound, where the mildest change to two seeds would have failed it. Seeds 0-19 total
+    0, 12 and 31 with 20, 16 and 9 clean.
     """
 
     def _check(self, name: str) -> None:
         from dodo.construct.ca_backbone import SeamStrain
 
-        source = FIXTURES / f"{name}.pdb"
-        clash_ceiling, seam_ceiling = _BACKBONE_BASELINE[name]
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            ca = rebuild(source, seed=0, backbone=False, progress=False)
-            bb = rebuild(source, backbone=True, seed=0, progress=False)
-        ca_model, bb_model = ca.models[0], bb.models[0]
+        source = read_structure(FIXTURES / f"{name}.pdb")
+        ceiling, fewest_clean = _BACKBONE_BASELINE[name]
+        introduced = []
+        for seed in _BASELINE_SEEDS:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                ca = rebuild(source, seed=seed, backbone=False, progress=False)
+                bb = rebuild(source, backbone=True, seed=seed, progress=False)
+            ca_model, bb_model = ca.models[0], bb.models[0]
 
-        # Hard invariant, never a ratchet: the backbone introduces nothing physically impossible.
-        assert not find_impossible_pairs(bb_model), (
-            f"{name}: --backbone introduced an impossible contact"
+            # Hard invariant: the backbone introduces nothing physically impossible.
+            assert not find_impossible_pairs(bb_model), (
+                f"{name} seed {seed}: --backbone introduced an impossible contact"
+            )
+            # The rebuild introduces ZERO bond defects, including at folded-domain seams.
+            bond_report = validate_bonds(bb_model)
+            assert not bond_report.of_provenance("rebuilt"), (
+                f"{name} seed {seed}: rebuild introduced a bond defect: "
+                + "; ".join(v.message for v in bond_report.of_provenance("rebuilt"))
+            )
+            # Validator and report agree. The validator sees a seam only by its C-N bond
+            # length, so it is the seams reported for THAT it must agree with; a seam strained
+            # by an angle or its omega alone is the report's to find.
+            assert len(bond_report.of_kind("seam")) == len(
+                [s for s in bb.backbone_seams if "C-N" in s.outside]
+            )
+            assert all(isinstance(s, SeamStrain) for s in bb.backbone_seams)
+            # ...and on this corpus there is none of either kind: 0 in 900 measured runs.
+            assert not bb.backbone_seams, f"{name} seed {seed}: {bb.backbone_seams}"
+            assert not ca.backbone_seams
+            contacts = validate_clashes(bb_model).violations
+            # No contact across a seam: a rebuilt residue against the folded one beside it.
+            rebuilt = np.zeros(bb_model.n_residues, dtype=bool)
+            rebuilt[_rebuilt_residues(bb_model)] = True
+            across_a_seam = [
+                v.message
+                for v in contacts
+                if v.residue_b is not None
+                and v.chain_a == v.chain_b
+                and abs(v.residue_a - v.residue_b) == 1
+                and rebuilt[v.residue_a] != rebuilt[v.residue_b]
+            ]
+            assert not across_a_seam, f"{name} seed {seed}: {across_a_seam}"
+            introduced.append(len(contacts) - len(validate_clashes(ca_model).violations))
+
+        total, clean = sum(introduced), sum(count <= 0 for count in introduced)
+        assert total <= ceiling, (
+            f"{name}: the backbone introduced {total} contacts over seeds "
+            f"{_BASELINE_SEEDS.start}-{_BASELINE_SEEDS.stop - 1} ({introduced}), more than the "
+            f"{ceiling} that one such draw in a thousand reaches at the measured rate."
+        )
+        assert clean >= fewest_clean, (
+            f"{name}: only {clean} of {len(introduced)} seeds came out with no introduced "
+            f"contact ({introduced}); at the measured rate fewer than {fewest_clean} happens "
+            f"once in a thousand."
         )
 
-        # Introduced steric clashes must not exceed the frozen baseline (ratchet -- down only).
-        introduced = len(validate_clashes(bb_model).violations) - len(
-            validate_clashes(ca_model).violations
-        )
-        assert introduced <= clash_ceiling, (
-            f"{name}: {introduced} introduced clashes exceeds the baseline ceiling "
-            f"{clash_ceiling}. This ratchet only moves down; fix the change, do not raise it."
-        )
-
-        # The rebuild introduces ZERO bond defects, including at folded-domain seams.
-        bond_report = validate_bonds(bb_model)
-        assert not bond_report.of_provenance("rebuilt"), (
-            f"{name}: rebuild introduced a bond defect: "
-            + "; ".join(v.message for v in bond_report.of_provenance("rebuilt"))
-        )
-        # Validator and report agree, and the zero seam ceiling is exact rather than aspirational.
-        assert len(bond_report.of_kind("seam")) == len(bb.backbone_seams)
-        assert all(isinstance(s, SeamStrain) for s in bb.backbone_seams)
-        assert len(bb.backbone_seams) <= seam_ceiling
-        assert not ca.backbone_seams
-
-    @pytest.mark.parametrize("name", ["dnmt3a", "arf19"])
+    @pytest.mark.parametrize("name", ["dnmt3a", pytest.param("arf19", marks=pytest.mark.slow)])
     def test_backbone_quality_is_within_the_frozen_baseline(self, name: str) -> None:
         self._check(name)
 
@@ -1753,24 +1919,54 @@ class TestBackboneBaseline:
             "the same long C-N bonds must read back as honest chain_breaks without region info"
         )
 
+    @pytest.mark.slow
     def test_the_joint_clash_polish_earns_its_place(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Stubbing out the coupled-clash polish must make the output measurably worse.
 
-        Guards against the polish silently no-op'ing: single-azimuth refinement alone leaves 9
-        introduced clashes on dnmt3a; the joint polish takes that to 2.
+        Guards against the polish silently no-op'ing. Judged on SUMMED OVERLAP, which is what
+        the polish minimises, and not on the number of contacts, which it does not.
+
+        On p300, summed over twelve seeds, because nothing smaller holds still when an upstream
+        change re-rolls what a seed draws -- and this test has been moved twice for exactly
+        that. The smaller fixtures leave the polish nothing to do at most seeds (arf19 has any
+        overlap to remove at 3 of seeds 0-7, dnmt3a at 3; p300 at all of them). And four seeds
+        of p300 are too few. MEASURED on 2026-12-22, on three trees that differ in what the walk
+        draws or in the backbone built on it, summed overlap without -> with the polish:
+
+            ====================================  ====================  ====================
+            tree                                  seeds 0-3             seeds 0-11
+            ====================================  ====================  ====================
+            this one                              6.20 -> 2.70 (0.43)   16.31 -> 6.87 (0.42)
+            before pins carried their own atom    2.87 -> 1.88 (0.65)   16.26 -> 5.12 (0.31)
+            the same, five hours earlier          2.99 -> 3.51 (1.17)   16.02 -> 6.75 (0.42)
+            ====================================  ====================  ====================
+
+        In the last, one seed of the four came out worse with the polish than without (1.24 ->
+        2.21 A, 7 contacts -> 9): rare -- 1 of those 36 runs -- and more than a four-seed sum can
+        absorb. About 0.34 A of each seed's sum is two contacts inside the input's folded
+        domains that nothing moves.
         """
         import dodo.construct.ca_backbone as ca_backbone
 
-        source = FIXTURES / "dnmt3a.pdb"
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            with monkeypatch.context() as patch:
-                patch.setattr(ca_backbone, "_polish_coupled_clashes", lambda *a, **k: 0)
-                unpolished = rebuild(source, backbone=True, seed=0, progress=False).models[0]
-            polished = rebuild(source, backbone=True, seed=0, progress=False).models[0]
-        without = len(validate_clashes(unpolished).violations)
-        with_polish = len(validate_clashes(polished).violations)
-        assert with_polish < without, f"polish did not reduce clashes: {without} -> {with_polish}"
+        source = read_structure(FIXTURES / "p300.pdb")
+
+        def summed_overlap(model: Structure) -> float:
+            return float(sum(v.overlap for v in validate_clashes(model).violations))
+
+        without = with_polish = 0.0
+        for seed in range(12):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                with monkeypatch.context() as patch:
+                    patch.setattr(ca_backbone, "_polish_coupled_clashes", lambda *a, **k: 0)
+                    unpolished = rebuild(source, backbone=True, seed=seed, progress=False).models[0]
+                polished = rebuild(source, backbone=True, seed=seed, progress=False).models[0]
+            without += summed_overlap(unpolished)
+            with_polish += summed_overlap(polished)
+        assert without > 8.0, f"almost nothing for the polish to do ({without:.3f} A)"
+        # Measured 0.31-0.42 of what it started with on the three trees; a polish that did
+        # nothing would leave 1.0.
+        assert with_polish < 0.75 * without, f"{without:.3f} -> {with_polish:.3f} A"
 
     @pytest.mark.slow
     def test_backbone_quality_is_within_the_frozen_baseline_p300(self) -> None:
@@ -1865,7 +2061,12 @@ class TestBackboneIsFirstClass:
 
         # 4. Boundary-aware CA generation makes every peptide seam exactly closable. Keep the
         #    validator/report agreement check too, so a future fallback cannot go unreported.
-        assert len(bonds.of_kind("seam")) == len(report.backbone_seams)
+        #    The validator's bond check sees a seam only by its C-N bond length, so it is the
+        #    seams reported for THAT it has to agree with: a seam can be strained by an angle or
+        #    its omega with the bond exact.
+        assert len(bonds.of_kind("seam")) == len(
+            [s for s in report.backbone_seams if "C-N" in s.outside]
+        )
         assert all(isinstance(s, SeamStrain) for s in report.backbone_seams)
         assert not report.backbone_seams, (
             f"{name} seed {seed}: boundary-aware generation left a strained seam"
@@ -2001,8 +2202,9 @@ class TestComplexes:
         strained peptide bonds rather than as the chain breaks they are.
         """
         report = rebuild(self.DIMER, seed=0, n_models=1, progress=False)
-        assert report.backbone_seams
-        assert max(seam.bond_length for seam in report.backbone_seams) < 10.0
+        # A clean rebuild legitimately has no strained seams to report. If there are any, none
+        # may be the enormous cross-chain pseudo-bonds this regression guards against.
+        assert all(seam.bond_length < 10.0 for seam in report.backbone_seams)
 
 
 class TestUnmodelledResidues:
@@ -2020,9 +2222,7 @@ class TestUnmodelledResidues:
 
     def test_the_missing_residues_are_built(self) -> None:
         partial, reference = self._carved()
-        report = rebuild(
-            partial, sequences={"A": reference}, seed=0, n_models=1, progress=False
-        )
+        report = rebuild(partial, sequences={"A": reference}, seed=0, n_models=1, progress=False)
         model = report.models[0]
         assert model.sequence == reference
         assert int(model.inserted.sum()) == 97
@@ -2050,9 +2250,7 @@ class TestUnmodelledResidues:
 
     def test_the_provenance_flag_survives_to_the_model(self) -> None:
         partial, reference = self._carved()
-        report = rebuild(
-            partial, sequences={"A": reference}, seed=0, n_models=1, progress=False
-        )
+        report = rebuild(partial, sequences={"A": reference}, seed=0, n_models=1, progress=False)
         assert int(report.models[0].inserted.sum()) == 97
 
     def test_nothing_happens_without_a_reference(self) -> None:
@@ -2135,9 +2333,7 @@ class TestInputKind:
     def test_filling_in_residues_resolves_to_experimental(self) -> None:
         """Only a structure that did not model everything has residues to fill in."""
         partial, reference = TestUnmodelledResidues._carved()
-        report = rebuild(
-            partial, sequences={"A": reference}, seed=0, n_models=1, progress=False
-        )
+        report = rebuild(partial, sequences={"A": reference}, seed=0, n_models=1, progress=False)
         note = next(n for n in report.notes if "units=auto" in n)
         assert "'experimental'" in note
         assert not [p for p in report.placements if p.moved]
@@ -2235,18 +2431,14 @@ class TestProgressStages:
         assert "dnmt3a_dimer.pdb" in label
         assert counted == 14292, "the reader reported a different number of records than it read"
 
-    def test_every_measured_stage_reaches_its_total(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_every_measured_stage_reaches_its_total(self, monkeypatch: pytest.MonkeyPatch) -> None:
         spy, _ = self._run(monkeypatch, source=FIXTURES / "dnmt3a_dimer.pdb")
         for label, counted, total in spy.stages:
             if total is None:
                 continue
             assert counted == total, f"stage {label!r} stopped at {counted} of {total}"
 
-    def test_filling_in_residues_is_its_own_stage(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_filling_in_residues_is_its_own_stage(self, monkeypatch: pytest.MonkeyPatch) -> None:
         partial, reference = TestUnmodelledResidues._carved()
         spy, _ = self._run(monkeypatch, source=partial, sequences={"A": reference})
         labels = [label for label, _n, _total in spy.stages]
@@ -2309,9 +2501,7 @@ class TestObservedResiduesAreStatic:
     def test_the_observed_residues_do_not_move_at_all(self) -> None:
         partial, reference = self._sparse_chain()
         before = partial.ca_xyz.copy()
-        report = rebuild(
-            partial, sequences={"A": reference}, seed=0, n_models=1, progress=False
-        )
+        report = rebuild(partial, sequences={"A": reference}, seed=0, n_models=1, progress=False)
         model = report.models[0]
         observed = np.flatnonzero(~model.inserted)
         assert observed.size == 19
@@ -2324,9 +2514,7 @@ class TestObservedResiduesAreStatic:
 
         partial, reference = self._sparse_chain()
         assert MIN_FOLDED_DOMAIN_LENGTH > 19
-        report = rebuild(
-            partial, sequences={"A": reference}, seed=0, n_models=1, progress=False
-        )
+        report = rebuild(partial, sequences={"A": reference}, seed=0, n_models=1, progress=False)
         domains = report.models[0].chains[0].domains
         folded = [d for d in domains if d.kind is DomainKind.FOLDED]
         assert len(folded) == 1 and len(folded[0].span) == 19
@@ -2340,9 +2528,7 @@ class TestObservedResiduesAreStatic:
         from scipy.spatial import cKDTree
 
         partial, reference = self._sparse_chain()
-        report = rebuild(
-            partial, sequences={"A": reference}, seed=0, n_models=1, progress=False
-        )
+        report = rebuild(partial, sequences={"A": reference}, seed=0, n_models=1, progress=False)
         ca = report.models[0].ca_xyz
         pairs = cKDTree(ca).query_pairs(6.0, output_type="ndarray")
         rows = np.concatenate([np.arange(len(ca) - 1), pairs[:, 0]])
@@ -2374,9 +2560,3386 @@ class TestObservedResiduesAreStatic:
 
     def test_an_experimental_file_with_nothing_missing_says_so(self) -> None:
         """Following the rule to its end: if everything was observed, there is nothing to build."""
-        report = rebuild(
-            FIXTURES / "6kn7.pdb", seed=0, n_models=1, backbone=False, progress=False
-        )
+        report = rebuild(FIXTURES / "6kn7.pdb", seed=0, n_models=1, backbone=False, progress=False)
         assert report.n_built == 0
         assert any("nothing was rebuilt" in note for note in report.notes)
         assert any("--fasta" in note for note in report.notes)
+
+
+# ----------------------------------------------------------------------------------------------
+# Regression tests for the December 2026 review. Each class names the defect it pins.
+# ----------------------------------------------------------------------------------------------
+
+
+def _new_chain_breaks(before: Structure, after: Structure, limit: float = 4.2) -> list[str]:
+    """List residue pairs bonded in ``before`` that are over ``limit`` apart in ``after``."""
+
+    def keyed(structure: Structure) -> dict[tuple[int, int, str], int]:
+        return {
+            (
+                int(structure.chain_index[i]),
+                int(structure.residue_number[i]),
+                str(structure.insertion_code[i]),
+            ): i
+            for i in range(structure.n_residues)
+        }
+
+    index_before = keyed(before)
+    ca_before, ca_after = before.ca_xyz, after.ca_xyz
+    keys = list(keyed(after))
+    broken = []
+    for i in range(after.n_residues - 1):
+        if after.chain_index[i] != after.chain_index[i + 1]:
+            continue
+        first, second = index_before.get(keys[i]), index_before.get(keys[i + 1])
+        if first is None or second is None or second != first + 1:
+            continue
+        was = float(np.linalg.norm(ca_before[second] - ca_before[first]))
+        now = float(np.linalg.norm(ca_after[i + 1] - ca_after[i]))
+        if was <= limit < now:
+            broken.append(f"{keys[i][1]}|{keys[i + 1][1]}: {was:.2f} -> {now:.1f} A")
+    return broken
+
+
+def _dnmt3a_fragment(keep: object, **edits: str) -> tuple[Structure, str]:
+    """Residues of dnmt3a for which ``keep(number)`` holds, numbering kept; and the full sequence.
+
+    ``edits`` renames residues, as ``r500="ALA"``.
+    """
+    full = read_structure(DNMT3A)
+    cut = full.select_residues(np.array([bool(keep(int(n))) for n in full.residue_number]))  # type: ignore[operator]
+    for key, name in edits.items():
+        cut.residue_name[int(np.flatnonzero(cut.residue_number == int(key[1:]))[0])] = name
+    return cut, full.sequence
+
+
+def _arf19_without(first: int, last: int) -> Structure:
+    full = read_structure(FIXTURES / "arf19.pdb")
+    return full.select_residues((full.residue_number < first) | (full.residue_number > last))
+
+
+def _ca_distance(structure: Structure, first_number: int, second_number: int) -> float:
+    i = int(np.flatnonzero(structure.residue_number == first_number)[0])
+    j = int(np.flatnonzero(structure.residue_number == second_number)[0])
+    return float(np.linalg.norm(structure.ca_xyz[j] - structure.ca_xyz[i]))
+
+
+class TestNumberingBreaksAreNotBridged:
+    """A region must never be built as one chain across residues the file does not contain.
+
+    arf19 with residues 500-520 cut out of its long linker, numbering untouched and no header:
+    the two sides, 35.86 A apart, came out 3.81 A apart with a 1.33 A peptide bond between them,
+    and the report said "nothing was missing from it".
+    """
+
+    def test_auto_reads_the_gap_as_missing_residues_and_says_where(self) -> None:
+        gapped = _arf19_without(500, 520)
+        report = rebuild(gapped, seed=0, progress=False)
+        note = next(n for n in report.notes if "units=auto" in n)
+        assert "'experimental'" in note
+        assert "499" in note and "521" in note
+        assert "fasta=" in note and "sequences=" in note
+        assert "nothing was missing" not in " ".join(report.notes)
+
+    def test_auto_builds_nothing_across_it(self) -> None:
+        gapped = _arf19_without(500, 520)
+        report = rebuild(gapped, seed=0, progress=False)
+        model = report.models[0]
+        assert model.n_atoms == gapped.n_atoms
+        assert float(np.abs(model.xyz - gapped.xyz).max()) == 0.0
+        assert _ca_distance(model, 499, 521) == pytest.approx(35.86, abs=0.01)
+
+    def test_there_is_no_peptide_bond_across_the_gap(self) -> None:
+        """What the reviewer's script measured: C(499)-N(521), 1.329 A before the fix."""
+        gapped = _arf19_without(500, 520)
+        for units in ("auto", "predicted"):
+            model = rebuild(gapped, units=units, seed=0, progress=False).models[0]
+            i = int(np.flatnonzero(model.residue_number == 499)[0])
+            atoms = _atoms_by_name(model, i), _atoms_by_name(model, i + 1)
+            assert float(np.linalg.norm(atoms[1]["N"] - atoms[0]["C"])) > 30.0, units
+
+    def test_explicit_predicted_leaves_the_broken_region_and_names_the_break(self) -> None:
+        gapped = _arf19_without(500, 520)
+        report = rebuild(gapped, units="predicted", seed=0, progress=False)
+        (broken,) = [o for o in report.outcomes if not o.built]
+        assert broken.residues[0] < 500 < broken.residues[1]
+        assert "between residues 499 and 521" in (broken.reason or "")
+        assert not broken.skipped and broken in report.blocking_failures
+        assert not report.ok, "the caller asked for it to be rebuilt and it could not be"
+        assert report.n_built == len(report.outcomes) - 1, "every other region is still built"
+        assert any("break(s) in the chain" in n and "499" in n for n in report.notes)
+
+    def test_explicit_predicted_tears_nothing_apart(self) -> None:
+        """The unbuilt region ties its two folded domains together and rides with them."""
+        gapped = _arf19_without(500, 520)
+        report = rebuild(gapped, units="predicted", seed=0, progress=False)
+        model = report.models[0]
+        assert _new_chain_breaks(gapped, model) == []
+        assert _ca_distance(model, 499, 521) == pytest.approx(_ca_distance(gapped, 499, 521))
+        assert not [p for p in report.placements if p.moved]
+
+    def test_a_complete_prediction_is_still_a_prediction(self) -> None:
+        report = rebuild(FIXTURES / "arf19.pdb", seed=0, backbone=False, progress=False)
+        assert "'predicted'" in next(n for n in report.notes if "units=auto" in n)
+        assert report.n_built == len(report.outcomes) == 4
+
+
+class TestSkippedRegionsAreNotLeftBehind:
+    """End to end: nothing bonded in the input may be torn apart by a region being left alone."""
+
+    def test_a_skipped_tail_follows_its_domain(self) -> None:
+        """arf19, ``min_length=50``: 1041|1042 ended 165.2 A apart."""
+        source = read_structure(FIXTURES / "arf19.pdb")
+        report = rebuild(source, min_length=50, seed=0, backbone=False, progress=False)
+        assert [p for p in report.placements if p.moved], "a domain must move to test this"
+        assert _new_chain_breaks(source, report.models[0]) == []
+
+    def test_a_skipped_link_follows_both_its_domains(self) -> None:
+        """p300, ``min_length=51``: 1527|1528 and 1577|1578 ended 132 and 125 A apart."""
+        source = read_structure(FIXTURES / "p300.pdb")
+        report = rebuild(source, min_length=51, seed=0, backbone=False, progress=False)
+        assert [p for p in report.placements if p.moved]
+        assert _new_chain_breaks(source, report.models[0]) == []
+
+    def test_a_short_tail_from_a_region_spec_follows_its_domain(self) -> None:
+        """Default ``min_length``: a 3-residue tail was left 79.2 A behind with ``ok=True``."""
+        from dodo.regions.identify import Strategy, assign_regions_from_spec
+
+        source = read_structure(DNMT3A)
+        assign_regions_from_spec(
+            source,
+            {
+                "A": [
+                    ("idr", 1, 282),
+                    ("folded", 283, 432),
+                    ("idr", 433, 473),
+                    ("folded", 474, 909),
+                    ("idr", 910, 912),
+                ]
+            },
+        )
+        report = rebuild(source, strategy=Strategy.PRESET, seed=0, backbone=False, progress=False)
+        assert [p for p in report.placements if p.moved]
+        assert _new_chain_breaks(read_structure(DNMT3A), report.models[0]) == []
+
+
+class TestALengthSkipIsNotAFailure:
+    def test_skipped_regions_do_not_fail_the_run(self) -> None:
+        """arf19 under ``min_length=50`` reported three blocking failures: all three were skips."""
+        report = rebuild(
+            FIXTURES / "arf19.pdb", min_length=50, seed=0, backbone=False, progress=False
+        )
+        assert sorted(o.residues for o in report.skipped) == [(1, 20), (228, 238), (1042, 1086)]
+        assert report.failures == [] and report.blocking_failures == []
+        assert report.ok
+        assert all(o.tolerated and not o.built for o in report.skipped)
+
+    def test_the_summary_calls_them_what_they_are(self) -> None:
+        report = rebuild(
+            FIXTURES / "arf19.pdb", min_length=50, seed=0, backbone=False, progress=False
+        )
+        summary = report.summary()
+        assert (
+            "3 region(s) shorter than the minimum length were left as the input had them" in summary
+        )
+        assert "failure(s)" not in summary and "NOT BUILT" not in summary
+
+    def test_a_real_failure_of_the_same_length_still_fails(self) -> None:
+        from dodo.construct.pipeline import RebuildReport, RegionOutcome
+
+        def outcome(*, skipped: bool) -> RegionOutcome:
+            return RegionOutcome(
+                model=1,
+                chain_id="A",
+                residues=(1, 45),
+                n_residues=45,
+                built=False,
+                skipped=skipped,
+                reason="probe",
+            )
+
+        assert RebuildReport(outcomes=[outcome(skipped=True)]).ok
+        assert not RebuildReport(outcomes=[outcome(skipped=False)]).ok
+
+
+class TestDroppedModelsDoNotDecideOk:
+    """``ok`` judges the models a caller is handed, not one that was left out of them."""
+
+    @staticmethod
+    def _report(*, failed_model: int, dropped: list[int]) -> object:
+        from dodo.construct.pipeline import RebuildReport, RegionOutcome
+
+        outcomes = [
+            RegionOutcome(
+                model=model,
+                chain_id="A",
+                residues=(1, 48),
+                n_residues=48,
+                built=model != failed_model,
+                reason=None if model != failed_model else "probe",
+            )
+            for model in (1, 2, 3)
+        ]
+        return RebuildReport(outcomes=outcomes, dropped_models=dropped)
+
+    def test_a_failure_in_a_dropped_model_is_not_blocking(self) -> None:
+        report = self._report(failed_model=1, dropped=[1])
+        assert report.ok  # type: ignore[attr-defined]
+        assert report.blocking_failures == []  # type: ignore[attr-defined]
+        assert len(report.failures) == 1, "it is still on record"  # type: ignore[attr-defined]
+
+    def test_a_failure_in_a_model_that_was_kept_still_is(self) -> None:
+        report = self._report(failed_model=1, dropped=[3])
+        assert not report.ok  # type: ignore[attr-defined]
+
+    def test_reconciliation_records_what_it_dropped(self) -> None:
+        from dodo.construct.pipeline import RebuildReport, _reconcile_ensemble_topology
+
+        source = read_structure(DNMT3A)
+        smaller = source.select_residues(np.arange(source.n_residues) < source.n_residues - 5)
+        report = RebuildReport(models=[smaller, source, source.copy()], model_numbers=[1, 2, 3])
+        _reconcile_ensemble_topology(report)
+        assert report.model_numbers == [2, 3]
+        assert report.dropped_models == [1]
+
+
+class TestExperimentalEnsemblesScatter:
+    def test_each_model_of_a_terminal_region_gets_its_own_target(self) -> None:
+        """The draws were keyed on regions that the experimental re-tiling then replaced.
+
+        Measured on the 7R5J subset: 8 targets drawn, none used, and a 2,465-residue tail
+        steered to 331.2 A in every one of 4 models.
+
+        The fragment starts inside dnmt3a's disordered N-terminal region, so before the
+        re-tiling the terminal region is the 50 residues filled in PLUS the 83 observed
+        disordered ones, and afterwards it is the 50 alone. That change of span is the point:
+        a region whose span the re-tiling leaves alone was never affected.
+        """
+        fragment, full = _dnmt3a_fragment(lambda n: 200 <= n <= 700)
+        report = rebuild(
+            fragment,
+            sequences={"A": full[149:700]},
+            n_models=4,
+            seed=0,
+            backbone=False,
+            progress=False,
+        )
+        assert "'experimental'" in next(n for n in report.notes if "units=auto" in n)
+        tail = [o for o in report.outcomes if o.residues == (150, 199)]
+        assert len(tail) == 4 and all(o.built and o.steered for o in tail)
+        requested = [float(o.requested_end_to_end or 0.0) for o in tail]
+        assert len({round(r, 3) for r in requested}) == 4, requested
+        assert tail[0].target is not None
+        assert float(np.mean(requested)) == pytest.approx(tail[0].target.end_to_end, rel=1e-6)
+
+    def test_a_predicted_ensemble_draws_what_it_always_did(self) -> None:
+        """No random number is consumed between the old position of the draw and the new one.
+
+        The four values are what the code drew before the draw was moved, measured on it.
+        """
+        report = rebuild(DNMT3A, n_models=4, seed=0, backbone=False, progress=False)
+        tail = [o for o in report.outcomes if o.residues == (1, 282)]
+        drawn = [round(float(o.requested_end_to_end or 0.0), 2) for o in tail]
+        assert drawn == [78.9, 77.58, 208.37, 167.21]
+
+
+def _ca_only(structure: Structure) -> Structure:
+    """Return the same residues as alpha carbons only: a model no seam can be pinned in."""
+    return structure.select_atoms(structure.atom_name == "CA")
+
+
+class TestOuterAnchors:
+    """The residue beyond an anchor pins the junction angle -- when there is one to give.
+
+    Two worlds since seam pins. Where a region meets a residue with backbone atoms, its end
+    residue is PLACED from them, the walk is anchored on that placed residue, and the folded
+    residue is the one beyond: there is always one to give, and no junction is left open. Where
+    the neighbour is an alpha carbon and nothing else there is nothing to pin against, the walk
+    is anchored on the neighbour itself, and the residue beyond THAT is needed exactly as
+    before -- so every scenario here is run CA-only for the behaviour it was written for, and
+    with its backbone for what pins make of it.
+    """
+
+    _BETWEEN_TWO_GAPS = staticmethod(lambda n: 480 <= n <= 600 or n == 606 or 612 <= n <= 900)
+
+    @pytest.mark.parametrize("ca_only", [False, True])
+    def test_one_observed_residue_between_two_gaps_loses_neither(self, ca_only: bool) -> None:
+        """A placeholder was handed over as the outer anchor, and both gaps failed on it."""
+        fragment, full = _dnmt3a_fragment(self._BETWEEN_TWO_GAPS)
+        if ca_only:
+            fragment = _ca_only(fragment)
+        for units in ("auto", "predicted"):
+            report = rebuild(
+                fragment, sequences={"A": full[479:900]}, units=units, seed=0, progress=False
+            )
+            assert report.n_built == len(report.outcomes) == 2, units
+            assert report.models[0].n_residues == 421, units
+            assert report.models[0].sequence == full[479:900], units
+
+    def test_the_junction_left_open_is_recorded_on_the_region_built_first(self) -> None:
+        """CA-only: the walk is anchored on residue 606 and needs 607, which does not exist yet."""
+        fragment, full = _dnmt3a_fragment(self._BETWEEN_TWO_GAPS)
+        report = rebuild(_ca_only(fragment), sequences={"A": full[479:900]}, seed=0, progress=False)
+        first, second = sorted(report.outcomes, key=lambda o: o.residues)
+        assert first.pinned == second.pinned == ()
+        loose = [o for o in (first, second) if o.unconstrained_junctions]
+        assert len(loose) == 1, "exactly one of the two is built before its neighbour exists"
+        assert "had not been built yet" in (loose[0].reason or "")
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_a_pinned_junction_is_not_left_open(self, seed: int) -> None:
+        """With its backbone, residue 606 places both its neighbours and neither waits on the other.
+
+        605 goes on the circle 606's N and CA allow; 607 goes where 606's CA, C and O dictate --
+        which is known before 607 is built, so the region built first leaves nothing open.
+        """
+        from dodo.construct import seams
+
+        fragment, full = _dnmt3a_fragment(self._BETWEEN_TWO_GAPS)
+        report = rebuild(fragment, sequences={"A": full[479:900]}, seed=seed, progress=False)
+        for outcome in report.outcomes:
+            assert outcome.built
+            assert outcome.pinned == ("n_anchor", "c_anchor")
+            assert outcome.unconstrained_junctions == ()
+            assert not outcome.relaxed_anchors
+            assert outcome.reason is None
+        model = report.models[0]
+        index = {int(n): i for i, n in enumerate(model.residue_number)}
+        lone = _atoms_by_name(model, index[606])
+        dictated = seams.after_anchor(lone["CA"], lone["C"], lone["O"]).ca
+        assert np.allclose(model.ca_xyz[index[607]], dictated, atol=1e-9)
+        assert np.linalg.norm(model.ca_xyz[index[605]] - lone["N"]) == pytest.approx(
+            seams.CA_TO_NEXT_N, abs=1e-9
+        )
+        # The angle the two placed neighbours make at the residue that placed them is one a
+        # real backbone shows.
+        u = model.ca_xyz[index[605]] - lone["CA"]
+        v = model.ca_xyz[index[607]] - lone["CA"]
+        angle = np.degrees(np.arccos(u @ v / np.linalg.norm(u) / np.linalg.norm(v)))
+        assert BACKBONE_ANGLE_OBSERVED_MIN <= angle <= BACKBONE_ANGLE_OBSERVED_MAX
+
+    @pytest.mark.parametrize(
+        "keep, junction, wording",
+        [
+            (lambda n: n == 480 or 486 <= n <= 900, "n_anchor", "first residue of the chain"),
+            (lambda n: 480 <= n <= 894 or n == 900, "c_anchor", "last residue of the chain"),
+        ],
+    )
+    def test_a_gap_next_to_the_end_of_a_chain_builds(
+        self, keep: object, junction: str, wording: str
+    ) -> None:
+        """A gap here raised ``UnconstrainedJunctionWarning`` straight out of ``rebuild``."""
+        fragment, full = _dnmt3a_fragment(keep)
+        report = rebuild(_ca_only(fragment), sequences={"A": full[479:900]}, seed=0, progress=False)
+        (outcome,) = report.outcomes
+        assert outcome.built
+        assert outcome.pinned == ()
+        assert outcome.unconstrained_junctions == (junction,)
+        assert wording in (outcome.reason or "")
+        assert report.models[0].sequence == full[479:900]
+
+    @pytest.mark.parametrize(
+        "keep",
+        [lambda n: n == 480 or 486 <= n <= 900, lambda n: 480 <= n <= 894 or n == 900],
+        ids=["after the first residue", "before the last residue"],
+    )
+    def test_a_pinned_gap_next_to_the_end_of_a_chain_has_no_open_junction(
+        self, keep: object
+    ) -> None:
+        """A chain's end residue has the atoms to pin against, and a pin needs no neighbour beyond.
+
+        What that residue lacks is a residue beyond it. The walk is anchored on the pinned
+        residue, and the residue beyond THAT is the chain's end residue itself.
+        """
+        fragment, full = _dnmt3a_fragment(keep)
+        report = rebuild(fragment, sequences={"A": full[479:900]}, seed=0, progress=False)
+        (outcome,) = report.outcomes
+        assert outcome.built
+        assert outcome.pinned == ("n_anchor", "c_anchor")
+        assert outcome.unconstrained_junctions == ()
+        assert outcome.reason is None
+        assert report.models[0].sequence == full[479:900]
+
+    @pytest.mark.parametrize("ca_only", [False, True])
+    def test_an_ordinary_region_records_no_open_junction(self, ca_only: bool) -> None:
+        source = read_structure(DNMT3A)
+        if ca_only:
+            source = _ca_only(source)
+        report = rebuild(source, seed=0, backbone=False, progress=False)
+        assert all(o.unconstrained_junctions == () for o in report.outcomes)
+
+    def test_a_junction_the_pipeline_should_have_constrained_is_still_an_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The warning is silenced only for the junctions known to be open, never wholesale.
+
+        Simulate the regression the promotion exists to catch: the outer residue is there, and
+        the pipeline fails to pass it on. CA-only, where the walk is anchored on the folded
+        residues themselves and it is :func:`_outer_ca` that supplies the residue beyond.
+        """
+        import dodo.construct.pipeline as pipeline
+        from dodo.engines.walk import UnconstrainedJunctionWarning
+
+        monkeypatch.setattr(pipeline, "_outer_ca", lambda *_a, **_k: None)
+        with pytest.raises(UnconstrainedJunctionWarning):
+            rebuild(_ca_only(read_structure(DNMT3A)), seed=0, backbone=False, progress=False)
+
+    def test_a_pinned_junction_left_unconstrained_is_an_error_too(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The same regression in the pinned world: the folded residue beyond a pin is dropped.
+
+        With pins the residue beyond the walk's anchor is the folded residue the pin was placed
+        from, and :func:`_walk_to_target` is what passes it on. Lose it on the way to the
+        engine and the request leaves a junction open that nothing accounts for.
+        """
+        import dodo.construct.pipeline as pipeline
+        from dodo.engines.walk import UnconstrainedJunctionWarning
+
+        real_walk = pipeline._walk
+        seen: list[tuple[bool, bool]] = []
+
+        def forgetful(**kwargs: object) -> object:
+            seen.append((kwargs["n_outer"] is not None, kwargs["c_outer"] is not None))
+            return real_walk(**{**kwargs, "n_outer": None, "c_outer": None})
+
+        monkeypatch.setattr(pipeline, "_walk", forgetful)
+        with pytest.raises(UnconstrainedJunctionWarning, match="c_anchor and n_anchor"):
+            rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+        # ...and what was dropped really had been supplied: the first region built is a loop
+        # between two folded residues, pinned at both ends.
+        assert seen == [(True, True)]
+
+    def test_the_check_names_only_the_junction_nobody_expected(self) -> None:
+        """:func:`_walk` itself: an expected open junction passes, an unexpected one does not."""
+        import dodo.construct.pipeline as pipeline
+        from dodo.engines.walk import SelfAvoidingWalk, UnconstrainedJunctionWarning
+
+        arguments: dict[str, object] = {
+            "engine": SelfAvoidingWalk(),
+            "rng": np.random.default_rng(0),
+            "label": "test",
+            "sequence": "GSGSG",
+            "n_anchor": np.zeros(3),
+            "c_anchor": None,
+            "n_outer": None,
+            "c_outer": None,
+            "obstacles": None,
+            "target": 10.0,
+            "mean_target": None,
+        }
+        with pytest.raises(
+            UnconstrainedJunctionWarning, match="junction at n_anchor unconstrained"
+        ):
+            pipeline._walk(**arguments, expected_loose=set())  # type: ignore[arg-type]
+        with warnings.catch_warnings():
+            # The engine's own warning for the junction is the caller's to silence, by category.
+            warnings.simplefilter("ignore", category=UnconstrainedJunctionWarning)
+            coords, failure = pipeline._walk(**arguments, expected_loose={"n_anchor"})  # type: ignore[arg-type]
+        assert failure is None and coords is not None and coords.shape == (5, 3)
+
+    def test_an_expected_open_junction_does_not_hide_an_unexpected_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dodo.construct.pipeline as pipeline
+        from dodo.engines.walk import UnconstrainedJunctionWarning
+
+        # A gap after the first residue: n_anchor is legitimately open, c_anchor is not.
+        fragment, full = _dnmt3a_fragment(lambda n: n == 480 or 486 <= n <= 900)
+        monkeypatch.setattr(pipeline, "_outer_ca", lambda *_a, **_k: None)
+        with pytest.raises(UnconstrainedJunctionWarning) as raised:
+            rebuild(_ca_only(fragment), sequences={"A": full[479:900]}, seed=0, progress=False)
+        # The error is the pipeline's own check, and it names the junction that should not be
+        # open -- not the one that legitimately is.
+        assert "junction at c_anchor unconstrained" in str(raised.value)
+        assert "n_anchor" not in str(raised.value)
+
+    def test_the_warning_is_silenced_by_category_not_by_its_wording(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reword the engine's warning and an expected open junction still builds quietly."""
+        import dodo.engines.walk as walk
+        from dodo.engines.walk import UnconstrainedJunctionWarning
+
+        real_warn = warnings.warn
+        reworded: list[str] = []
+
+        def rewording_warn(
+            message: object, category: object = None, *args: object, **kwargs: object
+        ) -> None:
+            if category is UnconstrainedJunctionWarning:
+                reworded.append(str(message))
+                message = "something else entirely"
+            real_warn(message, category, *args, **kwargs)  # type: ignore[call-overload]
+
+        monkeypatch.setattr(walk.warnings, "warn", rewording_warn)
+        fragment, full = _dnmt3a_fragment(lambda n: n == 480 or 486 <= n <= 900)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            report = rebuild(
+                _ca_only(fragment), sequences={"A": full[479:900]}, seed=0, progress=False
+            )
+        assert reworded, "the engine never warned, so this proved nothing"
+        assert report.n_built == 1
+
+
+class TestFreeRegionCentroid:
+    def test_it_is_taken_from_observed_residues_only(self) -> None:
+        """With 200 residues added to a 60-residue chain it landed 323.7 A from the chain."""
+        path = FIXTURES / "idr_frame_backbone.pdb"
+        source = read_structure(path)
+        reference = source.sequence + "GS" * 100
+        for units in ("predicted", "none"):
+            report = rebuild(
+                path,
+                sequences={"A": reference},
+                units=units,
+                seed=0,
+                backbone=False,
+                progress=False,
+            )
+            model = report.models[0]
+            assert model.n_residues == 260 and report.n_built == 1
+            np.testing.assert_allclose(
+                model.ca_xyz.mean(axis=0), source.ca_xyz.mean(axis=0), atol=1e-6
+            )
+
+
+class TestNonStandardResiduesDoNotCrash:
+    """One unknown residue in a disordered region raised ``ValueError`` out of ``rebuild``."""
+
+    def test_an_unknown_residue_in_a_rebuilt_region(self) -> None:
+        source = read_structure(DNMT3A)
+        source.residue_name[int(np.flatnonzero(source.residue_number == 100)[0])] = "UNK"
+        report = rebuild(source, seed=0, backbone=False, progress=False)
+        assert report.ok and report.n_built == 3
+        note = next(n for n in report.notes if "non-standard residue(s)" in n)
+        assert "chain A residues 1-282" in note and "X->G" in note
+        assert report.models[0].residue_name[99] == "UNK", "the residue itself is not renamed"
+        target = next(o.target for o in report.outcomes if o.residues == (1, 282))
+        assert target is not None and target.substituted == 1
+
+    def test_the_substitution_is_noted_once_however_many_models(self) -> None:
+        source = read_structure(DNMT3A)
+        source.residue_name[int(np.flatnonzero(source.residue_number == 100)[0])] = "UNK"
+        report = rebuild(source, n_models=3, seed=0, backbone=False, progress=False)
+        assert sum("non-standard residue(s)" in n for n in report.notes) == 1
+
+    def test_a_reference_sequence_containing_x(self) -> None:
+        fragment, full = _dnmt3a_fragment(lambda n: 480 <= n <= 860)
+        reference = full[479:870] + "X" + full[871:900]
+        report = rebuild(
+            fragment, sequences={"A": reference}, seed=0, backbone=False, progress=False
+        )
+        assert report.ok and report.n_built == 1
+        assert report.models[0].sequence == reference
+        assert any("non-standard residue(s)" in n for n in report.notes)
+
+    def test_a_fasta_file_containing_x(self, tmp_path: Path) -> None:
+        fragment, full = _dnmt3a_fragment(lambda n: 480 <= n <= 860)
+        reference = full[479:870] + "X" + full[871:900]
+        path = tmp_path / "reference.fasta"
+        path.write_text(f">A dnmt3a, one residue unknown\n{reference}\n")
+        report = rebuild(fragment, fasta=path, seed=0, backbone=False, progress=False)
+        assert report.ok and report.n_built == 1
+        assert report.models[0].sequence == reference
+        assert any("X->G" in n for n in report.notes)
+
+    def test_a_mostly_unknown_region_uses_the_analytical_estimate_and_says_so(self) -> None:
+        fragment, full = _dnmt3a_fragment(lambda n: 480 <= n <= 860)
+        reference = full[479:860] + "X" * 40
+        report = rebuild(
+            fragment, sequences={"A": reference}, seed=0, backbone=False, progress=False
+        )
+        (outcome,) = report.outcomes
+        assert outcome.built and outcome.target is not None
+        assert outcome.target.source == "analytical"
+        assert any(
+            "analytical estimate rather than an ALBATROSS prediction" in n for n in report.notes
+        )
+
+    def test_a_sequence_build_with_unknown_residues(self) -> None:
+        report = build_from_sequence("GSGSGSXGSGSGSGSGSGSU", seed=0)
+        assert report.ok and len(report.models) == 1
+        assert any("non-standard residue(s)" in n and "U->C" in n for n in report.notes)
+        assert list(report.models[0].residue_name[[6, 19]]) == ["UNK", "UNK"]
+
+    def test_a_character_that_is_not_a_residue_is_a_dodo_error(self) -> None:
+        from dodo.exceptions import DodoError
+
+        with pytest.raises(DodoError):
+            build_from_sequence("GSGS1GSGS", seed=0)
+
+
+class TestVeryShortRegionsBuild:
+    """One to three residues: ALBATROSS's answer for them is not a distance they can have."""
+
+    @pytest.mark.parametrize("sequence", ["M", "F", "N", "W", "MK", "MKA", "MKAG"])
+    def test_a_short_sequence_builds(self, sequence: str) -> None:
+        """``dodo sequence MK`` and ``MKA`` exited 1; a lone F, N or W raised ``ValueError``."""
+        report = build_from_sequence(sequence, seed=0)
+        assert report.ok and len(report.models) == 1
+        model = report.models[0]
+        assert model.n_residues == len(sequence)
+        bonds = np.linalg.norm(np.diff(model.ca_xyz, axis=0), axis=1)
+        assert np.allclose(bonds, 3.81, atol=0.01)
+
+    @pytest.mark.parametrize("missing", [1, 2, 3])
+    def test_missing_termini_of_one_to_three_residues_are_built(self, missing: int) -> None:
+        """A 2-residue missing terminus was left out of the output, with ``ok=True``."""
+        fragment, full = _dnmt3a_fragment(lambda n: 480 <= n <= 900)
+        reference = full[479 - missing : 900 + missing]
+        report = rebuild(fragment, sequences={"A": reference}, seed=0, progress=False)
+        assert report.n_built == len(report.outcomes) == 2
+        assert report.models[0].n_residues == len(reference)
+        assert report.models[0].sequence == reference
+        assert not [n for n in report.notes if "left out of the output" in n]
+
+    def test_a_one_residue_region_is_not_scored_against_a_target(self) -> None:
+        """It was reported as finishing "worst 100%" from its requested distance."""
+        fragment, full = _dnmt3a_fragment(lambda n: 480 <= n <= 900)
+        report = rebuild(fragment, sequences={"A": full[478:901]}, seed=0, progress=False)
+        assert all(o.built and o.n_residues == 1 and not o.steered for o in report.outcomes)
+        assert "finished more than" not in report.summary()
+
+    def test_two_models_of_a_two_residue_tail(self) -> None:
+        """``n_models=2, min_length=2`` raised ``EngineError: ... this is a DODO bug``."""
+        from dodo.regions.identify import Strategy, assign_regions_from_spec
+
+        source = read_structure(DNMT3A)
+        assign_regions_from_spec(
+            source,
+            {
+                "A": [
+                    ("idr", 1, 282),
+                    ("folded", 283, 432),
+                    ("idr", 433, 473),
+                    ("folded", 474, 910),
+                    ("idr", 911, 912),
+                ]
+            },
+        )
+        report = rebuild(
+            source,
+            strategy=Strategy.PRESET,
+            n_models=2,
+            min_length=2,
+            seed=0,
+            backbone=False,
+            progress=False,
+        )
+        tails = [o for o in report.outcomes if o.residues == (911, 912)]
+        assert len(tails) == 2 and all(o.built for o in tails)
+        assert all(o.requested_end_to_end == pytest.approx(3.81) for o in tails)
+
+
+class TestSeedIsValidated:
+    @pytest.mark.parametrize("seed", [-5, 1.5, "7", True])
+    def test_a_bad_seed_is_a_dodo_error_from_both_entry_points(self, seed: object) -> None:
+        from dodo.exceptions import InvalidParameterError
+
+        with pytest.raises(InvalidParameterError, match="non-negative integer"):
+            rebuild(DNMT3A, seed=seed, progress=False)  # type: ignore[arg-type]
+        with pytest.raises(InvalidParameterError, match="non-negative integer"):
+            build_from_sequence(IDR_SEQUENCE, seed=seed)  # type: ignore[arg-type]
+
+    def test_numpy_integers_and_none_are_accepted(self) -> None:
+        assert build_from_sequence(IDR_SEQUENCE, seed=np.int64(3), backbone=False).ok
+        assert build_from_sequence(IDR_SEQUENCE, seed=None, backbone=False).ok
+
+
+class TestInteriorRegionsReportTheirAnchors:
+    """The "set by its anchors" figure was the prediction: 77.7 A for anchors 21.7 A apart."""
+
+    @staticmethod
+    def _dictated() -> tuple[object, object, float]:
+        # Both folded domains named as one unit, so the linker between them keeps its input span.
+        report = rebuild(
+            DNMT3A, units=[[("A", 300), ("A", 500)]], seed=0, backbone=False, progress=False
+        )
+        outcome = next(o for o in report.outcomes if o.residues == (433, 473))
+        return report, outcome, _ca_distance(report.models[0], 432, 474)
+
+    def test_the_separation_reported_is_the_one_measured(self) -> None:
+        _, outcome, measured = self._dictated()
+        assert outcome.requested_end_to_end == pytest.approx(measured, abs=1e-6)  # type: ignore[attr-defined]
+        assert not outcome.steered  # type: ignore[attr-defined]
+
+    def test_the_prediction_is_kept_and_named_separately(self) -> None:
+        _, outcome, measured = self._dictated()
+        predicted = outcome.target.end_to_end  # type: ignore[attr-defined]
+        assert abs(predicted - measured) > 5.0, "the two must differ for this to test anything"
+        text = str(outcome)
+        assert f"set by its anchors, {measured:.1f} A apart" in text
+        assert f"predicted {predicted:.1f} A" in text
+
+    def test_a_loop_reports_its_anchors_and_no_prediction(self) -> None:
+        report = rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+        loop = next(o for o in report.outcomes if o.residues == (383, 393))
+        assert loop.requested_end_to_end == pytest.approx(
+            _ca_distance(report.models[0], 382, 394), abs=1e-6
+        )
+        assert "predicted" not in str(loop)
+
+
+class TestSummaryLinesAreTrue:
+    def test_regions_dodo_identified_are_not_called_caller_supplied(self) -> None:
+        partial, reference = TestUnmodelledResidues._carved()
+        report = rebuild(
+            partial, sequences={"A": reference}, seed=0, backbone=False, progress=False
+        )
+        text = " ".join([*report.notes, *(n for a in report.assignments for n in a.notes)])
+        assert "supplied by the caller" not in text
+        assert "spliced into them" in text
+
+    def test_regions_a_caller_did_supply_are_still_called_that(self) -> None:
+        from dodo.regions.identify import Strategy, assign_regions
+
+        source = read_structure(DNMT3A)
+        assign_regions(source)
+        report = rebuild(source, strategy=Strategy.PRESET, seed=0, backbone=False, progress=False)
+        assert any("supplied by the caller" in n for n in report.notes)
+
+    def test_an_untouched_contact_is_not_reported_as_possibly_broken(self) -> None:
+        """6kn7 with a raised threshold: 47 contacts "may not have survived", 0.0 A moved."""
+        report = rebuild(
+            FIXTURES / "6kn7.pdb",
+            interface_min_residue_pairs=40,
+            seed=0,
+            backbone=False,
+            progress=False,
+        )
+        assert not [p for p in report.placements if p.moved]
+        assert [i for i in report.broken_interfaces if i.inter_chain], (
+            "fixture needs unlocked contacts"
+        )
+        assert report.broken_inter_chain_contacts == []
+        assert "may not have survived" not in report.summary()
+        assert report.ok
+
+    def test_a_contact_whose_domain_moved_still_is(self) -> None:
+        """Two chains in contact, nothing locked, and domains repositioned: that IS at risk."""
+        report = rebuild(
+            FIXTURES / "dnmt3a_dimer.pdb",
+            interface_min_residue_pairs=100_000,
+            seed=0,
+            backbone=False,
+            progress=False,
+        )
+        assert [p for p in report.placements if p.moved]
+        assert report.broken_inter_chain_contacts
+        assert "may not have survived" in report.summary()
+
+    def test_notes_name_the_command_line_flag_as_well_as_the_keyword(self) -> None:
+        predicted = rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+        assert any("--lock-intra-chain-interfaces" in n for n in predicted.notes)
+        held = rebuild(FIXTURES / "6kn7.pdb", seed=0, backbone=False, progress=False)
+        assert any("--units predicted" in n and "--fasta" in n for n in held.notes)
+
+
+class TestSequenceEnsembleReportsEachDraw:
+    def test_each_model_is_measured_against_its_own_target(self) -> None:
+        """Every model was printed "against" the ensemble mean: 120.7 A against 61.0 A."""
+        report = build_from_sequence(IDR_SEQUENCE, n_models=6, seed=0, backbone=False)
+        built = [o for o in report.outcomes if o.built]
+        assert len(built) == 6
+        requested = [o.requested_end_to_end for o in built]
+        assert len({round(r, 3) for r in requested}) > 1, "an ensemble has more than one target"  # type: ignore[arg-type]
+        for outcome in built:
+            # The engine accepts a conformer only within 10% of the target it was steered to.
+            assert outcome.achieved_end_to_end == pytest.approx(
+                outcome.requested_end_to_end, rel=0.10
+            )
+        mean = built[0].target.end_to_end  # type: ignore[union-attr]
+        assert float(np.mean(requested)) == pytest.approx(mean, rel=0.02)  # type: ignore[arg-type]
+
+    def test_a_single_model_is_steered_to_the_mean(self) -> None:
+        report = build_from_sequence(IDR_SEQUENCE, seed=0, backbone=False)
+        (outcome,) = report.outcomes
+        assert outcome.requested_end_to_end == pytest.approx(outcome.target.end_to_end)  # type: ignore[union-attr]
+
+    def test_reporting_the_draws_does_not_change_what_is_built(self) -> None:
+        first = build_from_sequence(IDR_SEQUENCE, n_models=3, seed=5, backbone=False)
+        again = build_from_sequence(IDR_SEQUENCE, n_models=3, seed=5, backbone=False)
+        for a, b in zip(first.models, again.models, strict=True):
+            np.testing.assert_array_equal(a.xyz, b.xyz)
+
+    def test_the_targets_reported_are_the_ones_the_engine_says_it_held_to(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Read off the result, not reconstructed from the engine's internals.
+
+        They used to be recovered by resolving the same request against a copy of the random
+        generator through the walk's private plan, since the result did not carry them.
+        """
+        import dodo.construct.pipeline as pipeline
+        from dodo.engines.walk import SelfAvoidingWalk
+
+        real = SelfAvoidingWalk.generate
+        held: list[np.ndarray] = []
+        engine_calls = []
+
+        def spy(
+            self: object, request: object, obstacles: object = None, rng: object = None
+        ) -> object:
+            result = real(self, request, obstacles=obstacles, rng=rng)  # type: ignore[arg-type]
+            engine_calls.append(request)
+            held.append(result.held_to_end_to_end)
+            return result
+
+        monkeypatch.setattr(SelfAvoidingWalk, "generate", spy)
+        report = build_from_sequence(IDR_SEQUENCE, n_models=5, seed=3, backbone=False)
+        assert len(engine_calls) == 1, "the request was resolved more than once"
+        (targets,) = held
+        assert [o.requested_end_to_end for o in report.outcomes] == pytest.approx(targets.tolist())
+        assert not hasattr(pipeline, "_per_conformer_targets")
+
+    def test_a_one_residue_sequence_has_no_target_to_report(self) -> None:
+        report = build_from_sequence("M", n_models=2, seed=0, backbone=False)
+        assert [o.requested_end_to_end for o in report.outcomes] == [None, None]
+        assert all(o.built for o in report.outcomes)
+
+
+class TestKernelFallbackIsReported:
+    @pytest.fixture
+    def no_kernel(self, monkeypatch: pytest.MonkeyPatch) -> str:
+        import dodo.construct.ca_trace as ca_trace
+
+        reason = "ModuleNotFoundError: No module named 'numba'"
+        monkeypatch.setattr(ca_trace, "_kernel_unavailable_reason", lambda: reason)
+        return reason
+
+    def test_rebuild_says_so(self, no_kernel: str) -> None:
+        report = rebuild(DNMT3A, seed=0, progress=False)
+        note = next(n for n in report.notes if "refinement kernel" in n)
+        assert no_kernel in note and "pure-numpy fallback" in note
+        assert no_kernel in report.summary()
+
+    def test_a_sequence_build_says_so(self, no_kernel: str) -> None:
+        report = build_from_sequence(IDR_SEQUENCE, seed=0)
+        assert any(no_kernel in n for n in report.notes)
+
+    def test_nothing_is_said_without_a_backbone(self, no_kernel: str) -> None:
+        report = rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+        assert not any("refinement kernel" in n for n in report.notes)
+
+    def test_nothing_is_said_when_the_kernel_loaded(self) -> None:
+        from dodo.construct.backbone_refine import _load_kernel
+
+        if _load_kernel() is None:
+            pytest.skip("the compiled kernel is not available in this environment")
+        report = rebuild(DNMT3A, seed=0, progress=False)
+        assert not any("refinement kernel" in n for n in report.notes)
+
+
+class TestBackboneShortfallsAreReported:
+    """What the backbone pass says about a region reaches the report, not only its seams.
+
+    ``add_backbone_to_rebuilt`` returns, per region, whether refinement fell back to numpy,
+    whether it stopped at its sweep limit, and whether the region got a backbone at all. The
+    pipeline kept the strained seams and dropped the rest.
+    """
+
+    @staticmethod
+    def _doctored(monkeypatch: pytest.MonkeyPatch, **changes: object) -> None:
+        """Make the backbone pass report something about the first region it refined."""
+        from dataclasses import replace
+
+        import dodo.construct.ca_backbone as ca_backbone
+
+        real = ca_backbone.add_backbone_to_rebuilt
+
+        def doctored(*args: object, **kwargs: object) -> object:
+            result = real(*args, **kwargs)  # type: ignore[arg-type]
+            first = result.refinements[0]
+            if "unbuilt" in changes:
+                return replace(
+                    result,
+                    unbuilt=(
+                        ca_backbone.UnbuiltRegion(first.start, first.stop, changes["unbuilt"]),
+                    ),  # type: ignore[arg-type]
+                )
+            return replace(result, refinements=(replace(first, **changes), *result.refinements[1:]))  # type: ignore[arg-type]
+
+        monkeypatch.setattr(ca_backbone, "add_backbone_to_rebuilt", doctored)
+
+    def test_a_clean_run_says_nothing(self) -> None:
+        report = rebuild(DNMT3A, seed=0, progress=False)
+        for wording in ("pure-numpy fallback", "sweep limit", "alpha carbons only"):
+            assert not [n for n in report.notes if wording in n], wording
+
+    def test_a_region_refined_on_the_slow_path_is_named(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dodo.construct.backbone_refine import _load_kernel
+
+        if _load_kernel() is None:
+            pytest.skip("with no kernel at all, the kernel note covers every region")
+        self._doctored(monkeypatch, backend="numpy", fallback_reason="neighbour table overflow")
+        report = rebuild(DNMT3A, seed=0, progress=False)
+        (note,) = [n for n in report.notes if "pure-numpy fallback" in n]
+        assert "1 region(s)" in note and "neighbour table overflow" in note
+        assert "model 1 chain A residues 1-282" in note
+        assert note in report.summary()
+
+    def test_with_no_kernel_at_all_the_regions_are_not_listed_twice(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dodo.construct.ca_trace as ca_trace
+
+        reason = "ModuleNotFoundError: No module named 'numba'"
+        monkeypatch.setattr(ca_trace, "_kernel_unavailable_reason", lambda: reason)
+        self._doctored(monkeypatch, backend="numpy", fallback_reason=reason)
+        report = rebuild(DNMT3A, seed=0, progress=False)
+        (note,) = [n for n in report.notes if "pure-numpy fallback" in n]
+        assert "refinement kernel could not be loaded" in note and "region(s)" not in note
+
+    def test_a_refinement_that_ran_out_of_sweeps_is_named(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._doctored(monkeypatch, sweeps=40, converged=False)
+        report = rebuild(DNMT3A, seed=0, progress=False)
+        (note,) = [n for n in report.notes if "sweep limit" in n]
+        assert "model 1 chain A residues 1-282 (40 sweeps)" in note
+
+    def test_a_region_left_without_a_backbone_is_named(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._doctored(monkeypatch, unbuilt="no frame could be built along a straight trace")
+        report = rebuild(DNMT3A, seed=0, progress=False)
+        (note,) = [n for n in report.notes if "alpha carbons only" in n]
+        assert "1 rebuilt region(s)" in note
+        assert "residues 1-282 (no frame could be built along a straight trace)" in note
+
+    def test_a_sequence_build_reports_them_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._doctored(monkeypatch, sweeps=40, converged=False)
+        report = build_from_sequence(IDR_SEQUENCE, seed=0, n_models=2)
+        (note,) = [n for n in report.notes if "sweep limit" in n]
+        assert "2 region(s)" in note
+        assert "model 1 chain A residues 1-54" in note and "model 2 chain A residues 1-54" in note
+
+    def test_a_long_list_is_cut_short_and_says_how_much_is_left(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._doctored(monkeypatch, sweeps=40, converged=False)
+        report = build_from_sequence(IDR_SEQUENCE, seed=0, n_models=8)
+        (note,) = [n for n in report.notes if "sweep limit" in n]
+        assert "8 region(s)" in note and "model 5 chain" in note
+        assert "model 6 chain" not in note and note.endswith("and 3 more.")
+
+
+class TestReferenceMappingEndToEnd:
+    def test_a_point_mutation_does_not_derail_the_rebuild(self) -> None:
+        """dnmt3a 300-399 + 411-620 against the wild-type sequence.
+
+        Unmutated: ``built 3/3``. With L500A it was ``ok False``, ``built 2/15``, 13 "internal
+        gaps" and residue 300 written as residue 87.
+        """
+        keep = lambda n: 300 <= n <= 399 or 411 <= n <= 620  # noqa: E731
+        clean_input, full = _dnmt3a_fragment(keep)
+        mutant_input, _ = _dnmt3a_fragment(keep, r500="ALA")
+        clean = rebuild(clean_input, sequences={"A": full}, seed=0, backbone=False, progress=False)
+        mutant = rebuild(
+            mutant_input, sequences={"A": full}, seed=0, backbone=False, progress=False
+        )
+
+        assert clean.insertions is not None and mutant.insertions is not None
+        (was,), (now,) = clean.insertions.chains, mutant.insertions.chains
+        assert now.method == "alignment" and now.mismatches == 1
+        assert (
+            (now.inserted, now.leading, now.internal_gaps, now.trailing)
+            == (
+                was.inserted,
+                was.leading,
+                was.internal_gaps,
+                was.trailing,
+            )
+            == (602, 299, 1, 292)
+        )
+        assert mutant.ok and mutant.n_built == len(mutant.outcomes) == 3
+        np.testing.assert_array_equal(
+            mutant.models[0].residue_number, clean.models[0].residue_number
+        )
+
+
+class TestPredictionCacheIsFlushed:
+    def test_a_rebuild_writes_its_new_predictions_out_before_returning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dodo.construct.pipeline as pipeline
+
+        calls: list[str] = []
+        monkeypatch.setattr(pipeline, "flush_prediction_cache", lambda: calls.append("flushed"))
+        rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+        build_from_sequence(IDR_SEQUENCE, seed=0, backbone=False)
+        assert calls == ["flushed", "flushed"]
+
+
+class TestChainsIsNotExperimental:
+    """``chains`` and ``experimental`` hold the same rigid units and differ in what they rebuild.
+
+    The comment beside the mode table called ``chains`` an alias. It stopped being one when
+    ``experimental`` began holding every observed residue: on dnmt3a, which has nothing missing,
+    ``experimental`` rebuilds 0 of 0 regions and ``chains`` rebuilds 3 of 3.
+    """
+
+    @staticmethod
+    def _folded_atoms_moved(source: Structure, model: Structure) -> float:
+        """Largest displacement of a folded-domain atom outside any rebuilt loop."""
+        from dodo.regions import assign_regions
+
+        reference = source.copy()
+        assign_regions(reference)
+        worst = 0.0
+        for domain in reference.folded_domains():
+            in_loop = np.zeros(reference.n_residues, dtype=bool)
+            for loop in domain.loops:
+                in_loop[loop.slice] = True
+            for residue in range(domain.span.start, domain.span.stop):
+                if in_loop[residue]:
+                    continue
+                was = reference.xyz[reference.atom_slice_for_residues(residue, residue + 1)]
+                now = model.xyz[model.atom_slice_for_residues(residue, residue + 1)]
+                assert was.shape == now.shape, "a folded residue lost or gained atoms"
+                worst = max(worst, float(np.abs(was - now).max()))
+        return worst
+
+    def test_chains_holds_every_folded_domain_and_rebuilds_the_disordered_regions(self) -> None:
+        source = read_structure(DNMT3A)
+        report = rebuild(source, units="chains", seed=0, backbone=False, progress=False)
+        assert report.n_built == len(report.outcomes) == 3
+        assert not [p for p in report.placements if p.moved]
+        assert [len(unit.domains) for unit in report.units] == [2], "one unit for the chain"
+        assert self._folded_atoms_moved(source, report.models[0]) == 0.0
+        # ...and the disordered regions really were regenerated, not merely reported so.
+        tail = report.models[0].ca_xyz[:282]
+        assert float(np.abs(tail - source.ca_xyz[:282]).max()) > 10.0
+
+    def test_experimental_holds_every_observed_residue_and_rebuilds_nothing(self) -> None:
+        source = read_structure(DNMT3A)
+        report = rebuild(source, units="experimental", seed=0, backbone=False, progress=False)
+        assert report.outcomes == []
+        model = report.models[0]
+        assert model.n_atoms == source.n_atoms
+        assert float(np.abs(model.xyz - source.xyz).max()) == 0.0
+
+    def test_with_residues_filled_in_only_chains_touches_the_observed_disorder(self) -> None:
+        """Residues 150-199 are filled in beside the observed disordered stretch 200-282."""
+        fragment, full = _dnmt3a_fragment(lambda n: 200 <= n <= 700)
+        observed_tail = np.flatnonzero(
+            (fragment.residue_number >= 200) & (fragment.residue_number <= 270)
+        )
+        before = fragment.ca_xyz[observed_tail]
+
+        def run(units: str) -> tuple[object, np.ndarray]:
+            report = rebuild(
+                fragment,
+                sequences={"A": full[149:700]},
+                units=units,
+                seed=0,
+                backbone=False,
+                progress=False,
+            )
+            model = report.models[0]
+            kept = np.flatnonzero((model.residue_number >= 200) & (model.residue_number <= 270))
+            return report, model.ca_xyz[kept]
+
+        held, held_ca = run("experimental")
+        assert [o.residues for o in held.outcomes] == [(150, 199)], "only the inserted residues"  # type: ignore[attr-defined]
+        np.testing.assert_array_equal(held_ca, before)
+
+        rebuilt, rebuilt_ca = run("chains")
+        first = min(rebuilt.outcomes, key=lambda o: o.residues)  # type: ignore[attr-defined]
+        assert first.residues[0] == 150 and first.residues[1] > 199, "inserted AND observed"
+        assert first.built
+        assert float(np.abs(rebuilt_ca - before).max()) > 1.0
+        assert not [p for p in rebuilt.placements if p.moved]  # type: ignore[attr-defined]
+
+    def test_the_mode_table_gives_them_the_same_units(self) -> None:
+        from dodo.construct.pipeline import _UNIT_MODES
+
+        assert _UNIT_MODES["chains"] == _UNIT_MODES["experimental"] == (True, True)
+
+    @pytest.mark.parametrize("units", ["chains", "experimental"])
+    def test_a_held_chain_is_not_described_as_unlocked(self, units: str) -> None:
+        """Intra-chain contacts "were not locked", the notes said, of chains held whole."""
+        report = rebuild(DNMT3A, units=units, seed=0, backbone=False, progress=False)
+        assert not [n for n in report.notes if "were not locked" in n]
+
+
+# ----------------------------------------------------------------------------------
+# Seam pins
+# ----------------------------------------------------------------------------------
+
+_SEAM_FIXTURES = ("dnmt3a", "arf19", "p300")
+
+
+def _region_ends(model: Structure, outcome: object) -> tuple[int, int]:
+    """Residue indices of the first and last residue of a region."""
+    first, last = outcome.residues  # type: ignore[attr-defined]
+    chain = model.chain_index == [c.chain_id for c in model.chains].index(outcome.chain_id)  # type: ignore[attr-defined]
+    return (
+        int(np.flatnonzero(chain & (model.residue_number == first))[0]),
+        int(np.flatnonzero(chain & (model.residue_number == last))[0]),
+    )
+
+
+def _folded_before(model: Structure, index: int) -> dict[str, np.ndarray] | None:
+    """Atoms of the residue before ``index`` in its chain, if it has the ones a pin needs."""
+    if index == 0 or model.chain_index[index - 1] != model.chain_index[index]:
+        return None
+    atoms = _atoms_by_name(model, index - 1)
+    return atoms if {"CA", "C", "O"} <= atoms.keys() else None
+
+
+def _folded_after(model: Structure, index: int) -> dict[str, np.ndarray] | None:
+    """Atoms of the residue after ``index`` in its chain, if it has the ones a pin needs."""
+    if index + 1 >= model.n_residues or model.chain_index[index + 1] != model.chain_index[index]:
+        return None
+    atoms = _atoms_by_name(model, index + 1)
+    return atoms if {"N", "CA", "C"} <= atoms.keys() else None
+
+
+class TestSeamPins:
+    """A region's end residues are placed from the folded residues they are bonded to.
+
+    Before pins the walk was asked to land its first and last residue within reach of the
+    folded residues' atoms. Measured over the 84 seams of these three fixtures at seeds 1-4, the
+    first rebuilt alpha carbon was a median 2.10 A (up to 3.35 A) from where the residue before
+    it dictates, and every one of the 52 regions needed the relaxed clash pass to be built.
+    """
+
+    @pytest.mark.parametrize("name", _SEAM_FIXTURES)
+    @pytest.mark.parametrize("backbone", [True, False])
+    def test_the_first_residue_is_where_the_residue_before_it_puts_it(
+        self, name: str, backbone: bool
+    ) -> None:
+        from dodo.construct import seams
+
+        seen = 0
+        for seed in (1, 2):
+            report = rebuild(FIXTURES / f"{name}.pdb", seed=seed, backbone=backbone, progress=False)
+            model = report.models[0]
+            for outcome in report.outcomes:
+                first, _ = _region_ends(model, outcome)
+                before = _folded_before(model, first)
+                if before is None:
+                    continue
+                dictated = seams.after_anchor(before["CA"], before["C"], before["O"]).ca
+                assert np.linalg.norm(model.ca_xyz[first] - dictated) < 1e-9, outcome
+                assert "n_anchor" in outcome.pinned
+                seen += 1
+        assert seen >= 4, "the fixture has no N-side seam, so this proved nothing"
+
+    @pytest.mark.parametrize("name", _SEAM_FIXTURES)
+    @pytest.mark.parametrize("backbone", [True, False])
+    def test_the_last_residue_is_on_the_circle_the_residue_after_it_allows(
+        self, name: str, backbone: bool
+    ) -> None:
+        from dodo.construct import seams
+
+        seen = 0
+        for seed in (1, 2):
+            report = rebuild(FIXTURES / f"{name}.pdb", seed=seed, backbone=backbone, progress=False)
+            model = report.models[0]
+            for outcome in report.outcomes:
+                _, last = _region_ends(model, outcome)
+                after = _folded_after(model, last)
+                if after is None:
+                    continue
+                pin = model.ca_xyz[last]
+                assert np.linalg.norm(pin - after["N"]) == pytest.approx(
+                    seams.CA_TO_NEXT_N, abs=1e-9
+                ), outcome
+                # ...at one of the points that were enumerated, and one that residue takes.
+                phi = seams.dihedral(pin, after["N"], after["CA"], after["C"])
+                assert abs(phi / 5.0 - round(phi / 5.0)) < 1e-6, phi
+                key = seams.phi_class(str(model.residue_name[last + 1]))
+                assert seams.phi_in(phi, seams.PHI_ALLOWED[key]), (outcome, phi)
+                assert "c_anchor" in outcome.pinned
+                seen += 1
+        assert seen >= 4, "the fixture has no C-side seam, so this proved nothing"
+
+    @pytest.mark.parametrize("name", _SEAM_FIXTURES)
+    def test_the_chain_is_continuous_through_every_pin(self, name: str) -> None:
+        """Pins are placed, not walked, so nothing but this checks the bonds they make."""
+        report = rebuild(FIXTURES / f"{name}.pdb", seed=1, backbone=False, progress=False)
+        model = report.models[0]
+        for outcome in report.outcomes:
+            first, last = _region_ends(model, outcome)
+            low = first - 1 if _folded_before(model, first) is not None else first
+            high = last + 1 if _folded_after(model, last) is not None else last
+            bonds = np.linalg.norm(np.diff(model.ca_xyz[low : high + 1], axis=0), axis=1)
+            assert np.all(np.abs(bonds - CA_CA_BOND_LENGTH) <= CA_CA_BOND_TOLERANCE), (
+                outcome,
+                bonds.min(),
+                bonds.max(),
+            )
+            assert outcome.reason is None
+
+    @pytest.mark.parametrize("name", _SEAM_FIXTURES)
+    def test_backbone_on_and_off_agree_on_every_alpha_carbon(self, name: str) -> None:
+        """Pins do not depend on whether N, C and O will be built afterwards."""
+        source = FIXTURES / f"{name}.pdb"
+        with_backbone = rebuild(source, seed=3, backbone=True, progress=False)
+        without = rebuild(source, seed=3, backbone=False, progress=False)
+        assert [o.pinned for o in with_backbone.outcomes] == [o.pinned for o in without.outcomes]
+        assert np.array_equal(with_backbone.models[0].ca_xyz, without.models[0].ca_xyz)
+
+    def test_an_outcome_says_which_ends_were_pinned(self) -> None:
+        report = rebuild(FIXTURES / "arf19.pdb", seed=0, backbone=False, progress=False)
+        pinned = {o.residues: o.pinned for o in report.outcomes}
+        assert pinned == {
+            (228, 238): ("n_anchor", "c_anchor"),  # a loop
+            (356, 959): ("n_anchor", "c_anchor"),  # a linker between two folded domains
+            (1, 20): ("c_anchor",),  # the N-terminal tail: only its last residue has a neighbour
+            (1042, 1086): ("n_anchor",),  # the C-terminal tail
+        }
+        assert all(o.unpinned == () and not o.pin_contact for o in report.outcomes)
+
+    def test_the_c_side_pin_is_drawn_with_the_seed(self) -> None:
+        """The circle is a real degree of freedom: one seed, one pin; other seeds, other pins."""
+        from dodo.construct import seams
+
+        def phi(seed: int) -> float:
+            report = rebuild(DNMT3A, seed=seed, backbone=False, progress=False)
+            model = report.models[0]
+            (linker,) = [o for o in report.outcomes if o.residues == (433, 473)]
+            _, last = _region_ends(model, linker)
+            after = _atoms_by_name(model, last + 1)
+            return round(seams.dihedral(model.ca_xyz[last], after["N"], after["CA"], after["C"]), 6)
+
+        assert phi(4) == phi(4)
+        assert len({phi(seed) for seed in range(6)}) >= 4
+
+    def test_a_ca_only_model_is_not_pinned_and_says_nothing_about_it(self) -> None:
+        """An alpha carbon alone defines no peptide plane: there is no seam there to pin."""
+        report = rebuild(_ca_only(read_structure(DNMT3A)), seed=0, backbone=False, progress=False)
+        assert report.n_built == len(report.outcomes) >= 3
+        for outcome in report.outcomes:
+            assert outcome.pinned == () and outcome.unpinned == ()
+            assert outcome.reason is None or "pinned" not in outcome.reason
+
+
+class TestPinFallbacks:
+    """What is given up, and in what order, when a region cannot be built as first asked.
+
+    Driven by making the walk fail a set number of times for one region -- dnmt3a's 41-residue
+    linker, which has a folded residue at both ends and nothing unusual about it.
+    """
+
+    _LINKER = (433, 473)
+
+    @staticmethod
+    def _run(monkeypatch: pytest.MonkeyPatch, fail_first: int) -> tuple[object, list[tuple]]:
+        import dodo.construct.pipeline as pipeline
+
+        real = pipeline._walk_to_target
+        calls: list[tuple] = []
+
+        def flaky(**kwargs: object) -> object:
+            if len(kwargs["sequence"]) != 41:  # type: ignore[arg-type]
+                return real(**kwargs)
+            c_pin = kwargs["c_pin"]
+            calls.append(
+                (
+                    kwargs["n_pin"] is not None,
+                    None if c_pin is None else tuple(np.round(c_pin, 6)),  # type: ignore[call-overload]
+                    len(kwargs["obstacles"]),  # type: ignore[arg-type]
+                )
+            )
+            if len(calls) <= fail_first:
+                return None, "forced: the walk was made to fail"
+            return real(**kwargs)
+
+        monkeypatch.setattr(pipeline, "_walk_to_target", flaky)
+        report = rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+        (linker,) = [o for o in report.outcomes if o.residues == TestPinFallbacks._LINKER]
+        return (report, linker), calls
+
+    def test_nothing_is_given_up_when_the_first_try_works(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (_, linker), calls = self._run(monkeypatch, fail_first=0)
+        assert len(calls) == 1 and calls[0][0] and calls[0][1] is not None
+        assert linker.built and linker.pinned == ("n_anchor", "c_anchor")
+        assert not linker.relaxed_anchors and linker.reason is None
+
+    def test_another_pin_is_drawn_before_the_clash_check_is_relaxed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (report, linker), calls = self._run(monkeypatch, fail_first=1)
+        assert len(calls) == 2
+        (_, first_pin, strict), (_, second_pin, also_strict) = calls
+        assert first_pin != second_pin, "the retry reused the pin that had just failed"
+        assert strict == also_strict, "the retry changed the obstacle set"
+        assert linker.built and linker.pinned == ("n_anchor", "c_anchor")
+        assert not linker.relaxed_anchors
+        # ...and the region ends on the SECOND pin.
+        model = report.models[0]
+        _, last = _region_ends(model, linker)
+        assert tuple(np.round(model.ca_xyz[last], 6)) == second_pin
+
+    def test_the_whole_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Three pins strict, the same three relaxed, the N pin alone, then no pins at all."""
+        (_, linker), calls = self._run(monkeypatch, fail_first=10)
+        assert not linker.built and "forced" in linker.reason
+        assert len(calls) == 10
+        pins = [pin for _, pin, _ in calls]
+        strict, relaxed = calls[0][2], calls[3][2]
+        assert relaxed < strict, "the relaxed pass must exempt atoms the strict one does not"
+        assert len(set(pins[:3])) == 3 and None not in pins[:3]
+        assert pins[3:6] == pins[:3]
+        assert pins[6:] == [None] * 4
+        assert [n_pinned for n_pinned, _, _ in calls] == [True] * 8 + [False] * 2
+        assert [count for _, _, count in calls] == [strict] * 3 + [relaxed] * 3 + [
+            strict,
+            relaxed,
+            strict,
+            relaxed,
+        ]
+
+    def test_a_relaxed_build_keeps_its_pins_and_says_it_was_relaxed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (report, linker), calls = self._run(monkeypatch, fail_first=3)
+        assert len(calls) == 4
+        assert linker.built and linker.relaxed_anchors
+        assert linker.pinned == ("n_anchor", "c_anchor") and linker.unpinned == ()
+        assert "relaxed anchor exemption" in linker.reason
+        assert "1 region(s) needed a relaxed anchor exemption" in report.summary()
+
+    def test_the_drawn_pin_is_given_up_before_the_dictated_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dodo.construct import seams
+
+        (report, linker), _ = self._run(monkeypatch, fail_first=6)
+        assert linker.built and not linker.relaxed_anchors
+        assert linker.pinned == ("n_anchor",) and linker.unpinned == ("c_anchor",)
+        assert "its last residue was not pinned" in linker.reason
+        model = report.models[0]
+        first, _ = _region_ends(model, linker)
+        before = _atoms_by_name(model, first - 1)
+        dictated = seams.after_anchor(before["CA"], before["C"], before["O"]).ca
+        assert np.linalg.norm(model.ca_xyz[first] - dictated) < 1e-9
+        summary = report.summary()
+        assert "1 region(s) could not be built with an end residue pinned" in summary
+        assert "433-473" in summary.split("could not be built with an end residue pinned")[1]
+
+    def test_a_region_built_with_no_pins_says_its_seams_are_not_guaranteed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (report, linker), _ = self._run(monkeypatch, fail_first=8)
+        assert linker.built and not linker.relaxed_anchors
+        assert linker.pinned == () and linker.unpinned == ("n_anchor", "c_anchor")
+        assert "could not be built with its end residues pinned" in linker.reason
+        assert "1 region(s) could not be built with an end residue pinned" in report.summary()
+
+
+class TestPinCandidates:
+    """How the points of the C-side circle are ordered: :func:`_rank_c_pins`."""
+
+    @staticmethod
+    def _circle() -> tuple[object, object]:
+        """Return the circle dnmt3a's residue 474 allows residue 473, and that seam."""
+        from dodo.construct import seams
+        from dodo.construct.pipeline import _Seam
+
+        model = read_structure(DNMT3A)
+        index = int(np.flatnonzero(model.residue_number == 474)[0])
+        atoms = _atoms_by_name(model, index)
+        circle = seams.enumerate_circle(atoms["N"], atoms["CA"], atoms["C"], step=5.0)
+        key = seams.phi_class(str(model.residue_name[index]))
+        seam = _Seam(
+            None, None, circle, circle, (seams.PHI_PREFERRED[key], seams.PHI_ALLOWED[key]), ()
+        )
+        return circle, seam
+
+    @staticmethod
+    def _crowd_at(points: np.ndarray, limit: float) -> object:
+        from dodo.construct.pipeline import _Crowd
+
+        limits = np.full(len(points), limit)
+        return _Crowd(
+            xyz=np.asarray(points, dtype=float), limits={"CA": limits, "C": limits, "O": limits}
+        )
+
+    def test_with_nothing_near_every_point_is_offered_preferred_phi_first(self) -> None:
+        from dodo.construct import seams
+        from dodo.construct.pipeline import _rank_c_pins
+
+        circle, seam = self._circle()
+        order, touching, _ = _rank_c_pins(
+            circle,
+            seam,
+            crowd=self._crowd_at(np.zeros((0, 3)), 3.2),
+            start=None,
+            n_between=5,
+            rng=np.random.default_rng(0),
+        )
+        assert sorted(order.tolist()) == list(range(72)) and not touching.any()
+        preferred = seams.phi_in(circle.phi[order], seam.c_phi_tiers[0])
+        allowed = seams.phi_in(circle.phi[order], seam.c_phi_tiers[1])
+        tier = np.where(preferred, 0, np.where(allowed, 1, 2))
+        assert np.all(np.diff(tier) >= 0), "a less favoured phi was offered before a better one"
+        assert preferred.any() and not preferred.all()
+
+    def test_the_order_within_a_grade_is_the_generators(self) -> None:
+        from dodo.construct.pipeline import _rank_c_pins
+
+        circle, seam = self._circle()
+
+        def order(seed: int) -> list[int]:
+            ranked, _, _ = _rank_c_pins(
+                circle,
+                seam,
+                crowd=self._crowd_at(np.zeros((0, 3)), 3.2),
+                start=None,
+                n_between=5,
+                rng=np.random.default_rng(seed),
+            )
+            return ranked.tolist()
+
+        assert order(1) == order(1)
+        assert order(1) != order(2)
+
+    def test_a_point_whose_carbonyl_is_in_contact_is_not_a_clear_point(self) -> None:
+        """The alpha carbon alone was checked at first, and an O ended 1.08 A from a ring atom."""
+        from dodo.construct.pipeline import _rank_c_pins
+
+        circle, seam = self._circle()
+        victim = 10
+        # One atom sitting exactly where candidate 10 puts its carbonyl oxygen.
+        crowd = self._crowd_at(circle.o[victim : victim + 1], 2.0)
+        order, touching, worst = _rank_c_pins(
+            circle, seam, crowd=crowd, start=None, n_between=5, rng=np.random.default_rng(0)
+        )
+        assert touching[victim]
+        assert worst[victim][0] == "O" and worst[victim][1] == pytest.approx(0.0, abs=1e-9)
+        assert np.linalg.norm(circle.ca[victim] - circle.o[victim]) > 2.0, "its CA is clear"
+        clear = int((~touching).sum())
+        assert clear > 0
+        assert not touching[order[:clear]].any() and touching[order[clear:]].all()
+
+    def test_points_in_contact_come_last_and_the_least_bad_of_them_first(self) -> None:
+        from dodo.construct.pipeline import _rank_c_pins
+
+        circle, seam = self._circle()
+        # An atom at the centre of the circle, with a limit larger than the circle: every point
+        # is in contact, by the same amount for its CA and by different amounts for its C and O.
+        centre = circle.ca.mean(axis=0, keepdims=True)
+        crowd = self._crowd_at(centre, 6.0)
+        order, touching, _ = _rank_c_pins(
+            circle, seam, crowd=crowd, start=None, n_between=5, rng=np.random.default_rng(0)
+        )
+        assert touching.all() and len(order) == 72
+        margin, _ = crowd.margin({"CA": circle.ca, "C": circle.c, "O": circle.o})  # type: ignore[attr-defined]
+        assert np.all(np.diff(margin[order]) <= 1e-12), "a worse contact was offered first"
+
+    def test_a_pin_the_region_could_not_reach_is_never_offered(self) -> None:
+        from dodo.construct.pipeline import _rank_c_pins
+        from dodo.engines.walk import max_reach, min_reach
+
+        circle, seam = self._circle()
+        nothing = self._crowd_at(np.zeros((0, 3)), 3.2)
+        centre = circle.ca.mean(axis=0)
+
+        def offered(start: np.ndarray, n_between: int) -> np.ndarray:
+            ranked, _, _ = _rank_c_pins(
+                circle,
+                seam,
+                crowd=nothing,
+                start=start,
+                n_between=n_between,
+                rng=np.random.default_rng(0),
+            )
+            return ranked
+
+        # Four bonds cannot span 100 A, whichever point of the circle is taken.
+        assert offered(centre + np.array([100.0, 0.0, 0.0]), 3).size == 0
+        # From a start at the edge of what two bonds reach, only part of the circle is in range.
+        start = centre + np.array([max_reach(2), 0.0, 0.0])
+        some = offered(start, 1)
+        assert 0 < some.size < 72
+        separation = np.linalg.norm(circle.ca[some] - start, axis=1)
+        assert np.all((separation >= min_reach(2)) & (separation <= max_reach(2)))
+
+    def test_with_nothing_to_walk_the_pin_is_one_bond_from_the_residue_before_it(self) -> None:
+        from dodo.construct import seams
+        from dodo.construct.pipeline import _rank_c_pins
+
+        model = read_structure(DNMT3A)
+        index = int(np.flatnonzero(model.residue_number == 474)[0])
+        atoms = _atoms_by_name(model, index)
+        fine = seams.enumerate_circle(atoms["N"], atoms["CA"], atoms["C"], step=0.5)
+        _, seam = self._circle()
+        # Where the input's own residue 472 is: residue 473 has to be one virtual bond from it.
+        start = model.ca_xyz[index - 2]
+        order, _, _ = _rank_c_pins(
+            fine,
+            seam,
+            crowd=self._crowd_at(np.zeros((0, 3)), 3.2),
+            start=start,
+            n_between=0,
+            rng=np.random.default_rng(0),
+        )
+        assert 0 < order.size < 720
+        bonds = np.linalg.norm(fine.ca[order] - start, axis=1)
+        assert np.all(np.abs(bonds - CA_CA_BOND_LENGTH) <= CA_CA_BOND_TOLERANCE)
+
+
+class TestSeamCrowd:
+    """What a pinned residue's atoms are checked against, and at what distance: :func:`_crowd`."""
+
+    @staticmethod
+    def _seam_at(number: int) -> tuple[Structure, int, np.ndarray]:
+        """Return dnmt3a, the index of ``number``, and the strict mask with ``number - 1`` cut."""
+        from dodo.construct.pipeline import _obstacle_mask
+        from dodo.regions import assign_regions
+
+        model = read_structure(DNMT3A)
+        assign_regions(model)
+        for domain in model.domains:
+            domain.placed = True
+        index = int(np.flatnonzero(model.residue_number == number)[0])
+        span = Span(index - 1, index, n_anchor=index - 2, c_anchor=index)
+        return model, index, _obstacle_mask(model, span, exempt_anchor_backbone=False)
+
+    def test_the_inputs_own_residue_is_clear_of_its_neighbours(self) -> None:
+        """The residue the input has before 703 is not in contact with anything, 703 included."""
+        from dodo.construct.pipeline import _crowd
+
+        model, index, strict = self._seam_at(703)
+        own = _atoms_by_name(model, index - 1)
+        crowd = _crowd(
+            model, strict, {index: "c_anchor", index - 2: "n_anchor"}, ("N", "CA", "C", "O")
+        )
+        margin, _ = crowd.margin({name: own[name][None, :] for name in ("N", "CA", "C", "O")})
+        assert margin[0] >= 0.0
+        # Not for want of anything to check against: the residues either side are in the crowd.
+        assert crowd.xyz.shape[0] > 50
+
+    def test_without_the_bonded_exemption_the_same_residue_would_be_in_contact(self) -> None:
+        """Its C is 1.33 A from the next residue's N: bonded, and only the exemption knows it."""
+        from dodo.construct.pipeline import _crowd
+
+        model, index, strict = self._seam_at(703)
+        own = _atoms_by_name(model, index - 1)
+        after = _atoms_by_name(model, index)
+        assert np.linalg.norm(own["C"] - after["N"]) < 1.4
+        # Told the residue is bonded to 701 only, 703's atoms are ordinary obstacles.
+        crowd = _crowd(model, strict, {index - 2: "n_anchor"}, ("CA", "C", "O"))
+        margin, worst = crowd.margin({name: own[name][None, :] for name in ("CA", "C", "O")})
+        assert margin[0] < 0.0
+        assert worst[0][0] in ("CA", "C", "O") and worst[0][1] < 3.2
+
+    def test_a_hydrogen_counts_against_the_alpha_carbon_only(self) -> None:
+        """The walk's rule does not ask what element an obstacle is; the validator's skips H."""
+        from dodo.construct.pipeline import _crowd
+
+        model, index, strict = self._seam_at(703)
+        # Turn one atom two residues on into a hydrogen: an obstacle that is not bonded to 702.
+        target = model.atom_slice_for_residues(index + 2, index + 3).start
+        model.element[target] = "H"
+        crowd = _crowd(model, strict, {index: "c_anchor"}, ("CA", "C", "O"))
+        row = int(np.flatnonzero(np.all(crowd.xyz == model.xyz[target], axis=1))[0])
+        assert crowd.limits["CA"][row] == CA_CLASH_DISTANCE
+        assert crowd.limits["C"][row] == 0.0 and crowd.limits["O"][row] == 0.0
+
+    def test_atoms_are_held_to_the_limits_the_rest_of_dodo_uses(self) -> None:
+        from dodo.construct.pipeline import _crowd
+        from dodo.validate.clashes import contact_limit
+
+        model, index, strict = self._seam_at(703)
+        assert str(model.residue_name[index]) == "LEU"
+        crowd = _crowd(model, strict, {index: "c_anchor"}, ("CA", "C", "O"))
+        own = model.atom_slice_for_residues(index, index + 1)
+        atom_of = {tuple(xyz): k for k, xyz in enumerate(model.xyz)}
+        seen_inside = 0
+        for row, xyz in enumerate(crowd.xyz):
+            atom = atom_of[tuple(xyz)]
+            name, element = str(model.atom_name[atom]), str(model.element[atom])
+            inside = own.start <= atom < own.stop
+            bonded_ca = inside and name in ("N", "CA")
+            bonded_c = inside and name in ("N", "CA", "C", "CB")
+            assert crowd.limits["CA"][row] == (
+                0.0 if bonded_ca else contact_limit("C", element) if inside else CA_CLASH_DISTANCE
+            )
+            assert crowd.limits["C"][row] == (0.0 if bonded_c else contact_limit("C", element))
+            assert crowd.limits["O"][row] == (0.0 if bonded_ca else contact_limit("O", element))
+            seen_inside += inside
+        # 703's own atoms are in the crowd, bar its alpha carbon, which is never an obstacle.
+        assert seen_inside == own.stop - own.start - 1
+
+    def test_a_prolines_ring_is_bonded_to_the_residue_before_it_too(self) -> None:
+        """CD is one bond from proline's N: two from the C before it, three from that CA and O."""
+        from dodo.construct.pipeline import _crowd
+
+        model, index, strict = self._seam_at(700)
+        assert str(model.residue_name[index]) == "PRO"
+        crowd = _crowd(model, strict, {index: "c_anchor"}, ("CA", "C", "O"))
+        own = _atoms_by_name(model, index)
+
+        def limit(pinned_atom: str, ring_atom: str) -> float:
+            row = int(np.flatnonzero(np.all(crowd.xyz == own[ring_atom], axis=1))[0])
+            return float(crowd.limits[pinned_atom][row])
+
+        assert limit("CA", "CD") == limit("C", "CD") == limit("O", "CD") == 0.0
+        assert limit("C", "CG") == 0.0
+        assert limit("CA", "CG") > 0.0 and limit("O", "CG") > 0.0
+        # ...and the input's own residue 699 passes, which it would not with CD held to 2.8 A.
+        # (699 is one residue between 698 and 700 here, so it is bonded to both.)
+        before = _atoms_by_name(model, index - 1)
+        assert np.linalg.norm(before["C"] - own["CD"]) < 2.8
+        both = _crowd(model, strict, {index: "c_anchor", index - 2: "n_anchor"}, ("CA", "C", "O"))
+        margin, _ = both.margin({name: before[name][None, :] for name in ("CA", "C", "O")})
+        assert margin[0] >= 0.0
+
+
+def _gap_rebuilt(
+    first: int, last: int, *, seed: int = 0, strip: dict[int, tuple[str, ...]] | None = None
+) -> tuple[Structure, object, object]:
+    """Cut residues ``first``-``last`` out of dnmt3a (from 480 on) and rebuild them.
+
+    ``strip`` removes named atoms from residues that are kept, as ``{649: ("O",)}``. Returns
+    ``(fragment, report, outcome)``: what went in, the report, and the gap's own outcome.
+    """
+    fragment, full = _dnmt3a_fragment(lambda n: n >= 480 and not first <= n <= last)
+    for number, names in (strip or {}).items():
+        index = int(np.flatnonzero(fragment.residue_number == number)[0])
+        atoms = fragment.atom_slice_for_residues(index, index + 1)
+        keep = np.ones(fragment.n_atoms, dtype=bool)
+        keep[atoms] = ~np.isin(fragment.atom_name[atoms], names)
+        fragment = fragment.select_atoms(keep)
+    report = rebuild(fragment, sequences={"A": full[479:]}, seed=seed, progress=False)
+    (outcome,) = [o for o in report.outcomes if o.residues == (first, last)]
+    return fragment, report, outcome
+
+
+def _largest_move_of_an_observed_atom(fragment: Structure, model: Structure) -> float:
+    """How far the rebuild moved any atom that arrived with coordinates. 0.0 means none."""
+    index = {int(n): i for i, n in enumerate(model.residue_number)}
+    worst = 0.0
+    for i, number in enumerate(fragment.residue_number):
+        before = _atoms_by_name(fragment, i)
+        after = _atoms_by_name(model, index[int(number)])
+        assert before.keys() == after.keys(), number
+        worst = max(worst, max(float(np.abs(after[k] - before[k]).max()) for k in before))
+    return worst
+
+
+def _real_ca(number: int) -> np.ndarray:
+    full = read_structure(DNMT3A)
+    return full.ca_xyz[int(np.flatnonzero(full.residue_number == number)[0])]
+
+
+def _trace(model: Structure, first: int, last: int) -> np.ndarray:
+    """Alpha carbons from residue ``first`` to ``last``, by residue number, inclusive."""
+    index = {int(n): i for i, n in enumerate(model.residue_number)}
+    return model.ca_xyz[index[first] : index[last] + 1]
+
+
+def _bonds(model: Structure, first: int, last: int) -> np.ndarray:
+    return np.linalg.norm(np.diff(_trace(model, first, last), axis=0), axis=1)
+
+
+class TestShortRegionsArePlacedFromTheirNeighbours:
+    """Regions of one, two and three residues, between folded residues and at a chain's ends.
+
+    Each is a gap cut out of dnmt3a's folded domain and rebuilt from the sequence, so the
+    residue that was really there is known. Before pins these were closures the walk made with
+    nothing but distances to go on: over every third position from 640 to 897, a rebuilt alpha
+    carbon was a median 0.62, 1.07 and 1.53 A from the real one for gaps of one, two and three
+    residues, and 15, 17 and 16 of 87 gaps were not built at all (16 more of the one-residue
+    gaps never reached the builder). Now 0.09, 0.20 and 0.28 A, and 0, 0 and 3 unbuilt.
+    """
+
+    @pytest.mark.parametrize("number", [640, 647])
+    def test_one_residue_goes_on_the_circle_nearest_where_it_is_dictated(self, number: int) -> None:
+        from dodo.construct import seams
+
+        fragment, report, outcome = _gap_rebuilt(number, number)
+        model = report.models[0]
+        index = {int(n): i for i, n in enumerate(model.residue_number)}
+        placed = model.ca_xyz[index[number]]
+        before = _atoms_by_name(model, index[number - 1])
+        after = _atoms_by_name(model, index[number + 1])
+        circle = seams.enumerate_circle(after["N"], after["CA"], after["C"], step=0.5).ca
+        dictated = seams.after_anchor(before["CA"], before["C"], before["O"]).ca
+        nearest = circle[np.linalg.norm(circle - dictated, axis=1).argmin()]
+        assert np.allclose(placed, nearest, atol=1e-9)
+        assert np.linalg.norm(placed - after["N"]) == pytest.approx(seams.CA_TO_NEXT_N, abs=1e-9)
+        # Measured 0.13 and 0.08 A from the residue the input really has there.
+        assert np.linalg.norm(placed - _real_ca(number)) < 0.2
+        assert np.all(np.abs(_bonds(model, number - 1, number + 1) - CA_CA_BOND_LENGTH) <= 0.1)
+        assert outcome.built and outcome.pinned == ("c_anchor",) and outcome.unpinned == ()
+        assert not outcome.relaxed_anchors and not outcome.pin_contact
+        assert outcome.reason is None
+        assert _largest_move_of_an_observed_atom(fragment, model) == 0.0
+
+    def test_a_single_residue_its_neighbours_disagree_about_says_so(self) -> None:
+        """At 703 the two neighbours' ideal geometry differs by more than the tolerance."""
+        from dodo.construct import seams
+
+        _, report, outcome = _gap_rebuilt(703, 703)
+        model = report.models[0]
+        index = {int(n): i for i, n in enumerate(model.residue_number)}
+        carbonyl = _atoms_by_name(model, index[702])["C"]
+        reach = float(np.linalg.norm(model.ca_xyz[index[703]] - carbonyl))
+        assert abs(reach - seams.C_TO_NEXT_CA) > CA_CA_BOND_TOLERANCE
+        assert outcome.built and outcome.pinned == ("c_anchor",)
+        assert "do not agree on where it goes" in outcome.reason
+        assert f"{reach:.2f} A from the carbonyl carbon" in outcome.reason
+        assert not outcome.pin_contact, "a strained seam is not a contact"
+
+    def test_two_residues_are_both_placed_and_bonded_to_each_other(self) -> None:
+        from dodo.construct import seams
+
+        fragment, report, outcome = _gap_rebuilt(640, 641)
+        model = report.models[0]
+        index = {int(n): i for i, n in enumerate(model.residue_number)}
+        before = _atoms_by_name(model, index[639])
+        after = _atoms_by_name(model, index[642])
+        dictated = seams.after_anchor(before["CA"], before["C"], before["O"]).ca
+        assert np.allclose(model.ca_xyz[index[640]], dictated, atol=1e-9)
+        assert np.linalg.norm(model.ca_xyz[index[641]] - after["N"]) == pytest.approx(
+            seams.CA_TO_NEXT_N, abs=1e-9
+        )
+        assert np.all(np.abs(_bonds(model, 639, 642) - CA_CA_BOND_LENGTH) <= CA_CA_BOND_TOLERANCE)
+        assert outcome.pinned == ("n_anchor", "c_anchor") and outcome.reason is None
+        # Measured 0.23 and 0.40 A from the two residues the input really has there.
+        assert np.linalg.norm(model.ca_xyz[index[640]] - _real_ca(640)) < 0.5
+        assert np.linalg.norm(model.ca_xyz[index[641]] - _real_ca(641)) < 0.5
+        assert _largest_move_of_an_observed_atom(fragment, model) == 0.0
+
+    def test_three_residues_walk_one_between_two_pins(self) -> None:
+        from dodo.construct import seams
+
+        fragment, report, outcome = _gap_rebuilt(640, 642)
+        model = report.models[0]
+        index = {int(n): i for i, n in enumerate(model.residue_number)}
+        before = _atoms_by_name(model, index[639])
+        after = _atoms_by_name(model, index[643])
+        dictated = seams.after_anchor(before["CA"], before["C"], before["O"]).ca
+        assert np.allclose(model.ca_xyz[index[640]], dictated, atol=1e-9)
+        assert np.linalg.norm(model.ca_xyz[index[642]] - after["N"]) == pytest.approx(
+            seams.CA_TO_NEXT_N, abs=1e-9
+        )
+        assert np.all(np.abs(_bonds(model, 639, 643) - CA_CA_BOND_LENGTH) <= CA_CA_BOND_TOLERANCE)
+        assert outcome.pinned == ("n_anchor", "c_anchor")
+        assert not outcome.relaxed_anchors and outcome.reason is None
+        assert _largest_move_of_an_observed_atom(fragment, model) == 0.0
+
+    @pytest.mark.parametrize("length", [1, 2, 3])
+    def test_a_short_tail_at_the_start_of_a_chain(self, length: int) -> None:
+        """Its last residue is pinned to the first observed one; the rest are free."""
+        from dodo.construct import seams
+
+        fragment, report, outcome = _gap_rebuilt(480, 479 + length)
+        model = report.models[0]
+        assert int(model.residue_number[0]) == 480 and model.n_residues == 433
+        after = _atoms_by_name(model, length)
+        assert np.linalg.norm(model.ca_xyz[length - 1] - after["N"]) == pytest.approx(
+            seams.CA_TO_NEXT_N, abs=1e-9
+        )
+        bonds = np.linalg.norm(np.diff(model.ca_xyz[: length + 1], axis=0), axis=1)
+        assert np.all(np.abs(bonds - CA_CA_BOND_LENGTH) <= CA_CA_BOND_TOLERANCE)
+        assert outcome.built and outcome.pinned == ("c_anchor",)
+        assert outcome.unconstrained_junctions == () and not outcome.relaxed_anchors
+        assert outcome.steered == (length > 1)
+        if length > 1:
+            miss = abs(outcome.achieved_end_to_end - outcome.requested_end_to_end)
+            assert miss <= 0.10 * outcome.requested_end_to_end
+        assert _largest_move_of_an_observed_atom(fragment, model) == 0.0
+
+    @pytest.mark.parametrize("length", [1, 2, 3])
+    def test_a_short_tail_at_the_end_of_a_chain(self, length: int) -> None:
+        """Its first residue goes where the last observed one dictates; the rest are free."""
+        from dodo.construct import seams
+
+        fragment, report, outcome = _gap_rebuilt(913 - length, 912)
+        model = report.models[0]
+        assert int(model.residue_number[-1]) == 912 and model.n_residues == 433
+        first = model.n_residues - length
+        before = _atoms_by_name(model, first - 1)
+        dictated = seams.after_anchor(before["CA"], before["C"], before["O"]).ca
+        assert np.allclose(model.ca_xyz[first], dictated, atol=1e-9)
+        bonds = np.linalg.norm(np.diff(model.ca_xyz[first - 1 :], axis=0), axis=1)
+        assert np.all(np.abs(bonds - CA_CA_BOND_LENGTH) <= CA_CA_BOND_TOLERANCE)
+        assert outcome.built and outcome.pinned == ("n_anchor",)
+        assert outcome.unconstrained_junctions == () and not outcome.relaxed_anchors
+        assert outcome.steered == (length > 1)
+        if length > 1:
+            miss = abs(outcome.achieved_end_to_end - outcome.requested_end_to_end)
+            assert miss <= 0.10 * outcome.requested_end_to_end
+        assert _largest_move_of_an_observed_atom(fragment, model) == 0.0
+
+
+class TestAnchorsThatCannotBePinnedAgainst:
+    """A folded residue missing the atoms a pin needs: that side is built as it used to be."""
+
+    @pytest.mark.parametrize(
+        "strip, pinned, wording",
+        [
+            ({649: ("O",)}, ("c_anchor",), "the residue before this region has no backbone O"),
+            ({649: ("C",)}, ("c_anchor",), "the residue before this region has no backbone C"),
+            ({656: ("N",)}, ("n_anchor",), "the residue after this region has no backbone N"),
+        ],
+    )
+    def test_the_side_that_cannot_be_pinned_is_named(
+        self, strip: dict[int, tuple[str, ...]], pinned: tuple[str, ...], wording: str
+    ) -> None:
+        from dodo.construct import seams
+
+        fragment, report, outcome = _gap_rebuilt(650, 655, strip=strip)
+        model = report.models[0]
+        index = {int(n): i for i, n in enumerate(model.residue_number)}
+        assert outcome.built and outcome.pinned == pinned
+        assert wording in outcome.reason and "not pinned" in outcome.reason
+        # Not offered is not given up: nothing was tried and abandoned.
+        assert outcome.unpinned == () and not outcome.relaxed_anchors
+        # The residue beyond the anchor is still there, so its junction is still constrained.
+        assert outcome.unconstrained_junctions == ()
+        # The side that CAN be pinned still is, exactly.
+        if "n_anchor" in pinned:
+            before = _atoms_by_name(model, index[649])
+            dictated = seams.after_anchor(before["CA"], before["C"], before["O"]).ca
+            assert np.allclose(model.ca_xyz[index[650]], dictated, atol=1e-9)
+        else:
+            after = _atoms_by_name(model, index[656])
+            assert np.linalg.norm(model.ca_xyz[index[655]] - after["N"]) == pytest.approx(
+                seams.CA_TO_NEXT_N, abs=1e-9
+            )
+        assert np.all(np.abs(_bonds(model, 649, 656) - CA_CA_BOND_LENGTH) <= CA_CA_BOND_TOLERANCE)
+        assert _largest_move_of_an_observed_atom(fragment, model) == 0.0
+
+    def test_n_and_ca_are_enough_for_the_circle(self) -> None:
+        """Without its C the residue after still fixes the circle, only not which phi is which."""
+        from dodo.construct import seams
+
+        _, report, outcome = _gap_rebuilt(650, 655, strip={656: ("C",)})
+        model = report.models[0]
+        index = {int(n): i for i, n in enumerate(model.residue_number)}
+        after = _atoms_by_name(model, index[656])
+        assert "C" not in after
+        assert outcome.pinned == ("n_anchor", "c_anchor") and outcome.reason is None
+        assert np.linalg.norm(model.ca_xyz[index[655]] - after["N"]) == pytest.approx(
+            seams.CA_TO_NEXT_N, abs=1e-9
+        )
+
+    def test_a_neighbour_that_is_only_an_alpha_carbon_is_passed_over_in_silence(self) -> None:
+        """Nothing is missing from a CA-only residue that a note could usefully name."""
+        fragment, _ = _dnmt3a_fragment(lambda n: n >= 480 and not 650 <= n <= 655)
+        index = int(np.flatnonzero(fragment.residue_number == 649)[0])
+        atoms = fragment.atom_slice_for_residues(index, index + 1)
+        keep = np.ones(fragment.n_atoms, dtype=bool)
+        keep[atoms] = fragment.atom_name[atoms] == "CA"
+        full = read_structure(DNMT3A).sequence
+        report = rebuild(
+            fragment.select_atoms(keep), sequences={"A": full[479:]}, seed=0, progress=False
+        )
+        (outcome,) = report.outcomes
+        assert outcome.built and outcome.pinned == ("c_anchor",) and outcome.reason is None
+
+    def test_a_ca_only_model_is_built_by_the_walk_alone(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every request is anchored on the folded residues themselves, whole region included.
+
+        (Measured against the tree before pins: dnmt3a, arf19, p300, test.pdb and synuclein
+        reduced to alpha carbons, three seeds, backbone on and off -- 60 of 60 identical.)
+        """
+        import dodo.construct.pipeline as pipeline
+        from dodo.construct import seams
+
+        def unreachable(*_a: object, **_k: object) -> object:
+            raise AssertionError("seam geometry was asked for on a CA-only model")
+
+        monkeypatch.setattr(seams, "after_anchor", unreachable)
+        monkeypatch.setattr(seams, "enumerate_circle", unreachable)
+        real = pipeline._walk
+        requests: list[dict[str, object]] = []
+
+        def spy(**kwargs: object) -> object:
+            requests.append(kwargs)
+            return real(**kwargs)
+
+        monkeypatch.setattr(pipeline, "_walk", spy)
+        source = _ca_only(read_structure(DNMT3A))
+        report = rebuild(source, seed=0, backbone=False, progress=False)
+        assert report.n_built == len(report.outcomes) == len(requests) >= 3
+        # Where the folded residues ended up: they are repositioned before anything is built.
+        ca = report.models[0].ca_xyz
+        lengths = sorted(len(r["sequence"]) for r in requests)  # type: ignore[arg-type]
+        assert lengths == sorted(o.n_residues for o in report.outcomes)
+        for request in requests:
+            for key in ("n_anchor", "c_anchor"):
+                anchor = request[key]
+                if anchor is not None:
+                    assert np.any(np.all(np.isclose(ca, anchor, atol=1e-9), axis=1)), key
+
+
+class TestPinContactsAreKeptAndReported:
+    """A pin inside the contact distance of something already in place is kept, and says so."""
+
+    def test_the_pin_is_kept_and_the_outcome_and_summary_name_it(self) -> None:
+        """Residues 668-669: every point of the circle that reaches 668 has its O in contact."""
+        from dodo.construct import seams
+        from dodo.validate.clashes import contact_limit
+
+        _, report, outcome = _gap_rebuilt(668, 669)
+        model = report.models[0]
+        index = {int(n): i for i, n in enumerate(model.residue_number)}
+        after = _atoms_by_name(model, index[670])
+        pin = model.ca_xyz[index[669]]
+        assert outcome.built and outcome.pin_contact
+        assert outcome.pinned == ("n_anchor", "c_anchor"), "the pin is kept"
+        assert np.linalg.norm(pin - after["N"]) == pytest.approx(seams.CA_TO_NEXT_N, abs=1e-9)
+        # The distance in the note is the real one: rebuild the oxygen that point of the circle
+        # dictates and measure it against everything but its own neighbours.
+        phi = seams.dihedral(pin, after["N"], after["CA"], after["C"])
+        oxygen = seams.before_anchor(after["N"], after["CA"], after["C"], phi).o
+        # Everything but the two rebuilt residues, and but the two atoms of residue 670 that
+        # are within three bonds of that oxygen (its N and CA), which are never a contact.
+        own = model.atom_slice_for_residues(index[670], index[670] + 1)
+        assert str(model.residue_name[index[670]]) != "PRO"
+        elsewhere = np.array(
+            [
+                atom
+                for i in range(model.n_residues)
+                if i not in (index[668], index[669])
+                for atom in range(*model.atom_slice_for_residues(i, i + 1).indices(model.n_atoms))
+                if not (own.start <= atom < own.stop and str(model.atom_name[atom]) in ("N", "CA"))
+            ]
+        )
+        gaps = np.linalg.norm(model.xyz[elsewhere] - oxygen, axis=1)
+        limits = np.array([contact_limit("O", str(e)) for e in model.element[elsewhere]])
+        worst = int((gaps - limits).argmin())
+        assert gaps[worst] < limits[worst], "the oxygen is in contact, by the validator's rule"
+        assert f"its O is {gaps[worst]:.2f} A from an atom already in place" in outcome.reason
+        summary = report.summary()
+        assert "1 region(s) have an end residue pinned to the folded residue beside it" in summary
+        assert "668-669" in summary.split("have an end residue pinned")[1]
+
+    def test_the_fixtures_have_none(self) -> None:
+        """Counted at seeds 0-11: 0 of 156 region builds on these three (252 pins)."""
+        for name in _SEAM_FIXTURES:
+            report = rebuild(FIXTURES / f"{name}.pdb", seed=0, backbone=False, progress=False)
+            assert not [o for o in report.outcomes if o.pin_contact], name
+            assert "have an end residue pinned" not in report.summary()
+
+
+class TestTargetsCountThePinnedResidue:
+    """A region with a free end is steered, and reported, from its first residue to its last.
+
+    The engine used to steer only the residues it placed, and with an end pinned that is one
+    short of the region. Measured on 108 tails (nine lengths, six seeds, both ends) before the
+    pinned residue was counted at all: a median 1.95% and up to 9.85% from the target. With the
+    walk redrawn until the whole region came within 2%: 0.93% and at most 4.77%, at up to
+    twelve walks a tail. Now the engine measures from its anchor, which is the pin: 0.76% and
+    at most 1.96%, in one walk.
+    """
+
+    @pytest.mark.parametrize("end", ["N", "C"])
+    @pytest.mark.parametrize("length", [2, 3, 4, 5, 12, 30])
+    def test_tails_of_several_lengths_meet_their_target(self, end: str, length: int) -> None:
+        from dodo.engines.walk import END_TO_END_TOLERANCE_FRACTION
+
+        misses = []
+        for seed in (0, 1, 2):
+            first, last = (480, 479 + length) if end == "N" else (913 - length, 912)
+            _, report, outcome = _gap_rebuilt(first, last, seed=seed)
+            trace = _trace(report.models[0], first, last)
+            whole = float(np.linalg.norm(trace[-1] - trace[0]))
+            # What is reported is the whole region, pinned residue included...
+            assert outcome.built and outcome.steered
+            assert outcome.pinned == (("c_anchor",) if end == "N" else ("n_anchor",))
+            assert outcome.achieved_end_to_end == pytest.approx(whole, abs=1e-9)
+            # ...and that is what meets the target, within what the engine itself accepts.
+            miss = abs(whole - outcome.requested_end_to_end) / outcome.requested_end_to_end
+            assert miss <= END_TO_END_TOLERANCE_FRACTION, (
+                seed,
+                whole,
+                outcome.requested_end_to_end,
+            )
+            assert "pinned residue included" not in (outcome.reason or "")
+            misses.append(miss)
+        # The worst of all 108 measured was 1.96%, so nothing here should trouble the summary.
+        assert max(misses) < 0.05
+
+    @staticmethod
+    def _engine_calls(
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> list[tuple[object, float, bool]]:
+        """Record every request the walk engine is given: ``(request, tolerance, built)``."""
+        from dodo.engines.walk import SelfAvoidingWalk
+
+        real = SelfAvoidingWalk.generate
+        seen: list[tuple[object, float, bool]] = []
+
+        def spy(
+            self: object, request: object, obstacles: object = None, rng: object = None
+        ) -> object:
+            try:
+                result = real(self, request, obstacles=obstacles, rng=rng)  # type: ignore[arg-type]
+            except Exception:
+                seen.append((request, self.tolerance_fraction, False))  # type: ignore[attr-defined]
+                raise
+            seen.append((request, self.tolerance_fraction, bool(result.success[0])))  # type: ignore[attr-defined]
+            return result
+
+        monkeypatch.setattr(SelfAvoidingWalk, "generate", spy)
+        return seen
+
+    def test_a_pinned_tail_is_one_walk_measured_from_its_pin(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """arf19 at seed 6, where the redraw loop used to take several walks over its N tail."""
+        import dodo.construct.pipeline as pipeline
+
+        seen = self._engine_calls(monkeypatch)
+        report = rebuild(FIXTURES / "arf19.pdb", seed=6, backbone=False, progress=False)
+        tails = {o.n_residues: o for o in report.outcomes if o.steered}
+        assert sorted(tails) == [20, 45]
+        for length, outcome in tails.items():
+            # One request, for every residue but the pinned one...
+            (call,) = [c for c in seen if c[0].n_residues == length - 1]  # type: ignore[attr-defined]
+            request, tolerance, built = call
+            assert built
+            # ...measured from the pin, at the whole region's own target, and held to 2% of it.
+            assert request.end_to_end_from_anchor  # type: ignore[attr-defined]
+            assert request.target_end_to_end == pytest.approx(outcome.requested_end_to_end)  # type: ignore[attr-defined]
+            assert tolerance == pipeline._PINNED_TARGET_ACCEPT_FRACTION == 0.02
+            miss = abs(outcome.achieved_end_to_end - outcome.requested_end_to_end)
+            assert miss <= 0.02 * outcome.requested_end_to_end + 1e-9
+        # An interior region has no target of its own and is asked as it always was.
+        interior = [
+            c for c in seen if c[0].n_anchor_xyz is not None and c[0].c_anchor_xyz is not None
+        ]  # type: ignore[attr-defined]
+        assert interior and not any(c[0].end_to_end_from_anchor for c in interior)  # type: ignore[attr-defined]
+        assert {c[1] for c in interior} == {0.10}
+
+    def test_a_tail_with_nothing_to_pin_against_is_asked_as_it_always_was(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CA-only: the walk is anchored on the folded residue and steers what it places."""
+        seen = self._engine_calls(monkeypatch)
+        source = _ca_only(read_structure(FIXTURES / "arf19.pdb"))
+        report = rebuild(source, seed=6, backbone=False, progress=False)
+        steered = [o for o in report.outcomes if o.steered]
+        assert steered and all(o.pinned == () for o in steered)
+        terminal = [c for c in seen if (c[0].n_anchor_xyz is None) != (c[0].c_anchor_xyz is None)]  # type: ignore[attr-defined]
+        assert len(terminal) == len(steered)
+        assert not any(c[0].end_to_end_from_anchor for c in terminal)  # type: ignore[attr-defined]
+        assert {c[1] for c in terminal} == {0.10}
+        assert sorted(c[0].n_residues for c in terminal) == sorted(o.n_residues for o in steered)  # type: ignore[attr-defined]
+
+    @pytest.mark.parametrize("end", ["N", "C"])
+    def test_a_four_residue_tail_meets_a_compact_target(self, end: str) -> None:
+        """Four residues asked to end 4.45 A from where they start: the pin, then three walked.
+
+        Two such tails in the human proteome sample (AF-Q9UDX4-F1 397-400 is one) came out at
+        5.9-7.0 A. The three walked residues span two bonds, which cannot come closer than
+        5.43 A, and that was the distance the engine was steering; the whole region's, pin
+        included, was whatever the pinned bond then made of it. Rebuilt here from scratch: a
+        pin, the folded residue behind it, nothing in the way.
+        """
+        import dodo.construct.pipeline as pipeline
+        from dodo.engines.walk import SelfAvoidingWalk, min_reach
+
+        target = 4.45
+        assert target < min_reach(2), "this target is no longer below what two bonds can do"
+        anchor = np.array([0.0, 0.0, 0.0])
+        pin = np.array([CA_CA_BOND_LENGTH, 0.0, 0.0])
+        achieved = []
+        for seed in range(20):
+            coords, failure = pipeline._walk_to_target(
+                engine=SelfAvoidingWalk(),
+                rng=np.random.default_rng(seed),
+                label="test",
+                sequence="LTPV",
+                n_pin=pin if end == "C" else None,
+                c_pin=pin if end == "N" else None,
+                n_anchor=anchor if end == "C" else None,
+                c_anchor=anchor if end == "N" else None,
+                n_outer=None,
+                c_outer=None,
+                obstacles=None,
+                region_target=target,
+                engine_target=target,
+                mean_target=target,
+                expected_loose=set(),
+                hold_to=pipeline._PINNED_TARGET_ACCEPT_FRACTION,
+            )
+            assert failure is None and coords is not None and coords.shape == (4, 3)
+            pinned = coords[0] if end == "C" else coords[-1]
+            assert np.array_equal(pinned, pin)
+            achieved.append(float(np.linalg.norm(coords[-1] - coords[0])))
+        assert max(abs(a - target) for a in achieved) <= 0.02 * target + 1e-9, achieved
+
+    def test_a_tail_that_cannot_be_held_to_two_percent_keeps_its_pin(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The tightening is given up before anything structural is.
+
+        An engine that cannot do better than its own tolerance for one region: every request
+        held tighter than that fails. The region must come out pinned and strict all the same,
+        from one more walk at the engine's own tolerance -- not relaxed, and not unpinned.
+        """
+        from dodo.engines.walk import SelfAvoidingWalk
+        from dodo.exceptions import ExhaustedAttemptsError
+
+        real = SelfAvoidingWalk.generate
+        calls: list[tuple[float, int, int]] = []
+
+        def fussy(
+            self: object, request: object, obstacles: object = None, rng: object = None
+        ) -> object:
+            if request.n_residues == 44:  # type: ignore[attr-defined]
+                calls.append((self.tolerance_fraction, self.max_attempts, len(obstacles)))  # type: ignore[attr-defined, arg-type]
+                if self.tolerance_fraction < 0.10:  # type: ignore[attr-defined]
+                    raise ExhaustedAttemptsError("cannot be held that tightly", attempts=40)
+            return real(self, request, obstacles=obstacles, rng=rng)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(SelfAvoidingWalk, "generate", fussy)
+        report = rebuild(FIXTURES / "arf19.pdb", seed=0, backbone=False, progress=False)
+        (tail,) = [o for o in report.outcomes if o.n_residues == 45]
+        assert tail.built and tail.pinned == ("n_anchor",) and tail.unpinned == ()
+        assert not tail.relaxed_anchors
+        # Two walks: held to 2% with the whole budget, then at the engine's own tolerance with
+        # the fallback budget, against the same (strict) obstacles.
+        assert [(t, a) for t, a, _ in calls] == [(0.02, 40), (0.10, 20)]
+        assert calls[0][2] == calls[1][2]
+        miss = abs(tail.achieved_end_to_end - tail.requested_end_to_end)
+        assert miss <= 0.10 * tail.requested_end_to_end
+
+    @staticmethod
+    def _deaf_from_the_pin(
+        monkeypatch: pytest.MonkeyPatch, *, also_fail: int = 0
+    ) -> list[tuple[float, int, bool, int]]:
+        """Install an engine that cannot meet arf19's C-terminal tail's target from the pin.
+
+        Every request for those 44 residues that measures from the anchor fails, and so do the
+        first ``also_fail`` that do not. Returns what it was asked, in order: ``(tolerance,
+        attempt budget, measured from the anchor, obstacles)``.
+        """
+        from dodo.engines.walk import SelfAvoidingWalk
+        from dodo.exceptions import ExhaustedAttemptsError
+
+        real = SelfAvoidingWalk.generate
+        calls: list[tuple[float, int, bool, int]] = []
+        other = {"failed": 0}
+
+        def deaf(
+            self: object, request: object, obstacles: object = None, rng: object = None
+        ) -> object:
+            if request.n_residues == 44:  # type: ignore[attr-defined]
+                from_anchor = bool(request.end_to_end_from_anchor)  # type: ignore[attr-defined]
+                calls.append(
+                    (self.tolerance_fraction, self.max_attempts, from_anchor, len(obstacles))  # type: ignore[attr-defined, arg-type]
+                )
+                if from_anchor:
+                    raise ExhaustedAttemptsError("cannot be met from the pin", attempts=40)
+                if other["failed"] < also_fail:
+                    other["failed"] += 1
+                    raise ExhaustedAttemptsError("nor this way, yet", attempts=40)
+            return real(self, request, obstacles=obstacles, rng=rng)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(SelfAvoidingWalk, "generate", deaf)
+        return calls
+
+    def test_a_target_that_cannot_be_met_from_the_pin_costs_accuracy_not_the_pin(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What is asked of the target is given up, in two steps, before anything structural.
+
+        The third walk is on the same pin, against the same strict obstacles, and asks the way
+        every walk did before the engine could measure from its anchor: the target goes to the
+        residues the engine places itself.
+        """
+        calls = self._deaf_from_the_pin(monkeypatch)
+        report = rebuild(FIXTURES / "arf19.pdb", seed=0, backbone=False, progress=False)
+        (tail,) = [o for o in report.outcomes if o.n_residues == 45]
+        assert tail.built and tail.pinned == ("n_anchor",) and tail.unpinned == ()
+        assert not tail.relaxed_anchors
+        assert [c[:3] for c in calls] == [(0.02, 40, True), (0.10, 20, True), (0.10, 20, False)]
+        assert len({c[3] for c in calls}) == 1
+
+    def test_a_target_given_up_stays_given_up_for_the_rest_of_the_region(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Later walks do not go back to asking what the first pin showed cannot be met."""
+        calls = self._deaf_from_the_pin(monkeypatch, also_fail=1)
+        report = rebuild(FIXTURES / "arf19.pdb", seed=0, backbone=False, progress=False)
+        (tail,) = [o for o in report.outcomes if o.n_residues == 45]
+        # The fourth walk is the next step of the order: the same pin, clearance relaxed.
+        assert tail.built and tail.pinned == ("n_anchor",) and tail.relaxed_anchors
+        assert [c[2] for c in calls] == [True, True, False, False]
+        assert calls[3][3] < calls[2][3], "the fourth walk was not the relaxed one"
+
+    @pytest.mark.parametrize("reach", ["as it is", "steric"])
+    @pytest.mark.parametrize("end", ["N", "C"])
+    def test_a_tail_asked_for_less_than_its_bonds_can_do_is_built_all_the_same(
+        self, monkeypatch: pytest.MonkeyPatch, end: str, reach: str
+    ) -> None:
+        """Four residues asked for 3.2 A: they cannot do it, and they are built.
+
+        Three tails in 1,500 models of the human proteome (AF-Q14508-F1 121-124 is one) had a
+        prediction for four residues under 3.2 A, which was raised to that -- then the floor
+        ``min_reach`` gave for three bonds. Three bonds held to the walk's angles cannot bring
+        their ends closer than 3.94 A, so measured from the pin the engine could never meet it
+        -- MEASURED, nothing in the way: 0 of 20 built at a target of 3.2 A and 20 of 20 at 4.0
+        -- and until the measure was given up before the pin, all three went unbuilt. Rebuilt
+        here as a four-residue tail cut from dnmt3a, asked for 3.2 A.
+
+        Twice. ``"steric"`` puts the pipeline's idea of what three bonds reach back at 3.2 A,
+        which is the failure as it happened: two walks from the pin fail and the third, asked
+        the old way, builds it. ``"as it is"`` leaves ``min_reach`` alone; since it was
+        corrected to 3.94 A the request is raised to that, which the walk from the pin can
+        meet where there is room for it. Either way: built, pinned, nothing relaxed.
+        """
+        import dataclasses
+
+        import dodo.construct.pipeline as pipeline
+        from dodo.engines.walk import min_reach
+
+        real = pipeline.target_dimensions
+
+        def asked_for_the_impossible(sequence: str, **kwargs: object) -> object:
+            target = real(sequence, **kwargs)  # type: ignore[arg-type]
+            if len(sequence) != 4:
+                return target
+            return dataclasses.replace(target, end_to_end=CA_CLASH_DISTANCE, clamped=True)
+
+        monkeypatch.setattr(pipeline, "target_dimensions", asked_for_the_impossible)
+        if reach == "steric":
+            monkeypatch.setattr(
+                pipeline,
+                "min_reach",
+                lambda bonds: CA_CLASH_DISTANCE if bonds == 3 else min_reach(bonds),
+            )
+        gives_up_the_measure = reach == "steric" or min_reach(3) <= CA_CLASH_DISTANCE
+        seen = self._engine_calls(monkeypatch)
+        first, last = (480, 483) if end == "N" else (909, 912)
+        fragment, full = _dnmt3a_fragment(lambda n: n >= 480 and not first <= n <= last)
+        for seed in range(4):
+            seen.clear()
+            report = rebuild(
+                fragment, sequences={"A": full[479:]}, seed=seed, backbone=False, progress=False
+            )
+            (tail,) = [o for o in report.outcomes if o.residues == (first, last)]
+            assert tail.built, tail.reason
+            assert tail.requested_end_to_end == pytest.approx(CA_CLASH_DISTANCE)
+            # Pinned, and strict: neither clearance nor the pin was given up for the target.
+            assert tail.pinned == (("c_anchor",) if end == "N" else ("n_anchor",))
+            assert tail.unpinned == () and not tail.relaxed_anchors
+            asked = [(c[0].end_to_end_from_anchor, c[2]) for c in seen if c[0].n_residues == 3]  # type: ignore[attr-defined]
+            assert asked[-1][1] and not any(built for _, built in asked[:-1])
+            if gives_up_the_measure:
+                # Twice from the pin, which fails; then the three walked residues by themselves.
+                assert asked == [(True, False), (True, False), (False, True)]
+            else:
+                # Raised to what three bonds do reach, it may be met from the pin or, beside a
+                # folded domain, still not: one, two or all three walks, in that order.
+                assert asked in (
+                    [(True, True)],
+                    [(True, False), (True, True)],
+                    [(True, False), (True, False), (False, True)],
+                )
+
+    @pytest.mark.parametrize("tail", ["TPNF", "DKLN", "VKVD", "LTPV"])
+    @pytest.mark.parametrize("end", ["N", "C"])
+    def test_a_four_residue_tail_is_built_pinned_and_on_target_in_one_walk(
+        self, monkeypatch: pytest.MonkeyPatch, end: str, tail: str
+    ) -> None:
+        """Four residues, whatever their sequence, at every seed tried.
+
+        The sequences are those of four tails of the human proteome sample: AF-Q14508-F1
+        121-124, AF-Q13162-F1 268-271 and AF-Q99805-F1 660-663, which ALBATROSS put at 2.9-3.1 A
+        and the old floor raised to 3.2 A, and AF-Q9UDX4-F1 397-400, which it put at 4.45 A. No
+        chain was built to any of those: the first three ended 4.5-9.2 A from where they
+        started and the fourth within tolerance at four seeds of eight. A region of four is no
+        longer predicted, so here they are grafted onto dnmt3a's last folded domain in place of
+        its own four end residues and each is asked for what real chains of four measure.
+        """
+        from dodo.construct import dimensions
+
+        expected = dimensions._REAL_SHORT_SPANS[4].disordered_mean
+        seen = self._engine_calls(monkeypatch)
+        first, last = (480, 483) if end == "N" else (909, 912)
+        fragment, full = _dnmt3a_fragment(lambda n: n >= 480 and not first <= n <= last)
+        sequence = full[479:]
+        sequence = tail + sequence[4:] if end == "N" else sequence[:-4] + tail
+        for seed in range(8):
+            seen.clear()
+            report = rebuild(
+                fragment, sequences={"A": sequence}, seed=seed, backbone=False, progress=False
+            )
+            (outcome,) = [o for o in report.outcomes if o.residues == (first, last)]
+            assert outcome.built, outcome.reason
+            assert outcome.target.source == "geometric" and not outcome.target.clamped
+            assert outcome.requested_end_to_end == pytest.approx(expected)
+            assert outcome.pinned == (("c_anchor",) if end == "N" else ("n_anchor",))
+            assert outcome.unpinned == () and not outcome.relaxed_anchors
+            miss = abs(outcome.achieved_end_to_end - expected)
+            assert miss <= 0.02 * expected + 1e-9, (seed, outcome.achieved_end_to_end)
+            # One walk: three residues from the pin, measured from it, and it builds.
+            (call,) = [c for c in seen if c[0].n_residues == 3]  # type: ignore[attr-defined]
+            assert call[0].end_to_end_from_anchor and call[2]  # type: ignore[attr-defined]
+
+    def test_an_interior_region_is_walked_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Its anchors dictate its span: one walk, and no target of its own to hold it to."""
+        import dodo.construct.pipeline as pipeline
+
+        real = pipeline._walk
+        lengths: list[int] = []
+
+        def spy(**kwargs: object) -> object:
+            lengths.append(len(kwargs["sequence"]))  # type: ignore[arg-type]
+            return real(**kwargs)
+
+        monkeypatch.setattr(pipeline, "_walk", spy)
+        rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+        # dnmt3a: an 11-residue loop and a 41-residue linker, each less its two pinned ends.
+        assert lengths.count(9) == 1 and lengths.count(39) == 1
+
+
+class TestPinSitesAreReserved:
+    """Where a region still to be built will be pinned is kept free by the ones built first.
+
+    Measured before this on the two-chain dnmt3a fixture and five multi-chain predictions at
+    seeds 0-2: 4 of 226 regions had an end residue pinned inside the clash distance of a
+    residue DODO had built earlier, the worst 0.83 A from it, alpha carbon to alpha carbon.
+    """
+
+    def test_a_regions_sites_are_its_dictated_first_residue_and_the_circle_for_its_last(
+        self,
+    ) -> None:
+        from dodo.construct import seams
+        from dodo.construct.pipeline import _pin_sites
+        from dodo.regions import assign_regions
+
+        model = read_structure(FIXTURES / "arf19.pdb")
+        assign_regions(model)
+        spans = {
+            (
+                int(model.residue_number[d.span.start]),
+                int(model.residue_number[d.span.stop - 1]),
+            ): d.span
+            for d in model.idrs()
+        }
+        linker, n_tail, c_tail = spans[(356, 959)], spans[(1, 20)], spans[(1042, 1086)]
+        assert _pin_sites(model, linker).shape == (73, 3)
+        assert _pin_sites(model, n_tail).shape == (72, 3), "only its last residue has a neighbour"
+        assert _pin_sites(model, c_tail).shape == (1, 3), "only its first residue has one"
+        before = _atoms_by_name(model, linker.start - 1)
+        dictated = seams.after_anchor(before["CA"], before["C"], before["O"]).ca
+        assert np.allclose(_pin_sites(model, linker)[0], dictated)
+        assert np.allclose(_pin_sites(model, c_tail)[0], _pin_sites(model, c_tail)[0])
+        after = _atoms_by_name(model, linker.stop)
+        ring = _pin_sites(model, linker)[1:]
+        assert np.allclose(np.linalg.norm(ring - after["N"], axis=1), seams.CA_TO_NEXT_N)
+        # ...and a model with nothing to pin against has none.
+        assert _pin_sites(_ca_only(model), linker).shape == (0, 3)
+
+    def test_each_region_is_told_the_sites_of_the_regions_after_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dodo.construct.pipeline as pipeline
+
+        real = pipeline._build_region
+        seen: list[tuple[int, int]] = []
+
+        def spy(structure: Structure, **kwargs: object) -> object:
+            reserved = kwargs["reserved"]
+            seen.append((len(kwargs["span"]), 0 if reserved is None else len(reserved)))  # type: ignore[arg-type]
+            return real(structure, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(pipeline, "_build_region", spy)
+        rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+        # Build order: the loop, the linker, the N-terminal tail. The loop is told the linker's
+        # 73 sites and the tail's 72; the linker the tail's; the tail, built last, none.
+        assert seen == [(11, 145), (41, 72), (282, 0)]
+
+    def test_reserved_sites_are_obstacles(self) -> None:
+        from dodo.construct.pipeline import _obstacles_for_span
+        from dodo.regions import assign_regions
+
+        model = read_structure(DNMT3A)
+        assign_regions(model)
+        for domain in model.domains:
+            domain.placed = True
+        span = model.idrs()[0].span
+        plain = _obstacles_for_span(model, span, exempt_anchor_backbone=False)
+        sites = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+        held = _obstacles_for_span(model, span, exempt_anchor_backbone=False, reserved=sites)
+        assert held.shape[0] == plain.shape[0] + 2
+        assert np.array_equal(held[: plain.shape[0]], plain) and np.array_equal(held[-2:], sites)
+
+    def test_a_reserved_spot_is_left_free(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Reserve the very spot a region went through, and it goes somewhere else.
+
+        Constructed so that it does not hang on a seed: dnmt3a's linker is built once, then
+        built again with the same seed and one extra reserved position -- where the alpha
+        carbon of its own middle residue had been. Unreserved, the walk is at that spot
+        exactly; reserved, no residue of it may be within the clash distance of it.
+        """
+        import dodo.construct.pipeline as pipeline
+
+        def linker_trace(report: object) -> np.ndarray:
+            model = report.models[0]  # type: ignore[attr-defined]
+            (linker,) = [o for o in report.outcomes if o.residues == (433, 473)]  # type: ignore[attr-defined]
+            assert linker.built and linker.pinned == ("n_anchor", "c_anchor")
+            first, last = _region_ends(model, linker)
+            return model.ca_xyz[first : last + 1]
+
+        before = linker_trace(rebuild(DNMT3A, seed=0, backbone=False, progress=False))
+        spot = before[20]
+
+        real = pipeline._build_region
+
+        def reserving(structure: Structure, **kwargs: object) -> object:
+            if len(kwargs["span"]) == 41:  # type: ignore[arg-type]
+                held = kwargs["reserved"]
+                kwargs["reserved"] = spot[None, :] if held is None else np.vstack([held, spot])  # type: ignore[list-item]
+            return real(structure, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(pipeline, "_build_region", reserving)
+        after = linker_trace(rebuild(DNMT3A, seed=0, backbone=False, progress=False))
+        assert float(np.linalg.norm(before - spot, axis=1).min()) == 0.0
+        assert float(np.linalg.norm(after - spot, axis=1).min()) >= CA_CLASH_DISTANCE
+        # The folded domains are where they were, so it is the same spot in both runs.
+        assert np.array_equal(before[0], after[0])
+
+    @pytest.mark.parametrize("seed", [0, 2, 5])
+    def test_no_region_is_built_onto_the_sites_it_was_told_to_leave(
+        self, monkeypatch: pytest.MonkeyPatch, seed: int
+    ) -> None:
+        """Every region, against the sites of the regions built after it, on a two-chain input.
+
+        Measured with the reservation ignored, at seeds 0-5 of this fixture: at seeds 2 and 5 a
+        region was built 2.41 and 1.07 A from a later region's site, and that later region was
+        then pinned into it. With it: never closer than 3.26 A.
+        """
+        from scipy.spatial import cKDTree
+
+        import dodo.construct.pipeline as pipeline
+
+        real = pipeline._build_region
+        closest: list[float] = []
+
+        def spy(structure: Structure, **kwargs: object) -> object:
+            outcome = real(structure, **kwargs)  # type: ignore[arg-type]
+            span, reserved = kwargs["span"], kwargs["reserved"]
+            if outcome.built and reserved is not None:  # type: ignore[attr-defined]
+                trace = structure.ca_xyz[span.start : span.stop]  # type: ignore[attr-defined]
+                closest.append(float(cKDTree(reserved).query(trace)[0].min()))
+            return outcome
+
+        monkeypatch.setattr(pipeline, "_build_region", spy)
+        report = rebuild(FIXTURES / "dnmt3a_dimer.pdb", seed=seed, backbone=False, progress=False)
+        assert len(closest) >= 6, "most regions of this input are built before another"
+        assert min(closest) >= CA_CLASH_DISTANCE
+        assert not [o for o in report.outcomes if o.pin_contact]
+
+
+class TestLoopsStillToBeRebuiltAreNotObstacles:
+    """A loop's input atoms are about to be replaced, so nothing built before it avoids them.
+
+    A loop lives inside a folded domain, and folded domains are obstacles from the outset.
+    Measured on the two-chain dnmt3a fixture: all 86 atoms of chain B's loop were in the
+    obstacle set of chain A's, which is built first.
+    """
+
+    DIMER = FIXTURES / "dnmt3a_dimer.pdb"
+
+    @staticmethod
+    def _loops(model: Structure) -> list[Span]:
+        return [loop for domain in model.folded_domains() for loop in domain.loops]
+
+    def test_a_pending_loop_is_left_out_and_a_finished_one_is_not(self) -> None:
+        from dodo.construct.pipeline import _obstacle_mask
+        from dodo.regions import assign_regions
+
+        model = read_structure(self.DIMER)
+        assign_regions(model)
+        for domain in model.folded_domains():
+            domain.placed = True
+        first, second = self._loops(model)
+        theirs = model.atom_slice_for_residues(second.start, second.stop)
+        assert theirs.stop - theirs.start == 86
+
+        before = _obstacle_mask(model, first, exempt_anchor_backbone=False)
+        assert before[theirs].all(), "this is the defect: the stale loop is an obstacle"
+        pending = _obstacle_mask(model, first, exempt_anchor_backbone=False, pending=(second,))
+        assert not pending[theirs].any()
+        # Nothing else changes.
+        assert np.array_equal(np.delete(before, np.r_[theirs]), np.delete(pending, np.r_[theirs]))
+
+    def test_the_pipeline_names_the_loops_still_to_come(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dodo.construct.pipeline as pipeline
+
+        real = pipeline._build_region
+        seen: list[tuple[Span, tuple[Span, ...]]] = []
+
+        def spy(structure: Structure, **kwargs: object) -> object:
+            seen.append((kwargs["span"], tuple(kwargs["pending"])))  # type: ignore[arg-type]
+            return real(structure, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(pipeline, "_build_region", spy)
+        report = rebuild(self.DIMER, seed=0, backbone=False, progress=False)
+        loops = [span for span, _ in seen[:2]]
+        assert [len(span) for span in loops] == [11, 11]
+        # The first loop is built with the second still pending; the second with none; and by
+        # the time any IDR is built every loop has had its turn.
+        assert seen[0][1] == (loops[1],)
+        assert all(pending == () for _, pending in seen[1:])
+        assert report.n_built == len(report.outcomes) == 8
+
+    def test_a_loop_that_fails_is_an_obstacle_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """It keeps its input atoms, so from then on they are real and must be avoided."""
+        import dodo.construct.pipeline as pipeline
+        from dodo.engines.walk import SelfAvoidingWalk
+        from dodo.exceptions import ExhaustedAttemptsError
+
+        generate = SelfAvoidingWalk.generate
+        state = {"loops": 0}
+
+        def failing(self: object, request: object, obstacles: object, rng: object) -> object:
+            # The first loop built is the only region whose walk is 9 or 11 residues long
+            # before any other region has been attempted.
+            if state["loops"] == 0 and request.n_residues in (9, 10, 11):  # type: ignore[attr-defined]
+                raise ExhaustedAttemptsError("forced failure of the first loop", attempts=40)
+            return generate(self, request, obstacles, rng)  # type: ignore[arg-type]
+
+        real = pipeline._build_region
+        masks: list[tuple[Span, np.ndarray]] = []
+
+        def spy(structure: Structure, **kwargs: object) -> object:
+            span = kwargs["span"]
+            mask = pipeline._obstacle_mask(
+                structure,
+                span,
+                exempt_anchor_backbone=False,
+                pending=kwargs["pending"],  # type: ignore[arg-type]
+            )
+            masks.append((span, mask))  # type: ignore[arg-type]
+            outcome = real(structure, **kwargs)  # type: ignore[arg-type]
+            state["loops"] += 1
+            return outcome
+
+        monkeypatch.setattr(SelfAvoidingWalk, "generate", failing)
+        monkeypatch.setattr(pipeline, "_build_region", spy)
+        report = rebuild(self.DIMER, seed=0, backbone=False, progress=False)
+        failed = [o for o in report.outcomes if not o.built]
+        assert len(failed) == 1 and failed[0].n_residues == 11
+        (first, _), (_, second_mask) = masks[0], masks[1]
+        source = read_structure(self.DIMER)
+        kept = source.atom_slice_for_residues(first.start, first.stop)
+        assert second_mask[kept].all(), "the failed loop's input atoms are obstacles again"
+
+
+class TestFastaRecordsReachTheRightChains:
+    """Which FASTA record a chain is given, when the headers do not say.
+
+    The pipeline hands the matcher each chain's residue NUMBERS as well as its sequence, so a
+    chain with an unmodelled loop can still be matched on sequence: each numbered stretch has
+    to occur in the record whole. Without them the chain was looked for as one unbroken string,
+    which a chain with a gap never is.
+    """
+
+    @staticmethod
+    def _complex(tmp_path: Path, peptide_chain: str) -> tuple[Path, Path, str]:
+        """dnmt3a 634-912 less a 21-residue loop, plus an unrelated 10-residue peptide."""
+        from dodo.io import structure_to_pdb_lines
+
+        source = read_structure(DNMT3A)
+        domain = source.select_residues(
+            (source.residue_number >= 634) & (source.residue_number <= 912)
+        )
+        gapped = domain.select_residues(
+            ~((domain.residue_number >= 700) & (domain.residue_number <= 720))
+        )
+        other = read_structure(FIXTURES / "arf19.pdb")
+        peptide = other.select_residues(
+            (other.residue_number >= 300) & (other.residue_number < 310)
+        )
+        peptide.translate(
+            gapped.xyz.mean(axis=0) + np.array([40.0, 0.0, 0.0]) - peptide.xyz.mean(axis=0)
+        )
+
+        def atoms(structure: Structure, chain: str) -> list[str]:
+            return [
+                line[:21] + chain + line[22:]
+                for line in structure_to_pdb_lines(structure, conect=False)
+                if line.startswith(("ATOM", "TER"))
+            ]
+
+        pdb = tmp_path / "complex.pdb"
+        pdb.write_text(
+            "\n".join(
+                [
+                    "EXPDTA    X-RAY DIFFRACTION",
+                    *atoms(gapped, "A"),
+                    *atoms(peptide, peptide_chain),
+                    "END",
+                ]
+            )
+            + "\n"
+        )
+        fasta = tmp_path / "protein_only.fasta"
+        fasta.write_text(f">DNMT3A catalytic domain construct\n{domain.sequence}\n")
+        return pdb, fasta, domain.sequence
+
+    def test_a_gapped_protein_is_matched_and_an_unrelated_peptide_is_not(
+        self, tmp_path: Path
+    ) -> None:
+        """The header names no chain, so it is the sequence that has to find chain A."""
+        pdb, fasta, sequence = self._complex(tmp_path, "B")
+        before = read_structure(pdb)
+        report = rebuild(pdb, fasta=fasta, seed=1, backbone=False, progress=False)
+        model = report.models[0]
+        protein, peptide = model.chains
+        assert (protein.chain_id, len(protein)) == ("A", 279) and protein.sequence == sequence
+        assert (peptide.chain_id, len(peptide)) == ("B", 10)
+        assert int(model.inserted.sum()) == 21
+        assert report.n_built == len(report.outcomes) == 1
+        assert report.outcomes[0].residues == (700, 720)
+        assert any("matched a FASTA record by sequence" in note for note in report.notes)
+        assert any("no matching FASTA record" in note and "B" in note for note in report.notes)
+        # The peptide is exactly as it arrived.
+        theirs = before.chains[1]
+        assert np.array_equal(
+            model.xyz[model.atom_slice_for_residues(peptide.span.start, peptide.span.stop)],
+            before.xyz[before.atom_slice_for_residues(theirs.span.start, theirs.span.stop)],
+        )
+
+    def test_a_record_is_not_given_to_a_chain_id_two_different_chains_share(
+        self, tmp_path: Path
+    ) -> None:
+        """Peptide written under the protein's own chain ID.
+
+        A mapping keyed on the ID holds one of them. Take the last and the protein's record
+        matches nothing; take the protein and its record is offered to the peptide as well,
+        which was then "completed" into a second 263-residue copy of the domain.
+        """
+        pdb, fasta, _ = self._complex(tmp_path, "A")
+        before = read_structure(pdb)
+        assert [(c.chain_id, len(c)) for c in before.chains] == [("A", 258), ("A", 10)]
+        report = rebuild(pdb, fasta=fasta, seed=1, backbone=False, progress=False)
+        model = report.models[0]
+        assert [(c.chain_id, len(c)) for c in model.chains] == [("A", 258), ("A", 10)]
+        assert int(model.inserted.sum()) == 0
+        assert np.array_equal(model.xyz, before.xyz)
+        (note,) = [n for n in report.notes if "is used by 2 chains" in n]
+        assert "1 of 2 matched" in note and "distinct IDs" in note
+
+    def test_copies_that_share_a_chain_id_all_get_their_record(self, tmp_path: Path) -> None:
+        """Two copies of one protein under one letter, each with its own gap: both are filled."""
+        from dodo.io import structure_to_pdb_lines
+
+        source = read_structure(DNMT3A)
+        domain = source.select_residues(
+            (source.residue_number >= 634) & (source.residue_number <= 912)
+        )
+        lines = ["EXPDTA    X-RAY DIFFRACTION"]
+        for shift, (first, last) in ((0.0, (700, 720)), (80.0, (760, 775))):
+            copy = domain.select_residues(
+                ~((domain.residue_number >= first) & (domain.residue_number <= last))
+            )
+            copy.translate(np.array([shift, 0.0, 0.0]))
+            lines += [
+                line
+                for line in structure_to_pdb_lines(copy, conect=False)
+                if line.startswith(("ATOM", "TER"))
+            ]
+        pdb = tmp_path / "copies.pdb"
+        pdb.write_text("\n".join([*lines, "END"]) + "\n")
+        fasta = tmp_path / "protein.fasta"
+        fasta.write_text(f">some construct\n{domain.sequence}\n")
+        assert [(c.chain_id, len(c)) for c in read_structure(pdb).chains] == [
+            ("A", 258),
+            ("A", 263),
+        ]
+
+        report = rebuild(pdb, fasta=fasta, seed=1, backbone=False, progress=False)
+        model = report.models[0]
+        assert [(c.chain_id, len(c), c.sequence == domain.sequence) for c in model.chains] == [
+            ("A", 279, True),
+            ("A", 279, True),
+        ]
+        assert sorted(o.residues for o in report.outcomes) == [(700, 720), (760, 775)]
+        assert report.n_built == 2
+        assert any("each matched the same FASTA record" in note for note in report.notes)
+
+    @pytest.mark.skipif(
+        not (FIXTURES.parent / "complexes_missing_residues" / "7R5J_subset.cif").exists(),
+        reason="7R5J_subset.cif is generated by scripts/make_npc_subset.py from a 597 MB download",
+    )
+    def test_the_nuclear_pore_subset_still_matches_all_five_chains(self) -> None:
+        from dodo.construct.pipeline import RebuildReport, _reference_sequences
+
+        data = FIXTURES.parent / "complexes_missing_residues"
+        structure = read_structure(data / "7R5J_subset.cif")
+        report = RebuildReport()
+        resolved = _reference_sequences(
+            structure, fasta=data / "7R5J_chain_sequences.fasta", sequences=None, report=report
+        )
+        assert len(structure.chains) == 5
+        assert sorted(resolved) == sorted(chain.chain_id for chain in structure.chains)
+        for chain in structure.chains:
+            assert len(resolved[chain.chain_id]) >= len(chain)
+        assert not [note for note in report.notes if "no matching FASTA record" in note]
+
+
+class TestStrainedSeamsSayWhatIsOff:
+    """The summary names which measure of a seam's peptide is outside tolerance.
+
+    It used to quote the C-N bond length and nothing else, as "left long". A seam can be
+    strained with its bond exact -- by either bond angle, its omega or its O...N contact -- and
+    such a seam was then described by a bond length of 1.33 A against an ideal 1.33 A.
+    """
+
+    @staticmethod
+    def _summary(*strained: object) -> str:
+        from dodo.construct.pipeline import RebuildReport
+
+        return RebuildReport(backbone_seams=list(strained)).summary()  # type: ignore[arg-type]
+
+    @staticmethod
+    def _seam(residue: int, outside: tuple[str, ...], **measures: float) -> object:
+        from dodo.construct.ca_backbone import SeamStrain
+
+        values = {
+            "bond_length": 1.329,
+            "ca_c_n_angle": 116.2,
+            "c_n_ca_angle": 121.7,
+            "omega": 180.0,
+            "o_n_distance": 2.25,
+            **measures,
+        }
+        return SeamStrain(residue=residue, side="C", outside=outside, **values)
+
+    def test_each_measure_is_named_with_its_worst_value(self) -> None:
+        summary = self._summary(
+            self._seam(10, ("CA-C-N", "omega"), ca_c_n_angle=131.0, omega=-140.0),
+            # The same boundary residue in a second model: one seam, not two.
+            self._seam(10, ("CA-C-N", "omega"), ca_c_n_angle=129.0, omega=150.0),
+            self._seam(40, ("C-N",), bond_length=1.90),
+            self._seam(77, ("O...N",), o_n_distance=1.70),
+        )
+        assert "3 backbone seam(s)" in summary
+        assert "C-N outside tolerance at 1 seam(s) (worst 1.90 A against 1.33 A)" in summary
+        assert "CA-C-N outside tolerance at 1 seam(s) (worst 131 degrees against 116.2)" in summary
+        assert (
+            "omega outside tolerance at 1 seam(s) (worst 140 degrees in magnitude, where 180 is "
+            "trans)" in summary
+        )
+        assert "O...N outside tolerance at 1 seam(s) (closest 1.70 A)" in summary
+        assert "C-N-CA outside" not in summary
+
+    def test_a_seam_with_an_exact_bond_is_not_described_by_its_bond(self) -> None:
+        summary = self._summary(self._seam(10, ("C-N-CA",), c_n_ca_angle=109.0))
+        assert "C-N-CA outside tolerance at 1 seam(s) (worst 109 degrees against 121.7)" in summary
+        assert "    C-N outside" not in summary and "1.33 A" not in summary
+
+    def test_a_short_bond_is_as_far_from_ideal_as_a_long_one(self) -> None:
+        summary = self._summary(
+            self._seam(10, ("C-N",), bond_length=1.45), self._seam(20, ("C-N",), bond_length=1.10)
+        )
+        assert "C-N outside tolerance at 2 seam(s) (worst 1.10 A against 1.33 A)" in summary
+
+    def test_a_measure_with_nothing_to_measure_it_against_does_not_break_the_line(self) -> None:
+        """A neighbour with no alpha carbon leaves the angles and omega as NaN."""
+        nan = float("nan")
+        summary = self._summary(
+            self._seam(10, ("C-N",), bond_length=1.80, ca_c_n_angle=nan, omega=nan),
+            self._seam(11, ("omega",), omega=nan),
+        )
+        assert "C-N outside tolerance at 1 seam(s) (worst 1.80 A against 1.33 A)" in summary
+        assert "omega outside tolerance at 1 seam(s) (worst nan degrees" in summary
+
+    def test_a_seam_reported_for_something_unfamiliar_is_still_reported(self) -> None:
+        summary = self._summary(self._seam(10, ("chirality",)), self._seam(12, ()))
+        assert "2 backbone seam(s)" in summary
+        assert "2 seam(s) reported for chirality, no measure named (C-N bond 1.33 A" in summary
+
+    def test_nothing_is_said_when_no_seam_is_strained(self) -> None:
+        assert "backbone seam" not in self._summary()
+        report = rebuild(DNMT3A, seed=0, progress=False)
+        assert not report.backbone_seams and "backbone seam" not in report.summary()
+
+
+class TestPlacementLeavesPinSitesFree:
+    """Folded domains are not arranged onto the spots where residues are about to be pinned.
+
+    A region's end residue is placed from the folded residue it is bonded to, so if another
+    unit has been put there the region has no choice but to be pinned into it. Counted over 315
+    rebuilds (nine structures, seven modes, five seeds) before placement knew: 12 of 3,115
+    regions, all in the two compact modes, the worst with its alpha carbon 0.81 A from an atom
+    of the other unit. That one is the first case here.
+    """
+
+    MEDIATOR = (
+        FIXTURES.parent
+        / "complexes_full_sequences_modeled"
+        / ("fold_yeast_med2_med3_med15_model_0.cif")
+    )
+
+    @pytest.mark.parametrize(
+        ("source", "mode", "seed"),
+        [
+            (MEDIATOR, "super_compact", 0),  # was 0.81 A: a unit held by two linkers
+            (MEDIATOR, "super_compact", 1),  # was 1.95 A, with no atom of the unit in contact
+            (FIXTURES / "dnmt3a_dimer.pdb", "compact", 0),  # was 1.72 and 2.62 A
+            (FIXTURES / "dnmt3a_dimer.pdb", "compact", 4),  # was 2.65 A
+        ],
+        ids=["mediator-0", "mediator-1", "dimer-0", "dimer-4"],
+    )
+    def test_no_region_is_pinned_into_another_unit(
+        self, source: Path, mode: str, seed: int
+    ) -> None:
+        report = rebuild(source, mode=mode, seed=seed, backbone=False, progress=False)
+        assert report.n_built == len(report.outcomes)
+        assert not [o for o in report.outcomes if o.pin_contact]
+        assert not [u for u in report.units if u.clashing], [str(u) for u in report.units]
+        assert not report.unbridgeable_linkers
+        assert report.ok
+
+    def test_a_contact_that_is_the_inputs_own_geometry_is_still_reported(self) -> None:
+        """NuRD chain J: residue 280 is dictated 3.03 A from GLU276's carbonyl, in its own unit.
+
+        Nothing placement does can change that, and it must not stop being said.
+        """
+        source = (
+            FIXTURES.parent
+            / "complexes_full_sequences_modeled"
+            / ("fold_try4_nurd_complex_4ofrbbp4_2ofhdac1_2ofmta1_1_gatad2a_1_mbd3_model_0.cif")
+        )
+        report = rebuild(source, mode="compact", seed=0, backbone=False, progress=False)
+        (touching,) = [o for o in report.outcomes if o.pin_contact]
+        assert (touching.chain_id, touching.residues) == ("J", (280, 291))
+        assert "3.03 A from an atom already in place" in touching.reason
+
+
+class TestAFailedRegionIsBounded:
+    """What a region that cannot be built is allowed to cost.
+
+    Before pins a failing region cost two walks. With pins it runs a whole order of fallbacks
+    -- ten walks between two folded residues -- and at the engine's 40 attempt rounds apiece
+    mediator's 148-residue linker, which fails at seed 0 whatever is tried, went from 1.6 s to
+    7.8 s. Every walk after the first and before the last resort now gets 20 rounds.
+    """
+
+    @staticmethod
+    def _budgets(
+        monkeypatch: pytest.MonkeyPatch, source: object, length: int | None, **kwargs: object
+    ) -> tuple[list[tuple[bool, bool, int, int]], object]:
+        """Fail every walk of the region ``length`` residues long; return what each was allowed.
+
+        With ``length=None``, of every region.
+        """
+        import dodo.construct.pipeline as pipeline
+
+        real = pipeline._walk_to_target
+        seen: list[tuple[bool, bool, int, int]] = []
+
+        def failing(**arguments: object) -> object:
+            if length is not None and len(arguments["sequence"]) != length:  # type: ignore[arg-type]
+                return real(**arguments)
+            seen.append(
+                (
+                    arguments["n_pin"] is not None,
+                    arguments["c_pin"] is not None,
+                    len(arguments["obstacles"]),  # type: ignore[arg-type]
+                    arguments["engine"].max_attempts,  # type: ignore[attr-defined]
+                )
+            )
+            return None, "forced: the walk was made to fail"
+
+        monkeypatch.setattr(pipeline, "_walk_to_target", failing)
+        report = rebuild(source, seed=0, backbone=False, progress=False, **kwargs)  # type: ignore[arg-type]
+        return seen, report
+
+    def test_only_the_first_walk_and_the_last_resort_get_the_whole_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dodo.constants import MAX_ATTEMPTS_PER_REGION
+        from dodo.construct.pipeline import _FALLBACK_ATTEMPTS
+
+        seen, _ = self._budgets(monkeypatch, DNMT3A, 41)
+        budgets = [allowed for _, _, _, allowed in seen]
+        assert budgets == [
+            MAX_ATTEMPTS_PER_REGION,
+            *[_FALLBACK_ATTEMPTS] * 8,
+            MAX_ATTEMPTS_PER_REGION,
+        ]
+        # The last resort is the build every region got before pins: no pins, relaxed.
+        assert seen[-1][:2] == (False, False) and seen[-1][2] < seen[0][2]
+
+    def test_a_failure_costs_at_most_three_times_what_it_did_before_pins(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Counted in attempt rounds, which is what the time is proportional to."""
+        from dodo.constants import MAX_ATTEMPTS_PER_REGION
+
+        before_pins = 2 * MAX_ATTEMPTS_PER_REGION
+        for source, length in ((DNMT3A, 41), (DNMT3A, 282), (FIXTURES / "arf19.pdb", 45)):
+            with monkeypatch.context() as patch:
+                seen, _ = self._budgets(patch, source, length)
+            spent = sum(allowed for _, _, _, allowed in seen)
+            assert spent <= 3 * before_pins, (length, len(seen), spent)
+        # ...and the worst case, a region between two folded residues, is exactly at it.
+        with monkeypatch.context() as patch:
+            seen, _ = self._budgets(patch, DNMT3A, 41)
+        assert sum(allowed for _, _, _, allowed in seen) == 3 * before_pins
+
+    def test_a_region_with_nothing_to_pin_against_is_as_it_always_was(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two passes, strict then relaxed, each with the whole budget."""
+        from dodo.constants import MAX_ATTEMPTS_PER_REGION
+
+        seen, report = self._budgets(monkeypatch, _ca_only(read_structure(DNMT3A)), None)
+        regions = len(report.outcomes)  # type: ignore[attr-defined]
+        assert regions >= 3 and len(seen) == 2 * regions
+        assert [allowed for _, _, _, allowed in seen] == [MAX_ATTEMPTS_PER_REGION] * len(seen)
+        assert all((n, c) == (False, False) for n, c, _, _ in seen)
+
+    def test_a_short_region_retries_only_its_first_pins_relaxed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Residues 650-653 cut out of dnmt3a: two residues to walk, so 36 pins are tried.
+
+        Tried strict, that is. Retrying every one of them relaxed was never seen to build
+        anything and was half of what a failing short gap cost.
+        """
+        fragment, full = _dnmt3a_fragment(lambda n: n >= 480 and not 650 <= n <= 653)
+        seen, report = self._budgets(monkeypatch, fragment, 4, sequences={"A": full[479:]})
+        strict = max(count for _, _, count, _ in seen)
+        both = [(count == strict) for n, c, count, _ in seen if n and c]
+        assert sum(both) > 3, "a short region is allowed more than three pins"
+        assert len(both) - sum(both) == 3, "and exactly three of them again, relaxed"
+        (outcome,) = report.outcomes  # type: ignore[attr-defined]
+        assert not outcome.built and "forced" in outcome.reason
+
+    def test_a_cheaper_engine_is_a_copy_and_only_when_it_is_cheaper(self) -> None:
+        from dodo.construct.pipeline import _on_a_budget
+        from dodo.engines.walk import SelfAvoidingWalk
+
+        engine = SelfAvoidingWalk()
+        cheaper = _on_a_budget(engine, 20)
+        assert cheaper is not engine and cheaper.max_attempts == 20  # type: ignore[attr-defined]
+        assert engine.max_attempts == 40, "the engine the caller holds is not touched"
+        assert (cheaper.batch_size, cheaper.tolerance_fraction) == (  # type: ignore[attr-defined]
+            engine.batch_size,
+            engine.tolerance_fraction,
+        )
+        assert _on_a_budget(engine, 40) is engine and _on_a_budget(engine, 100) is engine
+        # Something that is not the walk engine, and has no budget to cut, is passed through.
+        other = object()
+        assert _on_a_budget(other, 20) is other
+
+    def test_a_region_rescued_by_another_pin_still_is(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A closure that takes 15 attempt rounds is rescued at a fallback budget of 20, not 10.
+
+        Constructed, so that it does not hang on what one seed happens to draw: the engine is
+        made to fail dnmt3a's 41-residue linker on its first pin, and after that to need 15
+        rounds for it. (Measured over 315 rebuilds, 2.8% of the closures that succeeded needed
+        more than 10 rounds and 0.6% more than 20; of the four regions another pin rescued,
+        one needed more than 10.)
+        """
+        import dodo.construct.pipeline as pipeline
+        from dodo.engines.walk import SelfAvoidingWalk
+        from dodo.exceptions import ExhaustedAttemptsError
+
+        real = SelfAvoidingWalk.generate
+        state = {"walks": 0}
+
+        def slow(
+            self: object, request: object, obstacles: object = None, rng: object = None
+        ) -> object:
+            if request.n_residues in (39, 40, 41):  # type: ignore[attr-defined]
+                state["walks"] += 1
+                budget = self.max_attempts  # type: ignore[attr-defined]
+                if state["walks"] == 1:
+                    raise ExhaustedAttemptsError(
+                        "the first pin cannot be closed onto", attempts=budget
+                    )
+                if budget < 15:
+                    raise ExhaustedAttemptsError("this closure takes 15 rounds", attempts=budget)
+            return real(self, request, obstacles=obstacles, rng=rng)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(SelfAvoidingWalk, "generate", slow)
+
+        def linker() -> object:
+            state["walks"] = 0
+            report = rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+            (found,) = [o for o in report.outcomes if o.residues == (433, 473)]
+            return found
+
+        rescued = linker()
+        assert state["walks"] == 2, "the second pin was not what built it"
+        assert rescued.built and rescued.pinned == ("n_anchor", "c_anchor")  # type: ignore[attr-defined]
+        assert not rescued.relaxed_anchors and rescued.unpinned == ()  # type: ignore[attr-defined]
+
+        monkeypatch.setattr(pipeline, "_FALLBACK_ATTEMPTS", 10)
+        starved = linker()
+        # Every fallback is starved; only the last resort, with the whole budget, builds it --
+        # with no pins, and relaxed.
+        assert state["walks"] == 10
+        assert starved.built and starved.pinned == ()  # type: ignore[attr-defined]
+        assert starved.unpinned == ("n_anchor", "c_anchor") and starved.relaxed_anchors  # type: ignore[attr-defined]
+
+
+class TestPinsCarryTheirBackboneAtom:
+    """A walk anchored on a pinned residue is told where that residue's own N, or C, already is.
+
+    The folded residue beside a pin dictates more of the pinned residue than its alpha carbon:
+    its N as well, after a folded residue; its C, before one. With that atom fixed, where the
+    NEXT alpha carbon goes decides whether the pinned residue's N-CA-C can be 111 degrees at
+    all. Measured on the 84 seams of dnmt3a, arf19 and p300 at seeds 1-4 before the walk was
+    told: N-CA-C more than 20 degrees from 111 at 30% of the pinned residues after a folded
+    one and 32% of those before one. After: none of the 84.
+    """
+
+    def test_the_windows_are_the_peptide_units_own(self) -> None:
+        from dodo.constants import N_CA_C_ANGLE
+        from dodo.construct.backbone_refine import _POLAR_C, _POLAR_N
+        from dodo.construct.pipeline import _pin_windows
+
+        after_pin, before_pin = _pin_windows()
+        assert after_pin == (N_CA_C_ANGLE - _POLAR_C, N_CA_C_ANGLE + _POLAR_C)
+        assert before_pin == (N_CA_C_ANGLE - _POLAR_N, N_CA_C_ANGLE + _POLAR_N)
+        assert after_pin == pytest.approx((90.59, 131.41), abs=0.01)
+        assert before_pin == pytest.approx((96.11, 125.89), abs=0.01)
+
+    @staticmethod
+    def _requests(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+        from dodo.engines.walk import SelfAvoidingWalk
+
+        real = SelfAvoidingWalk.generate
+        seen: list[object] = []
+
+        def spy(
+            self: object, request: object, obstacles: object = None, rng: object = None
+        ) -> object:
+            seen.append(request)
+            return real(self, request, obstacles=obstacles, rng=rng)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(SelfAvoidingWalk, "generate", spy)
+        return seen
+
+    def test_a_walk_between_two_pins_is_given_both_atoms(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dodo.construct import seams
+        from dodo.construct.pipeline import _pin_windows
+
+        seen = self._requests(monkeypatch)
+        report = rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+        model = report.models[0]
+        (linker,) = [o for o in report.outcomes if o.residues == (433, 473)]
+        first, last = _region_ends(model, linker)
+        (request,) = [r for r in seen if r.n_residues == 39]  # type: ignore[attr-defined]
+        before = _atoms_by_name(model, first - 1)
+        after = _atoms_by_name(model, last + 1)
+        dictated = seams.after_anchor(before["CA"], before["C"], before["O"])
+        # The N-side anchor is the pinned alpha carbon, and the atom is the N dictated with it.
+        assert np.allclose(request.n_anchor_xyz, dictated.ca, atol=1e-9)  # type: ignore[attr-defined]
+        assert np.allclose(request.n_anchor_bonded_xyz, dictated.n, atol=1e-9)  # type: ignore[attr-defined]
+        # The C-side atom is the C of the point of the circle that was actually drawn.
+        pin = model.ca_xyz[last]
+        phi = seams.dihedral(pin, after["N"], after["CA"], after["C"])
+        carbon = seams.before_anchor(after["N"], after["CA"], after["C"], phi).c
+        assert np.allclose(request.c_anchor_xyz, pin, atol=1e-9)  # type: ignore[attr-defined]
+        assert np.allclose(request.c_anchor_bonded_xyz, carbon, atol=1e-6)  # type: ignore[attr-defined]
+        after_pin, before_pin = _pin_windows()
+        assert request.n_anchor_bonded_window == after_pin  # type: ignore[attr-defined]
+        assert request.c_anchor_bonded_window == before_pin  # type: ignore[attr-defined]
+
+    def test_a_tail_is_given_the_atom_of_the_pin_it_grows_from(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen = self._requests(monkeypatch)
+        rebuild(FIXTURES / "arf19.pdb", seed=0, backbone=False, progress=False)
+        (n_tail,) = [r for r in seen if r.n_residues == 19]  # type: ignore[attr-defined]
+        (c_tail,) = [r for r in seen if r.n_residues == 44]  # type: ignore[attr-defined]
+        assert n_tail.c_anchor_bonded_xyz is not None and n_tail.n_anchor_bonded_xyz is None  # type: ignore[attr-defined]
+        assert c_tail.n_anchor_bonded_xyz is not None and c_tail.c_anchor_bonded_xyz is None  # type: ignore[attr-defined]
+
+    def test_a_ca_only_model_passes_no_atom(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen = self._requests(monkeypatch)
+        rebuild(_ca_only(read_structure(DNMT3A)), seed=0, backbone=False, progress=False)
+        assert seen
+        for request in seen:
+            assert request.n_anchor_bonded_xyz is None and request.c_anchor_bonded_xyz is None  # type: ignore[attr-defined]
+            assert request.n_anchor_bonded_window is None  # type: ignore[attr-defined]
+            assert request.c_anchor_bonded_window is None  # type: ignore[attr-defined]
+
+    def test_a_pin_that_is_given_up_takes_its_atom_with_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Down the fallbacks: both atoms, then the N alone, then neither."""
+        import dodo.construct.pipeline as pipeline
+
+        real = pipeline._walk
+        seen: list[tuple[bool, bool]] = []
+
+        def failing(**arguments: object) -> object:
+            if len(arguments["sequence"]) not in (39, 40, 41):  # type: ignore[arg-type]
+                return real(**arguments)
+            seen.append((arguments["n_bonded"] is not None, arguments["c_bonded"] is not None))
+            return None, "forced: the walk was made to fail"
+
+        monkeypatch.setattr(pipeline, "_walk", failing)
+        rebuild(DNMT3A, seed=0, backbone=False, progress=False)
+        assert seen == [(True, True)] * 6 + [(True, False)] * 2 + [(False, False)] * 2
+
+    @pytest.mark.parametrize("name", _SEAM_FIXTURES)
+    def test_the_residue_beside_a_pin_is_inside_the_window(self, name: str) -> None:
+        """Measured on the output: the dictated atom, the pin, and the alpha carbon next to it."""
+        from dodo.construct import seams
+        from dodo.construct.pipeline import _pin_windows
+
+        def angle(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
+            u, v = a - b, c - b
+            return float(np.degrees(np.arccos(u @ v / np.linalg.norm(u) / np.linalg.norm(v))))
+
+        after_pin, before_pin = _pin_windows()
+        seen = 0
+        for seed in (1, 2):
+            report = rebuild(FIXTURES / f"{name}.pdb", seed=seed, backbone=False, progress=False)
+            model = report.models[0]
+            for outcome in report.outcomes:
+                first, last = _region_ends(model, outcome)
+                if "n_anchor" in outcome.pinned and last > first:
+                    before = _atoms_by_name(model, first - 1)
+                    nitrogen = seams.after_anchor(before["CA"], before["C"], before["O"]).n
+                    found = angle(nitrogen, model.ca_xyz[first], model.ca_xyz[first + 1])
+                    assert after_pin[0] - 1e-6 <= found <= after_pin[1] + 1e-6, (outcome, found)
+                    seen += 1
+                if "c_anchor" in outcome.pinned and last > first:
+                    after = _atoms_by_name(model, last + 1)
+                    pin = model.ca_xyz[last]
+                    phi = seams.dihedral(pin, after["N"], after["CA"], after["C"])
+                    carbon = seams.before_anchor(after["N"], after["CA"], after["C"], phi).c
+                    found = angle(carbon, pin, model.ca_xyz[last - 1])
+                    assert before_pin[0] - 1e-6 <= found <= before_pin[1] + 1e-6, (outcome, found)
+                    seen += 1
+        assert seen >= 8, "the fixture has no pinned residues, so this proved nothing"
+
+
+def _contact_line(report: object) -> list[str]:
+    """Return the summary's line(s) about what the backbone pass left too close."""
+    return [line for line in report.summary().splitlines() if "`dodo validate`" in line]  # type: ignore[attr-defined]
+
+
+def _rebuilt_contacts(model: Structure) -> int:
+    """Count what ``dodo validate`` finds on ``model`` that touches a rebuilt residue."""
+    return sum(1 for found in validate_clashes(model).violations if found.provenance == "rebuilt")
+
+
+class TestWhatTheBackboneLeftIsSaid:
+    """Pairs of atoms the backbone pass leaves too close are counted, kept and said once.
+
+    A rebuild that was otherwise complete used to say nothing of them: ``dodo validate`` on
+    its output was the first a user heard. The backbone owner MEASURED 200 of 900 default
+    rebuilds of dnmt3a, arf19 and p300 ending with at least one -- 620 pairs, 593 of them
+    between rebuilt residues that are not neighbours. They do not make a run not ``ok``.
+    """
+
+    @pytest.mark.parametrize("seed", [22, 242])
+    def test_the_summary_counts_what_the_validator_will_find(self, seed: int) -> None:
+        report = rebuild(FIXTURES / "p300.pdb", seed=seed, progress=False)
+        (model,) = report.models
+        expected = _rebuilt_contacts(model)
+        assert expected == 9, "this seed no longer leaves the contacts it was chosen for"
+        found = report.backbone_contacts[1]
+        assert found.count == expected == report.backbone_contacts_total.count
+        assert found.count == (
+            found.between_neighbours + found.between_others + found.against_fixed
+        )
+        # ONE line, with the count, the split, and the closest pair by name.
+        (line,) = _contact_line(report)
+        assert line.startswith(f"  {expected} pair(s) of atoms were left closer than")
+        assert "in 1 of 1 model(s)" in line
+        assert f"{found.between_others} between rebuilt residues that are not neighbours" in line
+        assert f"{found.between_neighbours} between neighbouring rebuilt residues" in line
+        assert f"{found.against_fixed} against residues that were not rebuilt" in line
+        closest = found.closest
+        assert closest is not None
+        named = (
+            f"{model.residue_label(closest.residue_a)} {closest.atom_a} and "
+            f"{model.residue_label(closest.residue_b)} {closest.atom_b}, "
+            f"{closest.separation:.2f} A apart where the limit is {closest.limit:.2f} A (model 1)"
+        )
+        assert named in line
+        # ...and it is the validator's closest two-atom finding among the rebuilt ones.
+        nearest = min(
+            (v for v in validate_clashes(model).violations if v.provenance == "rebuilt"),
+            key=lambda v: v.separation,
+        )
+        assert nearest.separation == pytest.approx(closest.separation)
+        assert {nearest.atom_name_a, nearest.atom_name_b} == {closest.atom_a, closest.atom_b}
+        # Why they are there, where it is true: alpha carbons the walk left 3.2-3.7 A apart.
+        assert "alpha carbons the walk placed 3.2-3.7 A apart" in line
+        # The run is complete all the same.
+        assert report.ok
+
+    def test_the_line_on_p300_seed_22_word_for_word(self) -> None:
+        report = rebuild(FIXTURES / "p300.pdb", seed=22, progress=False)
+        assert _contact_line(report) == [
+            "  9 pair(s) of atoms were left closer than `dodo validate` allows by the backbone "
+            "pass, in 1 of 1 model(s): 7 between rebuilt residues that are not neighbours, 2 "
+            "between neighbouring rebuilt residues, 0 against residues that were not rebuilt; "
+            "the closest is A:ALA2076 N and A:GLY2102 N, 1.94 A apart where the limit is 2.20 A "
+            "(model 1); 6 of the 7 between non-neighbours are between residues whose alpha "
+            "carbons the walk placed 3.2-3.7 A apart, where no turn of the peptide planes "
+            "clears them"
+        ]
+
+    @pytest.mark.parametrize(("name", "seed"), [("arf19", 33), ("dnmt3a", 0)])
+    def test_a_run_that_left_none_says_nothing(self, name: str, seed: int) -> None:
+        report = rebuild(FIXTURES / f"{name}.pdb", seed=seed, progress=False)
+        assert _rebuilt_contacts(report.models[0]) == 0
+        assert _contact_line(report) == []
+        assert list(report.backbone_contacts) == [1]
+        assert not report.backbone_contacts[1] and not report.backbone_contacts_total
+
+    def test_each_model_is_given_its_own(self) -> None:
+        """p300, three models, seed 7: none in the first, two in the second, eight in the third."""
+        report = rebuild(FIXTURES / "p300.pdb", seed=7, n_models=3, progress=False)
+        assert report.model_numbers == [1, 2, 3]
+        per_model = [_rebuilt_contacts(model) for model in report.models]
+        assert per_model == [0, 2, 8], "this seed no longer spreads its contacts over models"
+        assert [report.backbone_contacts[n].count for n in (1, 2, 3)] == per_model
+        total = report.backbone_contacts_total
+        assert total.count == 10
+        (line,) = _contact_line(report)
+        assert line.startswith("  10 pair(s) of atoms") and "in 2 of 3 model(s)" in line
+        # The closest of all is in the third model, and is named from THAT model.
+        closest = total.closest
+        assert closest is not None
+        assert closest == report.backbone_contacts[3].closest
+        third = report.models[2]
+        assert (
+            f"{third.residue_label(closest.residue_a)} {closest.atom_a} and "
+            f"{third.residue_label(closest.residue_b)} {closest.atom_b}"
+        ) in line
+        assert "(model 3)" in line
+
+    def test_a_dropped_model_is_left_out_of_the_total(self) -> None:
+        from dodo.construct.ca_backbone import LeftoverContact, LeftoverContacts
+        from dodo.construct.pipeline import RebuildReport
+
+        def left(separation: float) -> LeftoverContacts:
+            pair = LeftoverContact(3, "N", 9, "O", separation, 2.4, "apart")
+            return LeftoverContacts(count=1, between_others=1, closest=pair, listed=(pair,))
+
+        report = RebuildReport(backbone_contacts={1: left(2.1), 2: left(1.2), 3: left(2.0)})
+        report.dropped_models.append(2)
+        total = report.backbone_contacts_total
+        assert total.count == 2 and total.closest is not None
+        assert total.closest.separation == 2.0
+        # With no structure to name the residues from, it still says where and how close.
+        (line,) = _contact_line(report)
+        assert line.startswith("  2 pair(s)") and "in 2 of 2 model(s)" in line
+        assert "2.00 A apart where the limit is 2.40 A (model 3)" in line
+
+    def test_no_backbone_no_contacts(self) -> None:
+        report = rebuild(FIXTURES / "p300.pdb", seed=22, backbone=False, progress=False)
+        assert report.backbone_contacts == {} and not report.backbone_contacts_total
+        assert _contact_line(report) == []
+
+    def test_a_from_sequence_build_reports_them_too(self) -> None:
+        sequence = read_structure(FIXTURES / "p300.pdb").sequence[:300]
+        seen = 0
+        for seed in range(6):
+            report = build_from_sequence(sequence, n_models=2, seed=seed)
+            assert sorted(report.backbone_contacts) == report.model_numbers == [1, 2]
+            for number, model in zip(report.model_numbers, report.models, strict=True):
+                found = len(validate_clashes(model).violations)
+                assert report.backbone_contacts[number].count == found
+                seen += found
+            assert len(_contact_line(report)) == (1 if report.backbone_contacts_total else 0)
+        assert seen, "none of these builds left a contact, so the count was never compared"
+
+
+class TestTheSummaryExplainsItself:
+    """Two things a reader of the summary could not place, found while the examples were checked."""
+
+    DIMER = FIXTURES / "dnmt3a_dimer.pdb"
+
+    def test_a_lengthened_linker_says_so_by_how_much_and_why(self) -> None:
+        """The dnmt3a dimer in super_compact mode at seed 1, where two units are eased apart.
+
+        Its summary used to read "anchor separation 101.8 A against a 23.5 A target" and stop.
+        """
+        report = rebuild(self.DIMER, mode="super_compact", seed=1, backbone=False, progress=False)
+        lines = report.summary().splitlines()
+        (domain,) = [line for line in lines if "chain A FD 281-433" in line and "moved" in line]
+        assert "anchor separation 101.8 A against a 23.5 A target" in domain
+        assert "its linker was lengthened by 78 A" in domain
+        assert "to place a rigid unit clear of its neighbours" in domain
+        # Every lengthened linker is listed, under a line that gives the reason once.
+        header = next(i for i, line in enumerate(lines) if "longer than their target" in line)
+        assert lines[header].startswith("  4 linker(s) are longer than their target on purpose")
+        assert "could not be placed clear of its neighbours" in lines[header]
+        listed = lines[header + 1 : header + 5]
+        assert [line.split(":")[0].strip() for line in listed] == [
+            "chain A linker 223-280",
+            "chain A linker 434-472",
+            "chain B linker 223-280",
+            "chain B linker 434-472",
+        ]
+        for line, linker in zip(listed, [x for x in report.linkers if x.lengthened], strict=True):
+            assert f"lengthened by {linker.lengthened:.0f} A" in line
+            # What it cost is what was given: the span is that much past the target.
+            assert linker.achieved - linker.target == pytest.approx(linker.lengthened, abs=1.5)
+
+    def test_nothing_is_said_of_a_linker_that_was_not_lengthened(self) -> None:
+        report = rebuild(self.DIMER, seed=0, backbone=False, progress=False)
+        assert not [linker for linker in report.linkers if linker.lengthened]
+        assert "lengthened" not in report.summary()
+
+    def test_per_chain_notes_name_their_chains(self) -> None:
+        """6kn7 has 29 chains; its region notes used to be nine unplaceable sentences."""
+        report = rebuild(FIXTURES / "6kn7.pdb", seed=0, progress=False)
+        placed = 0
+        for note in {note for a in report.assignments for note in a.notes}:
+            said = [text for text in report.notes if text.endswith(note)]
+            if not said:
+                # A sentence added to the assignment after identification (what was done to
+                # the tiling since), which the report says in a note of its own.
+                continue
+            chains = [a.chain_id for a in report.assignments if note in a.notes]
+            who = f"chain {chains[0]}" if len(chains) == 1 else f"chains {', '.join(chains)}"
+            # Once, however many chains it is true of, and never bare.
+            assert said == [f"{who}: {note}"]
+            placed += 1
+        assert placed >= 4, "6kn7 no longer has per-chain notes to place"
+
+    def test_one_chain_needs_no_naming(self) -> None:
+        from dataclasses import replace
+
+        from dodo.construct.pipeline import _per_chain_notes
+
+        (real,) = rebuild(DNMT3A, seed=0, backbone=False, progress=False).assignments
+
+        def assignment(chain: str, *notes: str) -> object:
+            return replace(real, chain_id=chain, notes=notes)
+
+        alone = assignment("A", "a note", "another")
+        assert _per_chain_notes([alone]) == ["a note", "another"]  # type: ignore[list-item]
+        many = [assignment(letter, "shared") for letter in "ABCDEFGHIJ"]
+        many[2] = assignment("C", "shared", "only C")
+        assert _per_chain_notes(many) == [  # type: ignore[arg-type]
+            "chains A, B, C, D, E, F, G, H and 2 more: shared",
+            "chain C: only C",
+        ]

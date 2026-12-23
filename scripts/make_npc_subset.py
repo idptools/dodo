@@ -32,6 +32,7 @@ DESTINATION = DATA / "7R5J_subset.cif"
 
 
 def main() -> None:
+    """Extract the selected chains from the downloaded nuclear-pore assembly."""
     if not SOURCE.exists():
         raise SystemExit(
             f"{SOURCE} is not present. It is a 597 MB download from the RCSB "

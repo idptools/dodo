@@ -20,7 +20,8 @@ sphinx:
 python:
   install:
     # The package itself, so autodoc has something real to introspect, plus the docs extra.
-    # The optional scientific dependencies are mocked in conf.py and deliberately not installed.
+    # This installs every dependency of the package, sparrow included (from GitHub; it brings
+    # torch). conf.py mocks sparrow, so the build itself never imports it.
     - method: pip
       path: .
       extra_requirements:

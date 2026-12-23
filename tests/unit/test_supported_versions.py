@@ -28,15 +28,32 @@ else. That is checkable from any interpreter.
 from __future__ import annotations
 
 import re
+import sys
 from itertools import pairwise
 from pathlib import Path
 
 import pytest
-import tomllib
+
+# tomllib joined the standard library in 3.11. An unguarded `import tomllib` here was a
+# ModuleNotFoundError on Python 3.10 -- at import, so not one failing test but a collection error
+# that aborted the whole session on the very version this file exists to defend. tomli is the same
+# parser under the name it had before it was adopted; the `test` extra installs it below 3.11.
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "CI.yaml"
+PRE_COMMIT = REPO_ROOT / ".pre-commit-config.yaml"
+CODECOV = REPO_ROOT / ".codecov.yml"
+
+#: Extras that exist for the test suite beyond ``test`` itself. One CI leg installs them all.
+OPTIONAL_TEST_EXTRAS = ("xtc", "crosscheck")
+
+#: Importable in any environment that has pytest, without being named in an extra.
+INSTALLED_WITH_PYTEST = frozenset({"packaging"})
 
 #: The floor. Below this the package cannot run, not merely "is not tested".
 MINIMUM_PYTHON = (3, 10)
@@ -190,3 +207,171 @@ class TestDependencyFloorsAreDeclaredAsRanges:
                 f"the floors job does not install {name}=={major_minor}.*, so the declared "
                 f"floor {requirement!r} is never exercised"
             )
+
+
+class TestTheSuiteImportsOnTheFloorVersion:
+    """The test suite itself must import on the oldest Python the package claims to support."""
+
+    def test_no_test_module_imports_tomllib_unguarded(self) -> None:
+        """A module-level ``import tomllib`` is a collection error on 3.10, wherever it is.
+
+        Matched at the start of a line: the guarded form is indented under its
+        ``sys.version_info`` check, and that one is fine.
+        """
+        offenders = [
+            str(path.relative_to(REPO_ROOT))
+            for path in sorted((REPO_ROOT / "tests").rglob("*.py"))
+            if re.search(r"^(import tomllib|from tomllib import)", path.read_text(), re.M)
+        ]
+        assert not offenders, f"unguarded tomllib import (3.11+) in {offenders}"
+
+    def test_the_test_extra_installs_the_fallback_below_3_11(self, metadata: dict) -> None:
+        """The fallback import is only as good as the install that provides it."""
+        extra = metadata["project"]["optional-dependencies"]["test"]
+        tomli = [r for r in extra if _requirement_name(r) == "tomli"]
+        assert tomli, (
+            "the test extra does not install tomli, so Python 3.10 cannot import this file"
+        )
+        marker = tomli[0].partition(";")[2].replace('"', "'").replace(" ", "")
+        assert marker == "python_version<'3.11'", (
+            f"tomli is needed exactly where tomllib is missing, below 3.11; the marker is "
+            f"{marker!r}"
+        )
+
+
+def _trigger_block(text: str, event: str) -> list[str]:
+    """Return the lines configuring one event under the workflow's ``on:`` key.
+
+    Read by indentation, without a YAML dependency, which the test extra does not include: the
+    event's own line, then every following line indented more deeply than it.
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if re.fullmatch(rf"  {event}:.*", line):
+            block = []
+            for following in lines[index + 1 :]:
+                if following.strip() and not following.startswith("   "):
+                    break
+                block.append(following)
+            return [line, *block]
+    return []
+
+
+class TestCiActuallyRuns:
+    """A workflow that never triggers verifies nothing, whatever its jobs would have found.
+
+    It has happened to this repository twice: once through an ``off:`` key that YAML read as
+    ``false``, and once through a ``branches:`` list naming a feature branch that work had since
+    moved off -- every push to the branch people were actually using ran nothing.
+    """
+
+    def test_pushes_are_not_filtered_by_a_list_of_branch_names(self) -> None:
+        block = _trigger_block(CI_WORKFLOW.read_text(), "push")
+        assert block, "the workflow has no push trigger at all"
+        filters = [line.strip() for line in block if re.match(r"\s+branches(-ignore)?:", line)]
+        named = [f for f in filters if not re.search(r"""['"]\*\*['"]""", f)]
+        assert not named, (
+            f"push is restricted to named branches ({named}); a push to any other branch -- "
+            f"including whichever one is in use next -- will run no CI"
+        )
+
+    def test_pull_requests_into_main_are_tested(self) -> None:
+        block = _trigger_block(CI_WORKFLOW.read_text(), "pull_request")
+        assert block, "the workflow has no pull_request trigger"
+        filters = [line for line in block if re.match(r"\s+branches:", line)]
+        assert not filters or any("main" in line for line in filters), (
+            "pull requests into main do not trigger CI"
+        )
+
+    def test_one_test_leg_installs_every_optional_test_extra(self) -> None:
+        """Otherwise the tests that need them skip on every leg, and nothing checks them."""
+        text = CI_WORKFLOW.read_text()
+        leg = re.search(r"""^\s+extras:\s*["']([\w,]+)["']\s*$""", text, re.M)
+        assert leg, "no matrix leg declares an `extras` value"
+        extras = leg.group(1).split(",")
+        assert "test" in extras, "the leg with the optional extras must still install `test`"
+        for optional in OPTIONAL_TEST_EXTRAS:
+            assert optional in extras, f"no CI leg installs the `{optional}` extra ({extras})"
+        assert "pip install -e \".[${{ matrix.extras || 'test' }}]\"" in text, (
+            "the install step does not use matrix.extras, so that leg installs nothing extra"
+        )
+
+    def test_the_optional_extras_exist_to_be_installed(self, metadata: dict) -> None:
+        extras = metadata["project"]["optional-dependencies"]
+        assert {_requirement_name(r) for r in extras.get("xtc", [])} == {"xtclib"}
+        assert {_requirement_name(r) for r in extras.get("crosscheck", [])} == {
+            "mdtraj",
+            "gemmi",
+            "biotite",
+        }
+
+    def test_every_package_a_test_skips_without_is_installed_on_that_leg(
+        self, metadata: dict
+    ) -> None:
+        """``importorskip`` is how a test says "I need this"; some leg has to provide it.
+
+        mdtraj, gemmi and biotite were in no extra at all, so every test that reads DODO's
+        output back with independent software skipped on every leg, silently, and CI's green
+        said nothing about the writers beyond "DODO can read what DODO wrote". A new
+        ``importorskip`` on a package no extra provides fails here, at once.
+        """
+        wanted = set()
+        for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+            for module in re.findall(r"""importorskip\(\s*["']([\w.]+)["']""", path.read_text()):
+                wanted.add(module.split(".")[0])
+        wanted -= {"dodo"}  # a test skipping on DODO's own optional compiled module
+        assert {"xtclib", "mdtraj", "gemmi", "biotite"} <= wanted, (
+            "expected the suite to gate tests on these; has importorskip been replaced?"
+        )
+
+        extras = metadata["project"]["optional-dependencies"]
+        provided = {_requirement_name(r).lower() for r in metadata["project"]["dependencies"]}
+        for extra in ("test", *OPTIONAL_TEST_EXTRAS):
+            provided |= {_requirement_name(r).lower() for r in extras[extra]}
+        provided |= INSTALLED_WITH_PYTEST
+        missing = {module for module in wanted if module.lower() not in provided}
+        assert not missing, (
+            f"tests skip without {sorted(missing)}, which no extra installed in CI provides, so "
+            f"they skip on every leg. Add the package to the `crosscheck` extra."
+        )
+
+    def test_the_default_test_install_does_not_grow(self, metadata: dict) -> None:
+        """The optional readers stay optional: ``.[test]`` is what a contributor installs."""
+        default = {
+            _requirement_name(r) for r in metadata["project"]["optional-dependencies"]["test"]
+        }
+        assert not default & {"xtclib", "mdtraj", "gemmi", "biotite"}
+
+
+class TestTheToolingConfigCanFail:
+    """Checks that cannot fail, or cannot run, are worse than none: they look like coverage."""
+
+    def test_the_mypy_hook_installs_the_stubs_ci_installs(self, metadata: dict) -> None:
+        """pre-commit runs mypy in an isolated environment holding only what the hook lists.
+
+        It listed numpy alone, so strict mypy failed in the hook on ``tqdm.auto`` (no stubs)
+        while passing in CI, where the test extra provides ``types-tqdm``. Every stub package CI
+        relies on has to be in the hook too, and numpy has to be there for the code's own types.
+        """
+        text = PRE_COMMIT.read_text()
+        listed = re.search(r"additional_dependencies: \[([^\]]*)\]", text)
+        assert listed, "the mypy hook declares no additional_dependencies"
+        hook = {_requirement_name(r.strip().strip("\"'")) for r in listed.group(1).split(",")}
+        assert "numpy" in hook, "mypy cannot check numpy-typed code without numpy installed"
+        stubs = {
+            _requirement_name(r)
+            for r in metadata["project"]["optional-dependencies"]["test"]
+            if _requirement_name(r).startswith("types-")
+        }
+        assert stubs, "expected the test extra to install at least one stub package"
+        assert stubs <= hook, (
+            f"stub packages CI installs but the mypy hook does not: {stubs - hook}"
+        )
+
+    def test_the_coverage_gate_can_fail(self) -> None:
+        """A 50% threshold let half of the package lose its tests with the check still green."""
+        match = re.search(r"threshold:\s*([\d.]+)%", CODECOV.read_text())
+        assert match, ".codecov.yml sets no project threshold"
+        assert float(match.group(1)) <= 5.0, (
+            f"a coverage drop of up to {match.group(1)} points passes, which is not a gate"
+        )

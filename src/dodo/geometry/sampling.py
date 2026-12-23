@@ -26,9 +26,9 @@ from ..exceptions import GeometryError
 from .transforms import (
     ZERO_LENGTH_TOLERANCE,
     _as_vector3,
+    _rotation_from_z_batch,
     apply,
     rotation_between_vectors,
-    rotation_between_vectors_batch,
 )
 
 __all__ = [
@@ -40,8 +40,10 @@ __all__ = [
     "random_unit_vectors",
 ]
 
-#: Axis the cone template is built around. Any fixed choice works; the template is
-#: rotated onto the real chain axis per call.
+#: Axis the cone template is built around; the template is rotated onto the real chain axis
+#: per call. It is world ``+z`` in three places that have to agree: here, in
+#: :func:`_cone_template`, which writes the axial component into the z column, and in
+#: :func:`cone_candidates_batch`, whose rotation is specialised to a ``+z`` source.
 _TEMPLATE_AXIS = np.array([0.0, 0.0, 1.0])
 
 #: Golden-ratio conjugate, used to offset each angle ring's azimuth.
@@ -433,7 +435,9 @@ def cone_candidates_batch(
 
     Row ``i`` of the output equals :func:`cone_candidates` on row ``i`` of the inputs, bit
     for bit: it shares the same cached template and reproduces the same rotation through
-    :func:`~dodo.geometry.transforms.rotation_between_vectors_batch`. It exists so the walk
+    :func:`~dodo.geometry.transforms._rotation_from_z_batch`, which is
+    :func:`~dodo.geometry.transforms.rotation_between_vectors_batch` with the source fixed at
+    the template axis. It exists so the walk
     engine can place the next residue of every live conformer with a single vectorized
     rotation instead of one Python call per conformer -- the same amortization the batch
     generators rely on, applied to the fallback path.
@@ -480,7 +484,7 @@ def cone_candidates_batch(
     template = _cone_template(tuple(resolved_angles.tolist()), count, length)
 
     axis = curr - prev
-    rotations = rotation_between_vectors_batch(_TEMPLATE_AXIS, axis)
+    rotations = _rotation_from_z_batch(axis)
     # apply(template, R) is template @ R.T; batched, that is template against each R.T in
     # turn, then the apex added back per conformer. Mirrors the scalar `apply(...) + apex`.
     candidates: np.ndarray = np.matmul(template, rotations.transpose(0, 2, 1)) + curr[:, None, :]

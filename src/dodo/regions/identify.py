@@ -7,10 +7,10 @@ IDR gets replaced by a random walk, and an IDR swallowed into a folded domain ne
 rebuilt at all -- so the output silently presents an AlphaFold artifact as structure.
 
 NOTE: This is ultimately a visualization tool. Therefore, it makes the most sense to
-get these boundaries using the input structures. This isn't perfect in so far as a 
+get these boundaries using the input structures. This isn't perfect in so far as a
 predicted structure can (and does) get IDRs and folded domains wrong. This module
-tries to do its best to delineate folded domains from likely disordered regions. 
-However, it is NOT a disorder predictor. The default 'DENSITY' strategy is ideal 
+tries to do its best to delineate folded domains from likely disordered regions.
+However, it is NOT a disorder predictor. The default 'DENSITY' strategy is ideal
 specifically to mazimize how good the output looks for visuzliation but it does
 have drawbacks.
 
@@ -31,8 +31,17 @@ Strategies
     model's own account of where it was guessing -- but the density method reportedly beats
     disorder-based calls, so this is an explicit opt-in rather than a default.
 
-:data:`Strategy.AUTO` resolves to ``DENSITY`` for all-atom input and ``CONTACT`` for CA-only
-input, where a pair count cannot be compared against the tuned threshold.
+:data:`Strategy.AUTO` resolves, chain by chain, to ``DENSITY`` for an all-atom chain and
+``CONTACT`` for a CA-only one, where a pair count cannot be compared against the tuned
+threshold.
+
+Whole structure, one chain at a time
+------------------------------------
+Burial is scored over the whole structure, because a residue at a chain-chain interface is
+buried by its partner. Everything *sequential* is done per chain: the smoothing window, the
+sequence-neighbour exclusion and the choice of metric all stop at a chain boundary. Residue
+indices run on from one chain to the next, so anything written in terms of ``i - j`` treats
+the last residue of one chain and the first of the next as neighbours unless it checks.
 
 The two merge bugs
 ------------------
@@ -61,11 +70,13 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
 
 from ..constants import (
+    BACKBONE_ATOMS,
     CA_CONTACT_SCORE_THRESHOLD,
     CONTACT_SCORE_THRESHOLD,
     MAX_INTERNAL_GAP,
@@ -108,8 +119,8 @@ class Strategy(str, Enum):
     CONTACT = "contact"
     #: AlphaFold pLDDT, read from the B-factor column.
     PLDDT = "plddt"
-    #: Resolves to :attr:`DENSITY` when the structure has side chains to measure, and to
-    #: :attr:`CONTACT` when it is CA-only (where a pair count is not comparable to the tuned
+    #: Resolves, for each chain, to :attr:`DENSITY` when the chain has side chains to measure
+    #: and to :attr:`CONTACT` when it is CA-only (where a pair count is not comparable to the tuned
     #: threshold). Deliberately does NOT prefer pLDDT: the density method was found to work
     #: better, and pLDDT is available as an explicit choice.
     AUTO = "auto"
@@ -478,6 +489,22 @@ def _tile_chain(
     return domains
 
 
+def _residues_with_side_chains(structure: Structure) -> np.ndarray:
+    """Flag each residue that has a heavy atom beyond its backbone.
+
+    Hydrogens do not count. They are not what the density score counts either (see
+    :func:`~dodo.regions.contact.atom_pair_counts`), and a backbone-only chain read with its
+    hydrogens kept has no more side chain than one read without them.
+    """
+    side_chain_atom = ~np.isin(structure.atom_name, BACKBONE_ATOMS) & ~np.isin(
+        structure.element, ("H", "D")
+    )
+    flags: np.ndarray = (
+        np.bincount(structure.residue_index[side_chain_atom], minlength=structure.n_residues) > 0
+    )
+    return flags
+
+
 def assign_regions(
     structure: Structure,
     *,
@@ -595,23 +622,43 @@ def assign_regions(
             )
         return profiles[metric]
 
+    # Which residues carry a side chain, decided ONCE for the whole structure and consulted per
+    # chain. Two defects lived in the three lines this replaces. The test ran over every atom of
+    # the structure inside the per-chain loop -- 66% of this function at 696 chains -- and it
+    # asked the question of the structure rather than of the chain, so one all-atom chain made
+    # every alpha-carbon-only chain beside it be scored against the all-atom threshold.
+    residue_has_side_chain = (
+        _residues_with_side_chains(structure) if strategy is Strategy.AUTO else None
+    )
+    any_side_chains = residue_has_side_chain is not None and bool(residue_has_side_chain.any())
+
     for chain in structure.chains:
         notes: list[str] = []
         resolved = strategy
-        if resolved is Strategy.AUTO:
-            # The density metric needs side chains to count. On a CA-only structure a pair
-            # count is not comparable to the tuned 480 threshold, so fall back to the CA-only
-            # score there rather than silently mis-thresholding.
-            has_side_chains = bool(np.any(~np.isin(structure.atom_name, ("N", "CA", "C", "O"))))
+        if residue_has_side_chain is not None:
+            # The density metric needs side chains to count. On a CA-only chain a pair count
+            # is not comparable to the tuned 480 threshold -- measured, such a chain peaks at
+            # 185 beside an all-atom partner -- so fall back to the CA-only score there rather
+            # than silently mis-thresholding. Per chain, because a structure can mix the two:
+            # a low-resolution deposition with some chains traced as alpha carbons only, or
+            # DODO's own output read back in.
+            has_side_chains = bool(residue_has_side_chain[chain.span.slice].any())
             resolved = Strategy.DENSITY if has_side_chains else Strategy.CONTACT
             # Only worth saying when auto did something you would not have guessed. Density on
             # all-atom input is the expected, validated path and is what almost every run takes,
             # so announcing it every time is noise that trains people to skip the notes.
             if resolved is not Strategy.DENSITY:
-                notes.append(
-                    f"strategy auto-selected as {resolved.value} -- the input has no side chains, "
-                    "so the density threshold does not apply"
-                )
+                if any_side_chains:
+                    notes.append(
+                        f"strategy auto-selected as {resolved.value} for this chain -- it has no "
+                        "side chains although other chains do, so the density threshold does "
+                        "not apply to it"
+                    )
+                else:
+                    notes.append(
+                        f"strategy auto-selected as {resolved.value} -- the input has no side "
+                        "chains, so the density threshold does not apply"
+                    )
 
         if resolved is Strategy.PLDDT:
             cutoff = PLDDT_DISORDER_THRESHOLD if threshold is None else threshold
@@ -779,8 +826,7 @@ def _spec_loops(
         loop_last = _resolve_residue(structure, chain, lookup, bounds[1], context="loop stop bound")
         if loop_last < loop_start:
             raise InvalidRegionError(
-                f"Loop {bounds[0]}-{bounds[1]} of chain {chain.chain_id!r} ends before it "
-                f"starts."
+                f"Loop {bounds[0]}-{bounds[1]} of chain {chain.chain_id!r} ends before it starts."
             )
         if loop_start <= start or loop_last >= stop - 1:
             raise InvalidRegionError(
@@ -795,7 +841,7 @@ def _spec_loops(
         )
 
     loops.sort(key=lambda span: span.start)
-    for previous, nxt in zip(loops, loops[1:], strict=False):
+    for previous, nxt in pairwise(loops):
         if previous.stop > nxt.start:
             raise InvalidRegionError(
                 f"Loops {structure.residue_id(previous.start)}-"
@@ -853,16 +899,40 @@ def assign_regions_from_spec(
         does not have, a loop is not strictly inside its folded domain, or the regions do not
         tile the chain without gaps or overlaps. All of these were accepted silently by the
         pre-rewrite code and surfaced much later as unrelated errors.
+
+        Also if a chain id is carried by more than one chain -- a spec keyed on chain id cannot
+        say which it means, and taking one would leave the other unassigned without saying so --
+        and if two ``idr`` entries are adjacent, since the boundary between two rebuilt regions
+        has no fixed residue to build against and its peptide bond would be left broken.
+        Declare the stretch as one ``idr``.
     """
-    by_id = {chain.chain_id: chain for chain in structure.chains}
+    by_id: dict[str, list[Chain]] = {}
+    for chain in structure.chains:
+        by_id.setdefault(chain.chain_id, []).append(chain)
     assignments: list[RegionAssignment] = []
 
     for chain_id, entries in spec.items():
-        chain = by_id.get(chain_id)
-        if chain is None:
+        carriers = by_id.get(chain_id)
+        if carriers is None:
             raise InvalidRegionError(
                 f"Chain {chain_id!r} is not in this structure. Available: {sorted(by_id)}."
             )
+        if len(carriers) > 1:
+            # A spec is keyed on chain id, so it cannot say which of two same-named chains it
+            # means. Picking one -- this used to take the last, silently -- leaves the other
+            # with no regions or with stale ones, and reports success.
+            where = ", ".join(
+                f"residues {structure.residue_id(c.span.start)}-"
+                f"{structure.residue_id(c.span.stop - 1)} ({len(c)} residues)"
+                for c in carriers
+            )
+            raise InvalidRegionError(
+                f"Chain id {chain_id!r} is carried by {len(carriers)} chains of this structure "
+                f"({where}), so a spec keyed on chain id cannot say which one it means. Give "
+                f"the chains distinct ids (Chain.chain_id is a plain attribute) and name each "
+                f"one in the spec."
+            )
+        chain = carriers[0]
 
         lookup = _residue_index_lookup(structure, chain)
         resolved: list[tuple[int, int, DomainKind, str, Sequence[Sequence[Any]]]] = []
@@ -888,6 +958,25 @@ def assign_regions_from_spec(
         # Sort on the resolved index, not the caller's value: residue numbers may be strings,
         # may restart, and may run negative, so their raw order means nothing.
         resolved.sort(key=lambda item: item[0])
+
+        # Two idr entries side by side are one disordered stretch described twice, and they
+        # cannot be built as two. An IDR is generated between FIXED residues -- that is what its
+        # anchors are -- and at a boundary between two IDRs neither side is fixed: each is
+        # built against the other's input coordinates, which are then replaced. Measured on
+        # dnmt3a split at 150/151, the alpha carbons still met at 3.81 A but the peptide bond
+        # across the boundary came out at 2.225 A. Rejected here, by name, like every other
+        # inconsistent spec, rather than merged: a merge would silently build something other
+        # than what was typed (one region, one predicted size, where two were asked for).
+        for (start_a, stop_a, kind_a, _, _), (start_b, stop_b, kind_b, _, _) in pairwise(resolved):
+            if kind_a is DomainKind.IDR and kind_b is DomainKind.IDR and stop_a == start_b:
+                rid = structure.residue_id
+                raise InvalidRegionError(
+                    f"Regions idr {rid(start_a)}-{rid(stop_a - 1)} and idr {rid(start_b)}-"
+                    f"{rid(stop_b - 1)} of chain {chain_id!r} are adjacent. An IDR is rebuilt "
+                    f"between fixed residues, and the boundary between two IDRs has none, so "
+                    f"the peptide bond there would be left broken. Declare them as one region: "
+                    f"('idr', {rid(start_a)!r}, {rid(stop_b - 1)!r})."
+                )
 
         domains: list[Domain] = []
         for start, stop, kind, kind_name, loop_bounds in resolved:

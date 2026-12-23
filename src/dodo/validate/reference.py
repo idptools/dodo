@@ -8,7 +8,7 @@ measurements, 15,065,706 peptide bonds and 15,065,401 CA-CA virtual bonds.
 Why AlphaFold structures are the right reference
 ------------------------------------------------
 The whole purpose of DODO is to rebuild IDRs from predicted structures. Originally this was
-for Alphafold2, but it extends to other structure predictors as well. Nonetheless, AF2 data 
+for Alphafold2, but it extends to other structure predictors as well. Nonetheless, AF2 data
 is available at scale so it's a great source.
 DODO's input is predicted structures, and folded-domain atoms pass through untouched. So the
 question a validator answers is "did DODO preserve the geometry it was given, and is what it
@@ -40,7 +40,7 @@ just 23 pairs in the whole 1.85-2.10 A span. Any cutoff in that gap works; 1.90 
 
 The low-confidence caveat, which matters for tolerances
 -------------------------------------------------------
-AlphaFold geometry degrades where AlphaFold is unsure. 2.48% of CA-CA virtual bonds fall below
+AlphaFold geometry degrades where AlphaFold is unsure. 2.44% of CA-CA virtual bonds fall below
 3.3 A, and those have a mean pLDDT of 38.8 against 72.2 for the rest. Part of that population is
 genuine cis-proline -- proline is 25.6% of short pairs against a ~5% baseline, a 5x enrichment --
 and the remainder is the model producing compressed geometry where it is guessing.

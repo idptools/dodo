@@ -1,9 +1,15 @@
-"""The self-avoiding walk engine: cone-constrained growth with a closure funnel.
+"""The self-avoiding walk engine: cone-constrained growth, guided onto its far anchor.
 
 This is DODO's dependency-free conformation engine. It grows a CA trace one residue at a
 time from a cone of candidates around the previous two alpha carbons, rejects candidates
 that clash or that would make the region's endpoint unreachable, and picks from what
 survives with a physically weighted random choice.
+
+A region with a fixed anchor at both ends has to *arrive*. It is steered there by the weight
+that leaves it the chain it would have been anyway -- the probability that a free chain
+continuing from each candidate lands on the anchor in the bonds that are left
+(:mod:`dodo.engines.closure`) -- rather than by a schedule; see
+:meth:`SelfAvoidingWalk._grow_steps`.
 
 Failure is loud
 ---------------
@@ -19,7 +25,8 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import TYPE_CHECKING, Final
 
 import numpy as np
@@ -30,15 +37,12 @@ from ..constants import (
     BACKBONE_ANGLE_MEAN,
     BACKBONE_ANGLE_MIN,
     BACKBONE_ANGLE_SD,
-    C_N_PEPTIDE_BOND_LENGTH,
-    CA_C_BOND_LENGTH,
     CA_CA_BOND_LENGTH,
     CA_CLASH_DISTANCE,
     CANDIDATES_PER_ANGLE,
     CLASH_EXCLUDE_WITHIN_RESIDUES,
     MAX_ATTEMPTS_PER_REGION,
     MAX_CANDIDATES_PER_RESIDUE,
-    N_CA_BOND_LENGTH,
     WALK_BATCH_SIZE,
     backbone_angle_grid,
 )
@@ -52,7 +56,7 @@ from ..geometry.metrics import end_to_end, validate_ca_trace
 from ..geometry.sampling import cone_candidates_batch, random_unit_vectors
 from ..geometry.transforms import align_frame
 from ..geometry.transforms import apply as apply_rotation
-from ..validate.impossible import IMPOSSIBLE_SEPARATION
+from . import closure
 from .base import IDRRequest, IDRResult
 
 __all__ = [
@@ -68,16 +72,28 @@ __all__ = [
 #: Identifier recorded in :attr:`dodo.engines.base.IDRResult.engine`.
 ENGINE_NAME: Final[str] = "self_avoiding_walk"
 
+#: Query points at or above which the obstacle KD-tree is searched with every core.
+#:
+#: MEASURED 2026-12-21 on an 18-core machine, against the obstacle sets of p300 (18,457 atoms)
+#: and 6kn7 (61,511), with the points laid out as this engine lays them out -- 355 candidates
+#: on a bond-length sphere around each live conformer. Parallel time over serial time:
+#:
+#:     live conformers   points    p300    6kn7
+#:            1             355    4.18    5.11    <- every call the pipeline makes
+#:            3           1,065    1.62    1.50
+#:            5           1,775    0.87    0.81
+#:            6           2,130    0.80    0.78    <- the first size that crosses this
+#:           10           3,550    0.51    0.68
+#:           50          17,750    0.15    0.15
+#:
+#: So the threshold sits just past break-even (between 3 and 5 conformers) and on the side
+#: where being wrong costs a few hundred microseconds rather than a fourfold slowdown: thread
+#: start-up is a fixed ~0.5 ms, which is what makes a one-conformer query four to five times
+#: slower in parallel. The result is the same either way; only the wall time differs.
 _PARALLEL_QUERY_MINIMUM: Final[int] = 2000
 
 #: Clearance around a candidate cloud's centre below which the cloud cannot clash, in A.
 _CANDIDATE_CLEAR_DISTANCE: Final[float] = CA_CA_BOND_LENGTH + CA_CLASH_DISTANCE
-
-#: Maximum separation between a generated boundary CA and the fixed atom across its peptide seam.
-#: These are triangle-inequality limits, not tolerances: beyond them no atom can simultaneously
-#: satisfy both covalent bond lengths, regardless of peptide-plane orientation.
-_N_SEAM_CA_REACH: Final[float] = C_N_PEPTIDE_BOND_LENGTH + N_CA_BOND_LENGTH
-_C_SEAM_CA_REACH: Final[float] = CA_C_BOND_LENGTH + C_N_PEPTIDE_BOND_LENGTH
 
 
 class UnconstrainedJunctionWarning(UserWarning):
@@ -101,88 +117,22 @@ class UnconstrainedJunctionWarning(UserWarning):
 #: It is applied as a pure fraction, with no absolute floor.
 END_TO_END_TOLERANCE_FRACTION: Final[float] = 0.10
 
-#: Width of the closure steering weight in the safe direction, as a multiple of
-#: ``CA_CA_BOND_LENGTH * sqrt(bonds left)``.
+#: How many times the last residues of a closure are drawn before the conformer is given up
+#: for the round; see :meth:`SelfAvoidingWalk._grow_batch`.
 #:
-#: CHOICE, and MEASURED to be inert -- the value does not matter, only that it is not tiny.
-#: Swept over an interior bridge at extensions 0.60 and 0.88, output is bit-identical from
-#: **0.05 to 1e6**: success 1.000, mean pairwise RMSD 14.6163 A and achieved/requested 0.9855 at
-#: every value in that range. It only begins to bind below about 0.05, 15x under this default.
-#:
-#: That is the term working as intended rather than a defect. It is the width in the *safe*
-#: direction, and it is applied as a Gaussian over the span between the schedule and the corridor
-#: floor -- a span far narrower than ``0.75 * 3.81 * sqrt(k)`` (20 A at k = 50), so the weight is
-#: flat across every candidate and expresses no preference, which is exactly the "essentially
-#: unbiased" behaviour described below. Do not spend time tuning it; if you need the closure to
-#: behave differently, :data:`SCHEDULE_MARGIN_FRACTION` is the lever that does something.
-#:
-#: Applies to a *closure*, where the far anchor is a fixed point and the schedule is
-#: seeded from the real anchor separation. The scaling is the point rather than the constant:
-#: the span of a ``k``-bond subchain fluctuates as ``sqrt(k)``, so a width proportional to
-#: ``sqrt(k)`` leaves the walk essentially unbiased while it has plenty of chain left --
-#: which is what makes the output a coil rather than a funnel-shaped artifact -- and tightens
-#: automatically into real steering as the remaining chain runs out.
-#:
-#: It does *not* apply to a free or terminal region, where the far endpoint is a target
-#: distance rather than a fixed point. Steering that with a ``sqrt(k)`` width is what made
-#: the achieved end-to-end distance settle onto the corridor floor at 0.95 of the target for
-#: every mode and length; see :data:`TARGET_STEERING_WIDTH`.
-STEERING_SIGMA_FACTOR: Final[float] = 0.75
-
-#: Fraction of the remaining headroom used as the closure steering width in the
-#: unrecoverable direction. CHOICE, and MEASURED to be nearly inert. Small enough that the walk
-#: tracks its schedule with margin to spare rather than grinding along the reachability ceiling,
-#: where the discrete candidate set runs out of legal moves; large enough that the walk is not
-#: pinned to a curve.
-#:
-#: Swept 0.10 to 1.00 over six interior bridges (extensions 0.30-0.90, n = 20-120, four seeds):
-#: success stays 1.000 throughout, mean pairwise RMSD moves only 15.68-16.78 A and
-#: achieved/requested 0.9850-0.9905, with no monotone trend -- a 10x change in the constant is
-#: worth less than the seed-to-seed scatter. It is partly floored out by construction: the width
-#: is ``max(fraction * gap, 0.5 * CA_CA_BOND_LENGTH)``, so wherever the gap is small the floor,
-#: not this fraction, sets the width.
-HEADROOM_STEERING_FRACTION: Final[float] = 0.35
-
-#: Fraction of the headroom between the closure schedule and the hard reachability bound
-#: that the walk is actually allowed to use.
-#:
-#: CHOICE, and the difference between a funnel that works and one that does not. The
-#: reachability bound from :func:`max_reach` is a cliff: a walk sitting exactly on it has
-#: no legal move, because closing the remaining distance requires the perfect zig-zag and
-#: the candidate set is discrete. A diffusive walk offered the whole headroom will reach
-#: that cliff -- measured, a taut bridge (extension fraction 0.78) lagged to the bound by
-#: residue 18 of 50 and dead-ended at residue 20, every seed.
-#:
-#: Restricting it to half the headroom turns the boundary from absorbing into restoring:
-#: from the policy boundary the most inward step available advances by ``b * sin(theta /
-#: 2)``, which for the top of the angle window is 3.75 A, while the boundary itself
-#: recedes by only ``extension_fraction * 3.75`` A. The walk is therefore pushed back
-#: toward its schedule instead of being stuck against a wall. Measured over a 50-residue
-#: bridge at ten seeds each, this takes extension fractions of 0.05 through 0.97 from
-#: "0.78 and above never builds" to "every fraction builds, almost always on the first
-#: attempt".
-#: SWEPT 2026-08-18, and this is the one closure constant that does anything. Over an interior
-#: bridge at extensions 0.80-0.97 (six conformers, five seeds), success rate by value:
-#:
-#:     margin   x0.80  x0.88  x0.94  x0.96  x0.97
-#:     0.25     1.00   1.00   1.00   1.00   1.00
-#:     0.50     1.00   1.00   1.00   1.00   1.00
-#:     0.75     1.00   1.00   1.00   1.00   1.00
-#:     0.90     1.00   1.00   1.00   1.00   0.00
-#:     1.00     0.00   0.00   0.00   0.00   0.00
-#:
-#: So the cliff is real and closer than the note above implies: **1.0 fails at every extension
-#: from about 0.70 upward**, not merely at 0.78, and 0.90 is already inside the failure region at
-#: 0.97. The usable band is roughly 0.25-0.75 and 0.5 sits in the middle of it.
-#:
-#: Raising it to 0.75 was considered and REJECTED. On the synthetic bridge it looks like a free
-#: win -- diversity up 29-31% (mean pairwise RMSD 14.3 vs 10.9 A at extension 0.80) at unchanged
-#: success -- but that does not survive contact with real structures, where closure competes with
-#: folded-domain obstacles and most residues sit in terminal regions whose diversity comes from
-#: target sampling instead. Measured on dnmt3a/arf19/p300 at five models: zero failures either
-#: way, clashes 4/1/7 against 3/0/8, diversity 104/143/136 A against 110/145/126 -- mixed in both
-#: directions and inside single-seed noise. No reason to move a stabilized constant for that.
-SCHEDULE_MARGIN_FRACTION: Final[float] = 0.5
+#: A tail is redrawn only when its approach to the far junction is *rejected*, which is a coin
+#: toss with known odds, never when it dead-ends. CHOICE between two costs, both MEASURED
+#: against the reference ensembles (loops of 12 to 40 residues at 0.2 to 0.9 of their reach,
+#: 8000 conformers each). One draw is the exact sampler, but it throws a whole chain away for
+#: every rejected junction -- half of them or more: 1.2 to 1.5 attempt rounds per region on
+#: stretched loops, where the schedule this replaced needed 1.0 to 1.1. Many draws never waste
+#: a chain, but stop weighting the residues before the tail by how acceptable a junction they
+#: lead to: at 25 draws the mean position of a residue of a 40-residue loop at 0.7 of its
+#: reach was 0.69 A from the reference, against 0.53 A at 3 draws and 0.24 A at one (the
+#: schedule: 12.1 A). Eight keeps the rounds at or below the schedule's on every loop tried
+#: (4 to 300 residues, 0.1 to 0.9 of reach, with and without obstacles) for a few tenths of
+#: an Angstrom.
+_TAIL_TRIES: Final[int] = 8
 
 #: FLOOR on the steering width for a free or terminal region, in A. The width itself is
 #: computed per conformer by :func:`_target_steering_width`; this is only its lower bound.
@@ -309,9 +259,9 @@ MAX_TARGET_EXTENSION_FRACTION: Final[float] = 0.98
 #:     arf19 1042-1086 (45 res)      0.361   0.113    terminal
 #:     every closure region          unchanged to 4 dp
 #:
-#: Closure regions are untouched by construction -- they steer toward a fixed anchor with
-#: :func:`_natural_fluctuation`, which is tens of Angstroms wide and never had the defect. That
-#: they come out bit-identical is the control on this change.
+#: Closure regions are untouched by construction -- they steer toward a fixed anchor, not
+#: toward a distance from residue 0, and never had the defect. That they came out
+#: bit-identical was the control on this change.
 #:
 #: **Why it scales with slack rather than being another constant.** The width is how much radial
 #: freedom the walk is allowed, and how much it *can* be allowed is set by how much the target
@@ -319,8 +269,8 @@ MAX_TARGET_EXTENSION_FRACTION: Final[float] = 0.98
 #: maximally and genuinely has no freedom to give, while a compact target has most of a bond
 #: length spare per step. Swept over six seeds on the realistic length/extension curve, a flat
 #: width fails at one end or the other -- 2.0 A flat misses by 17 A at 0.9 of reach, and the
-#: ``sqrt(remaining)`` form the closure funnel uses collapses outright there (3 of 24 conformers
-#: built). Scaling by the slack holds accuracy at both ends.
+#: ``sqrt(remaining)`` form collapses outright there (3 of 24 conformers built). Scaling by the
+#: slack holds accuracy at both ends.
 #:
 #: Swept 0.4 / 0.6 / 0.8 (and 0.8 capped) at 180 conformers per cell. 0.6 is the knee: 0.4 leaves
 #: the planar order at 0.12-0.13 on long regions, against 0.047-0.055 at 0.6 and a
@@ -399,6 +349,16 @@ STEERING_SLACK_FRACTION: Final[float] = 0.6
 #: contract is enforced, not merely aimed at; this cap is about how often the 5% *reporting*
 #: threshold fires, not about correctness.
 STEERING_WIDTH_TARGET_CAP: Final[float] = 0.02
+
+#: Fraction of the requested end-to-end distance within which the mean of the per-conformer
+#: targets counts as restored after clipping; see :func:`_targets_to_hold_to`.
+#:
+#: DERIVED from :func:`sample_end_to_end_targets`, which stops redistributing once the mean is
+#: within 1e-12 of the request. Anything under this is that loop's own rounding, not a clip it
+#: failed to undo; MEASURED over 113,400 draws -- 3 to 200 residues, requests across the whole
+#: steerable range including both ends, 1 to 100 conformers -- the worst restored mean was
+#: 7.7e-16 of the request off.
+_MEAN_RESTORED_TOLERANCE: Final[float] = 1e-9
 
 #: Greatest distance one bond can add along a fixed direction, in Angstroms. DERIVED: the
 #: axial advance of the all-trans zig-zag at :data:`~dodo.constants.BACKBONE_ANGLE_MAX`, the
@@ -480,31 +440,49 @@ def min_reach(n_bonds: int, bond_length: float = CA_CA_BOND_LENGTH) -> float:
 
     Notes
     -----
-    Exact for the two cases that geometry pins, and the steric floor beyond them.
+    Two things hold the ends of a chain apart, and the answer is whichever is larger.
 
-    ``k = 1`` is one bond, so the separation is the bond length. ``k = 2`` is fixed by the
-    pseudo-angle at the intervening residue: ``2 * b * sin(theta / 2)``, minimized at
-    :data:`~dodo.constants.BACKBONE_ANGLE_MIN`.
+    **The pseudo-angle window.** No angle may go below
+    :data:`~dodo.constants.BACKBONE_ANGLE_MIN`, so short chains cannot fold back on themselves:
 
-    For ``k >= 3`` the two atoms are more than
-    :data:`~dodo.constants.CLASH_EXCLUDE_WITHIN_RESIDUES` apart along the chain, so they are
-    a *non-bonded* pair and cannot approach closer than
-    :data:`~dodo.constants.CA_CLASH_DISTANCE`. That is the bound returned. It is not a
-    refinement of the old one, it replaces a wrong one: the previous version propagated the
-    two-bond minimum backwards, ``two_bond_minimum - (k - 2) * b``, and hit exactly 0.0 by
-    ``k = 4``. Zero is the claim that two distinct residues can occupy the same point, and
-    it made every low-side feasibility check in this module dead code -- a 10-residue region
-    asked for an end-to-end distance of 0.5 A built happily at 4 A, and two anchors at
-    separation 0.0 A were not diagnosed at all.
+    =========  =============================================  ====================
+    bonds      closest approach the window alone allows       at the default bond
+    =========  =============================================  ====================
+    1          ``b``                                          3.810 A
+    2          ``2 b sin(theta_min / 2)``                     5.435 A
+    3          ``b (1 - 2 cos(theta_min))``                   3.943 A
+    4          no closed form; found by search                0.190 A
+    5 or more  a ring closes                                  0
+    =========  =============================================  ====================
 
-    Still deliberately permissive: a chain of ``k`` bonds folding back to
-    :data:`~dodo.constants.CA_CLASH_DISTANCE` also has to fit its intervening residues
-    somewhere, so the true minimum for large ``k`` is above this. Over-rejecting is the more
-    dangerous error, since it turns a buildable region into a reported failure, so the bound
-    stays at the one thing that is certain.
+    Three bonds are closest when planar with both angles at the minimum and the dihedral zero,
+    which puts the ends ``b - 2 b cos(theta_min)`` apart; because the minimum is past a right
+    angle, that is *more* than one bond. Four bonds at 91 degrees fall 0.19 A short of closing
+    a square, and five close a pentagon (108 degrees a corner) outright.
 
-    Note that ``bond_length`` therefore has no effect for ``k >= 3``: the steric floor is a
-    property of two carbon atoms, not of the chain connecting them.
+    **The steric floor.** Ends three or more bonds apart are a non-bonded pair -- further apart
+    along the chain than :data:`~dodo.constants.CLASH_EXCLUDE_WITHIN_RESIDUES` -- and may not
+    come within :data:`~dodo.constants.CA_CLASH_DISTANCE`. From four bonds on, that is the whole
+    answer.
+
+    So: one bond is the bond, two are pinned by their angle, three by their two angles (3.943
+    A, not the steric 3.20 A this function used to return for them), and four or more by the
+    clash distance. MEASURED by a search that shares nothing with this module -- a dense grid
+    for three bonds (57 million conformations), random restarts polished by a constrained
+    optimiser for one to eight -- the smallest span found under the angle window and the clash
+    rule together was 3.810, 5.435, 3.943, 3.200, 3.200, 3.200, 3.200 and 3.200 A, and the
+    largest agreed with :func:`max_reach` to four decimals at every length.
+
+    What the wrong three-bond value cost, also MEASURED: a four-residue tail asked for 3.2 A
+    was accepted and then built 0 times in 20, and 5 in 20 at 3.6 A, because no conformer
+    exists there to find.
+
+    This is the geometric bound, exact in the continuum. The walk draws whole-degree angles
+    and a handful of dihedrals per step, so it may not land *on* the bound; within its
+    tolerance of a target a little above it, it does.
+
+    For four bonds and more ``bond_length`` has no effect: the steric floor is a property of
+    two carbon atoms, not of the chain connecting them.
     """
     if n_bonds < 0:
         raise ValueError(f"n_bonds must be non-negative, got {n_bonds}.")
@@ -512,10 +490,62 @@ def min_reach(n_bonds: int, bond_length: float = CA_CA_BOND_LENGTH) -> float:
         return 0.0
     if n_bonds == 1:
         return float(bond_length)
-    two_bond_minimum = 2.0 * bond_length * math.sin(math.radians(BACKBONE_ANGLE_MIN) / 2.0)
+    tightest = math.radians(BACKBONE_ANGLE_MIN)
     if n_bonds == 2:
-        return float(two_bond_minimum)
-    return float(CA_CLASH_DISTANCE)
+        return float(2.0 * bond_length * math.sin(tightest / 2.0))
+    # What the angle window alone allows: see the table. Four bonds' 0.19 A and the zero
+    # beyond are both under any clash distance, so only three bonds' value can decide.
+    by_angles = bond_length * max(0.0, 1.0 - 2.0 * math.cos(tightest)) if n_bonds == 3 else 0.0
+    return float(max(CA_CLASH_DISTANCE, by_angles))
+
+
+def _why_no_closer(n_bonds: int) -> str:
+    """Say what stops the two ends of an ``n_bonds`` chain coming closer than :func:`min_reach`.
+
+    Parameters
+    ----------
+    n_bonds
+        CA-CA bonds between the two ends, at least 1.
+
+    Returns
+    -------
+    str
+        One sentence, for an error message, naming the limit and the reason for it.
+
+    Notes
+    -----
+    Three cases because :func:`min_reach` has three, and each has a different cause. The
+    message used to give the third for all of them -- "the first and last CA are more than 2
+    residues apart, so they cannot approach closer than 3.81 A without overlapping" for a
+    2-residue region, whose ends are one residue apart and bonded, and the same sentence with
+    5.43 A for a 3-residue region, whose ends are two apart and held off by an angle, not by
+    their size.
+    """
+    floor = min_reach(n_bonds)
+    if n_bonds == 1:
+        return (
+            f"its two CAs are bonded to each other, so they are {floor:.2f} A apart in every "
+            f"conformation."
+        )
+    if n_bonds == 2:
+        return (
+            f"its first and last CA are both bonded to the one between them, and the "
+            f"CA-CA-CA pseudo-angle there cannot go below {BACKBONE_ANGLE_MIN:.0f} degrees, so "
+            f"they cannot come closer than {floor:.2f} A."
+        )
+    if floor > CA_CLASH_DISTANCE:
+        # Three bonds: the two pseudo-angles between them decide, not the clash distance.
+        return (
+            f"its first and last CA are {n_bonds} bonds apart, and with neither CA-CA-CA "
+            f"pseudo-angle between them able to go below {BACKBONE_ANGLE_MIN:.0f} degrees those "
+            f"bonds cannot fold their ends closer than {floor:.2f} A."
+        )
+    return (
+        f"its first and last CA are {n_bonds} residues apart along the chain, which is more "
+        f"than the {CLASH_EXCLUDE_WITHIN_RESIDUES} within which two alpha carbons may sit "
+        f"closer than the clash distance, so they cannot approach closer than {floor:.2f} A "
+        f"without overlapping."
+    )
 
 
 def reachability_tail(n_bonds: int, bond_length: float = CA_CA_BOND_LENGTH) -> np.ndarray:
@@ -590,51 +620,6 @@ def reachable_envelope(
     return max_reach(n_residues)
 
 
-def _sphere_circle_has_clear_point(
-    centre_a: np.ndarray,
-    radius_a: float,
-    centre_b: np.ndarray,
-    radius_b: float,
-    obstacle: np.ndarray,
-    clearance: float,
-) -> np.ndarray:
-    """Whether each two-sphere intersection circle contains a point clear of one obstacle.
-
-    ``centre_a`` may carry arbitrary leading dimensions. The farthest point on an intersection
-    circle from ``obstacle`` is analytic: split the obstacle offset into the circle-axis and
-    circle-plane components, then take the radial point on the opposite side. This filters a
-    whole boundary candidate cloud without sampling another axis or adding a Python loop.
-    """
-    a = np.asarray(centre_a, dtype=np.float64)
-    b = np.asarray(centre_b, dtype=np.float64)
-    delta_centres = b - a
-    separation = np.linalg.norm(delta_centres, axis=-1)
-    valid = (
-        (separation > 1e-9)
-        & (separation <= radius_a + radius_b)
-        & (separation >= abs(radius_a - radius_b))
-    )
-    safe_separation = np.where(valid, separation, 1.0)
-    axis = delta_centres / safe_separation[..., None]
-    along = (radius_a**2 - radius_b**2 + separation**2) / (2.0 * safe_separation)
-    height_squared = radius_a**2 - along**2
-    valid &= height_squared >= 0.0
-    circle_centre = a + along[..., None] * axis
-    offset = np.asarray(obstacle, dtype=np.float64) - circle_centre
-    axial = np.sum(offset * axis, axis=-1)
-    radial_squared = np.maximum(np.sum(offset * offset, axis=-1) - axial**2, 0.0)
-    farthest_squared = axial**2 + (
-        np.sqrt(radial_squared) + np.sqrt(np.maximum(height_squared, 0.0))
-    ) ** 2
-    result: np.ndarray = valid & (farthest_squared >= clearance**2)
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Per-step goal and whole-region plan
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True, slots=True)
 class _Goal:
     """A corridor and a preferred value for one step's distance to a reference point.
@@ -644,36 +629,28 @@ class _Goal:
     among the survivors.
 
     Every field is a column, ``(rows, 1)``, so that it broadcasts against the
-    ``(n_live, n_candidates)`` distance array. ``rows`` is 1 when the whole batch shares a
-    goal -- closure mode, where the anchors dictate the schedule -- and ``n_live`` when each
-    conformer is steered to its own end-to-end target, which is what makes a batch an
-    ensemble rather than a set of copies.
+    ``(n_live, n_candidates)`` distance array, with one row per live conformer: each is
+    steered to its own end-to-end target, which is what makes a batch an ensemble rather
+    than a set of copies.
 
-    In closure mode the two widths are deliberately different, and the asymmetry is the
-    single most important thing about that funnel. Falling *behind* the schedule is cheap:
-    the chain still has slack and can catch up. Running *ahead* of it is not recoverable,
-    because a chain can close the distance to its target by at most one bond length per
-    residue while the reachability ceiling drops by nearly a whole bond length per residue
-    too -- so a walk that drifts up against the ceiling has no legal move left and dies
-    several residues later. With a symmetric width, a taut bridge (extension fraction 0.8
-    and up) dead-ends around two thirds of the way through essentially every time.
+    Only a free or terminal region has a goal. A region closing onto a fixed anchor is
+    guided by the propagator instead (:func:`_closure_guidance`), which needs no corridor
+    and no width.
 
-    For a free or terminal region the widths are deliberately *equal*, and that is a fix
-    rather than a simplification. A one-sided width plus a hard low wall meant the walk
-    lagged its schedule all the way along and was dragged to the endpoint by the wall,
-    landing on it: measured mean(Re)/target was 0.957-0.965 across every expansion mode and
-    length, with all 60 conformers of a 200-residue region inside 1.9 A of ``lo``. A
-    symmetric width around an unbiased schedule lets the achieved distance scatter about the
-    target instead of pressing against one side of it.
+    The width is the same on both sides of the schedule, and that is a fix rather than a
+    simplification. A one-sided width plus a hard low wall meant the walk lagged its
+    schedule all the way along and was dragged to the endpoint by the wall, landing on it:
+    measured mean(Re)/target was 0.957-0.965 across every expansion mode and length, with
+    all 60 conformers of a 200-residue region inside 1.9 A of ``lo``. A symmetric width
+    around an unbiased schedule lets the achieved distance scatter about the target instead
+    of pressing against one side of it.
     """
 
     lo: np.ndarray
     hi: np.ndarray
     want: np.ndarray
-    #: Width applied to candidates closer to the endpoint than the schedule wants.
-    sigma_down: np.ndarray
-    #: Width applied to candidates further away than the schedule wants.
-    sigma_up: np.ndarray
+    #: Width of the preference about ``want``, in Angstroms.
+    sigma: np.ndarray
 
     def log_weight(self, distance: np.ndarray) -> np.ndarray:
         """Log relative preference for candidates at the given distances from the reference.
@@ -687,8 +664,7 @@ class _Goal:
         Working in logs and shifting each row by its own maximum keeps the relative
         preferences intact at any distance.
         """
-        width = np.where(distance > self.want, self.sigma_up, self.sigma_down)
-        scaled = (distance - self.want) / width
+        scaled = (distance - self.want) / self.sigma
         log_weight: np.ndarray = -0.5 * scaled * scaled
         return log_weight
 
@@ -756,6 +732,11 @@ def sample_end_to_end_targets(
     move. Where the request sits hard against the geometric ceiling this cannot fully
     converge, and the ensemble is then legitimately narrow: an ensemble with mean 0.96 of
     full extension and a 42% spread does not exist.
+
+    When ``target`` itself lies outside ``[low, high]`` the mean cannot be restored at all:
+    every sample ends on the nearer bound and the returned mean is that bound, not ``target``.
+    These are then steering targets only. What each conformer is *held to* has to account for
+    the part of the request the clip removed, and :func:`_targets_to_hold_to` does that.
     """
     if not math.isfinite(low) or not math.isfinite(high) or low > high:
         raise EngineError(
@@ -777,7 +758,13 @@ def sample_end_to_end_targets(
         shortfall = (target - float(clipped.mean())) * n_conformations
         if abs(shortfall) <= 1e-12 * max(target, 1.0) * n_conformations:
             break
-        movable = (clipped > low) & (clipped < high) if shortfall < 0.0 else clipped < high
+        # Too high a mean is brought down by everything above the floor, too low a mean is
+        # brought up by everything below the ceiling. A sample sitting ON the far bound is as
+        # free to move back as any other: leaving those out, as the first version of this line
+        # did when lowering, stranded the mean whenever the only samples above the floor were
+        # at the ceiling -- MEASURED on 3-residue regions, whose whole feasible range is under
+        # 2 A wide, up to 22% off the request.
+        movable = clipped > low if shortfall < 0.0 else clipped < high
         if not np.any(movable):
             break
         share = clipped[movable] / float(clipped[movable].sum())
@@ -802,30 +789,31 @@ class _WalkPlan:
     reverse: bool
     target: float
     tolerance: float
-    #: Fraction of the available geometric reach the chain must span. Seeded from the real
-    #: anchor separation in closure mode and from the target end-to-end otherwise.
-    extension_fraction: float
     #: Fixed CA one residue beyond ``start_anchor``, away from the region, or ``None``.
     #: Present only to constrain and measure the pseudo-angle centred on that anchor.
     start_outer: np.ndarray | None = None
     #: Fixed CA one residue beyond ``end_anchor``, away from the region, or ``None``.
     end_outer: np.ndarray | None = None
-    #: Fixed backbone atom across the peptide seam at the growth start, when available.
-    start_seam_xyz: np.ndarray | None = None
-    #: Maximum boundary-CA distance to :attr:`start_seam_xyz`.
-    start_seam_reach: float | None = None
-    #: Fixed backbone atom across the peptide seam at the closure end, when available.
-    end_seam_xyz: np.ndarray | None = None
-    #: Maximum boundary-CA distance to :attr:`end_seam_xyz`.
-    end_seam_reach: float | None = None
-    #: Fixed carbonyl oxygen to clear when closing an N-terminal seam at the growth start.
-    start_seam_avoid_xyz: np.ndarray | None = None
+    #: Bonds between the origin of the steered end-to-end distance and residue 0: 0 when the
+    #: distance is measured from residue 0 itself, 1 when it is measured from the start anchor
+    #: (:attr:`dodo.engines.base.IDRRequest.end_to_end_from_anchor`).
+    origin_bonds: int = 0
+    #: ``(axis, low, high)`` at the growth start: the unit vector from the start anchor to the
+    #: atom bonded to it, and the window in degrees for the angle between that and the bond to
+    #: the first grown residue. ``None`` when the request gave no such atom.
+    start_cone: tuple[np.ndarray, float, float] | None = None
+    #: The same at the far anchor, for the bond to the last residue. Closure mode only.
+    end_cone: tuple[np.ndarray, float, float] | None = None
     #: Per-conformer end-to-end target in Angstroms, ``(n_conformations,)``. All equal to
     #: ``target`` in closure mode, where the anchors dictate the span; drawn from
     #: :func:`sample_end_to_end_targets` otherwise, so that a batch is an ensemble.
     targets: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    #: Per-conformer end-to-end distance the finished conformer is audited against,
+    #: ``(n_conformations,)``. The same array as :attr:`targets` unless the feasible range
+    #: forced those away from what was requested; see :func:`_targets_to_hold_to`.
+    held_to: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
     #: Fractional tolerance on the achieved end-to-end distance, applied per conformer to
-    #: that conformer's own target.
+    #: what that conformer is held to.
     tolerance_fraction: float = END_TO_END_TOLERANCE_FRACTION
     #: The end-to-end distance the *region* was asked for, before any per-conformer spreading.
     #: Equals :attr:`target` unless the caller did the spreading itself; see
@@ -913,33 +901,41 @@ class _WalkPlan:
                 reverse=False,
                 target=request.target_end_to_end,
                 tolerance=tolerance,
-                extension_fraction=separation / ceiling,
                 start_outer=request.n_anchor_prev_xyz,
                 end_outer=request.c_anchor_next_xyz,
-                start_seam_xyz=request.n_anchor_c_xyz,
-                start_seam_reach=(
-                    _N_SEAM_CA_REACH if request.n_anchor_c_xyz is not None else None
+                start_cone=_cone(
+                    request.n_anchor_xyz,
+                    request.n_anchor_bonded_xyz,
+                    request.n_anchor_bonded_window,
                 ),
-                start_seam_avoid_xyz=request.n_anchor_o_xyz,
-                end_seam_xyz=request.c_anchor_n_xyz,
-                end_seam_reach=(
-                    _C_SEAM_CA_REACH if request.c_anchor_n_xyz is not None else None
+                end_cone=_cone(
+                    request.c_anchor_xyz,
+                    request.c_anchor_bonded_xyz,
+                    request.c_anchor_bonded_window,
                 ),
                 # The anchors dictate the span, so there is no ensemble of targets to draw:
                 # the variety between conformers comes from the walk between the anchors.
                 targets=np.full(request.n_conformations, request.target_end_to_end),
+                held_to=np.full(request.n_conformations, request.target_end_to_end),
                 tolerance_fraction=tolerance_fraction,
                 mean_target=mean_target,
             )
 
         # No closure: the achieved end-to-end distance is between the first and last
-        # generated residue, which is n - 1 bonds apart.
-        span_bonds = n - 1
-        fraction = 0.0
+        # generated residue, which is n - 1 bonds apart -- or, when the caller measures from
+        # the anchor, between the anchor and the last, which is n. A one-residue region is
+        # steered to nothing either way: its one free distance is a bond length.
+        origin_bonds = 1 if request.end_to_end_from_anchor else 0
+        span_bonds = n - 1 + origin_bonds
         targets = np.full(request.n_conformations, request.target_end_to_end)
-        if span_bonds >= 1:
+        held_to = targets
+        if n >= 2:
             ceiling = max_reach(span_bonds)
             floor = min_reach(span_bonds)
+            # A target is refused only when nothing this chain can do comes within tolerance
+            # of it. One just outside the reachable range is admitted, because the nearest
+            # reachable distance satisfies it -- which obliges the audit to measure against
+            # the target itself; see _targets_to_hold_to.
             if request.target_end_to_end > ceiling + tolerance:
                 raise UnsatisfiableTargetError(
                     f"A {n}-residue region cannot reach the requested end-to-end distance.",
@@ -948,14 +944,10 @@ class _WalkPlan:
                 )
             if request.target_end_to_end < floor - tolerance:
                 raise UnsatisfiableTargetError(
-                    f"A {n}-residue region cannot be that compact: with {span_bonds} bond(s) "
-                    f"the first and last CA are more than "
-                    f"{CLASH_EXCLUDE_WITHIN_RESIDUES} residues apart, so they cannot "
-                    f"approach closer than {floor:.2f} A without overlapping.",
+                    f"A {n}-residue region cannot be that compact: {_why_no_closer(span_bonds)}",
                     target=request.target_end_to_end,
                     achievable=floor,
                 )
-            fraction = min(1.0, request.target_end_to_end / ceiling)
             targets = sample_end_to_end_targets(
                 request.target_end_to_end,
                 request.n_conformations,
@@ -963,21 +955,13 @@ class _WalkPlan:
                 low=floor,
                 high=max(floor, MAX_TARGET_EXTENSION_FRACTION * ceiling),
             )
+            held_to = _targets_to_hold_to(targets, request.target_end_to_end)
 
         reverse = request.n_anchor_xyz is None and request.c_anchor_xyz is not None
         start = request.c_anchor_xyz if reverse else request.n_anchor_xyz
         # Growth runs outward from whichever anchor exists, so for an N-terminal tail the
         # "outer" residue of the growth start is the one C-terminal to the C-anchor.
         start_outer = request.c_anchor_next_xyz if reverse else request.n_anchor_prev_xyz
-        start_seam = request.c_anchor_n_xyz if reverse else request.n_anchor_c_xyz
-        start_seam_avoid = None if reverse else request.n_anchor_o_xyz
-        start_seam_reach = (
-            _C_SEAM_CA_REACH
-            if reverse and start_seam is not None
-            else _N_SEAM_CA_REACH
-            if start_seam is not None
-            else None
-        )
         return cls(
             n_residues=n,
             start_anchor=start,
@@ -985,13 +969,16 @@ class _WalkPlan:
             reverse=reverse,
             target=request.target_end_to_end,
             tolerance=tolerance,
-            extension_fraction=fraction,
             start_outer=start_outer,
             end_outer=None,
-            start_seam_xyz=start_seam,
-            start_seam_reach=start_seam_reach,
-            start_seam_avoid_xyz=start_seam_avoid,
+            origin_bonds=origin_bonds,
+            start_cone=(
+                _cone(start, request.c_anchor_bonded_xyz, request.c_anchor_bonded_window)
+                if reverse
+                else _cone(start, request.n_anchor_bonded_xyz, request.n_anchor_bonded_window)
+            ),
             targets=targets,
+            held_to=held_to,
             tolerance_fraction=tolerance_fraction,
             mean_target=mean_target,
         )
@@ -1014,7 +1001,7 @@ class _WalkPlan:
             Index of the residue about to be placed, in growth order.
         targets
             End-to-end target for each live conformer, ``(n_live,)``, or ``None`` to use the
-            request's single value. Ignored in closure mode, where the anchors decide.
+            request's single value.
         current
             Distance of the *previously* placed residue from residue 0, ``(n_live,)``, or
             ``None``. Supplying it makes the schedule self-correcting; see the notes.
@@ -1022,8 +1009,9 @@ class _WalkPlan:
         Returns
         -------
         _Goal or None
-            ``None`` when the step is unconstrained -- the very first residue of a free or
-            terminal region, which can go anywhere.
+            ``None`` when the step has no distance goal: the very first residue of a free or
+            terminal region, which can go anywhere, and every residue of a region that closes
+            onto a fixed anchor, which is guided by :func:`_closure_guidance` instead.
 
         Notes
         -----
@@ -1036,31 +1024,16 @@ class _WalkPlan:
         redistributes the residual over the bonds that remain, so a shortfall is repaid
         instead of compounding, and the final miss is one step's worth rather than the sum.
         """
-        if self.closes:
-            # Bonds still needed to get from this residue to the far anchor: this residue
-            # to the last generated one, plus the final closure bond.
-            remaining = self.n_residues - index
-            ceiling = max_reach(remaining)
-            floor = min_reach(remaining)
-            # Constant extension fraction: the schedule is the same proportion of the
-            # available reach at every step, so the relative margin never shrinks. Seeded
-            # from the real anchor separation, which is regression (b).
-            want = min(max(self.extension_fraction * ceiling, floor), ceiling)
-            return _Goal(
-                lo=_column(floor),
-                hi=_column(want + SCHEDULE_MARGIN_FRACTION * (ceiling - want)),
-                want=_column(want),
-                sigma_down=_column(_natural_fluctuation(remaining)),
-                sigma_up=_column(_headroom_width(ceiling - want)),
-            )
-
-        if index < 1 or self.n_residues < 2:
-            # Distance is measured from residue 0, so residue 0 has no goal, and a
-            # one-residue region has no end-to-end distance to steer toward.
+        # Bonds from the origin of the steered distance to this residue. The origin is residue
+        # 0 unless the request measures from the anchor, which is one bond further back.
+        placed = index + self.origin_bonds
+        if self.closes or placed < 1 or self.n_residues < 2:
+            # The origin itself has no goal, and a one-residue region has no end-to-end
+            # distance to steer toward.
             return None
 
-        span = self.n_residues - 1
-        remaining = span - index
+        span = self.n_residues - 1 + self.origin_bonds
+        remaining = span - placed
         target = _column(self.target if targets is None else targets)
         tolerance = self.tolerance_for(target)
         reach_left = max_reach(remaining)
@@ -1068,8 +1041,8 @@ class _WalkPlan:
         # Hard corridor: the endpoint still has to land ``target`` from residue 0 using
         # ``remaining`` bonds, so a candidate at distance d is usable only while
         # ``|target - d| <= reach_left + tolerance``.
-        band_lo = min_reach(index) - _CORRIDOR_EPSILON
-        band_hi = max_reach(index) + _CORRIDOR_EPSILON
+        band_lo = min_reach(placed) - _CORRIDOR_EPSILON
+        band_hi = max_reach(placed) + _CORRIDOR_EPSILON
         lo = np.clip(target - reach_left - tolerance, band_lo, band_hi)
         hi = np.clip(target + reach_left + tolerance, band_lo, band_hi)
 
@@ -1081,8 +1054,8 @@ class _WalkPlan:
         # early for a slack target, so a compact region is a coil rather than a spoke, and it
         # becomes linear in ``index`` for a taut one, which is the only profile that reaches an
         # extended target at all.
-        axial = target * (index / span)
-        transverse = CA_CA_BOND_LENGTH * math.sqrt(index * remaining / span)
+        axial = target * (placed / span)
+        transverse = CA_CA_BOND_LENGTH * math.sqrt(placed * remaining / span)
         schedule = np.hypot(axial, transverse)
 
         if current is not None:
@@ -1102,9 +1075,7 @@ class _WalkPlan:
             lo=lo,
             hi=hi,
             want=schedule,
-            # Symmetric: see the class docstring.
-            sigma_down=width,
-            sigma_up=width,
+            sigma=width,
         )
 
 
@@ -1191,21 +1162,24 @@ class SelfAvoidingWalk:
             :attr:`~dodo.engines.base.IDRRequest.target_end_to_end` is used only for
             reporting: the anchors are already placed and they win. For a free or terminal
             region it is the *mean* of the batch, not a per-conformer constraint; see
-            :func:`sample_end_to_end_targets`.
+            :func:`sample_end_to_end_targets`. A single conformer is held to it directly:
+            ``success`` means it finished within :attr:`tolerance_fraction` of the distance
+            that was asked for, never of a substitute.
 
             Supply :attr:`~dodo.engines.base.IDRRequest.n_anchor_prev_xyz` and
             :attr:`~dodo.engines.base.IDRRequest.c_anchor_next_xyz` wherever the anchors
             have chain neighbours. Without them the pseudo-angle centred on each anchor can
             neither be steered nor measured, and the result says so through
             :attr:`~dodo.engines.base.IDRResult.unconstrained_junctions` and an
-            :class:`UnconstrainedJunctionWarning`.
+            :class:`UnconstrainedJunctionWarning`. An anchor with no chain neighbour -- the
+            first or last residue a structure has -- has no such angle; the warning is raised
+            for it all the same, because the engine cannot tell the two cases apart.
         obstacles
             ``(n_obstacles, 3)`` coordinates to avoid, or ``None``. Should exclude the
             atoms of the anchor residues themselves; see
-            :class:`~dodo.engines.base.IDRRequest`. These are the only positions the clash
-            threshold is ever relaxed against: the region's own trace, its anchors and its
-            flanking residues are held to :data:`~dodo.constants.CA_CLASH_DISTANCE`
-            unconditionally.
+            :class:`~dodo.engines.base.IDRRequest`. They are held to the same
+            :data:`~dodo.constants.CA_CLASH_DISTANCE` as the region's own trace, its anchors
+            and its flanking residues; nothing is ever relaxed.
         rng
             Seeded generator. Required, positionally or by keyword.
 
@@ -1222,7 +1196,9 @@ class SelfAvoidingWalk:
             starting point.
         UnsatisfiableTargetError
             If the target end-to-end distance is beyond what this many residues can span,
-            or below what they can contract to without two alpha carbons overlapping.
+            or below what they can contract to without two alpha carbons overlapping, by
+            more than :attr:`tolerance_fraction` of itself -- that is, when no distance the
+            region can reach would count as meeting it.
         ExhaustedAttemptsError
             If no conformer -- or, with ``require_all``, not every conformer -- could be
             built within :attr:`max_attempts` rounds.
@@ -1244,12 +1220,22 @@ class SelfAvoidingWalk:
         self._check_start_is_free(plan, tree)
         loose_junctions = request.unconstrained_junctions
         if loose_junctions:
+            # Worded as a statement of what the engine was and was not given, not as "pass X":
+            # this text is printed by the command line too, where there is no X to pass, and
+            # where the usual cause is an anchor with no residue beyond it at all.
+            #
+            # The opening clause, up to "cannot be", is matched verbatim by a warnings filter
+            # in dodo.construct.pipeline, which silences this warning for junctions it already
+            # knows to be loose. Reword it and that filter stops matching.
             warnings.warn(
                 f"The junction pseudo-angle centred on {' and '.join(loose_junctions)} cannot be "
-                f"constrained or measured: the CA of the residue beyond the anchor was not "
-                f"supplied. That angle belongs to the assembled chain, and measured over 480 "
-                f"such junctions 41% of them fell below {BACKBONE_ANGLE_MIN:.0f} degrees. Pass "
-                f"n_anchor_prev_xyz / c_anchor_next_xyz to close it.",
+                f"constrained or measured: the engine was not given the CA of the "
+                f"residue beyond the anchor. Where the chain has such a residue, that angle is "
+                f"part of the assembled chain -- measured over 480 junctions built without it, "
+                f"41% fell below {BACKBONE_ANGLE_MIN:.0f} degrees -- and it is constrained as "
+                f"soon as that CA is supplied to the engine (IDRRequest.n_anchor_prev_xyz / "
+                f"c_anchor_next_xyz). Where the chain has no residue there, no such angle "
+                f"exists.",
                 UnconstrainedJunctionWarning,
                 stacklevel=2,
             )
@@ -1257,29 +1243,33 @@ class SelfAvoidingWalk:
         n_conformations = request.n_conformations
         coords = np.full((n_conformations, plan.n_residues, 3), np.nan, dtype=np.float64)
         success = np.zeros(n_conformations, dtype=bool)
-        relaxed_to: float | None = None
         attempts = 0
         last_failure = "no attempt was made"
 
         pending = np.flatnonzero(~success)
         while pending.size and attempts < self.max_attempts:
             attempts += 1
+            start_is_blocked = False
             for offset in range(0, pending.size, self.batch_size):
                 chunk = pending[offset : offset + self.batch_size]
                 # Each conformer keeps its own end-to-end target across retries. Re-drawing
                 # it would let a conformer that failed a demanding target quietly get an
                 # easier one, which is both irreproducible and a silent miss of the request.
-                built, ok, rungs, reason = self._grow_batch(plan, plan.targets[chunk], tree, rng)
+                built, ok, reason, blocked = self._grow_batch(plan, chunk, tree, rng)
+                start_is_blocked = start_is_blocked or blocked
                 if reason is not None:
                     last_failure = reason
                 if not np.any(ok):
                     continue
                 coords[chunk[ok]] = built[ok]
                 success[chunk[ok]] = True
-                worst = float(np.min(rungs[ok]))
-                if worst < CA_CLASH_DISTANCE:
-                    relaxed_to = worst if relaxed_to is None else min(relaxed_to, worst)
             pending = np.flatnonzero(~success)
+            if start_is_blocked:
+                # Residue 0 had no acceptable position, and nothing that decided so is random:
+                # see _grow_batch. Every remaining round would therefore repeat this one exactly,
+                # so account for them instead of computing them.
+                attempts = self._fast_forward_blocked_rounds(int(pending.size), attempts, rng)
+                break
 
         if not np.any(success):
             raise ExhaustedAttemptsError(
@@ -1289,11 +1279,16 @@ class SelfAvoidingWalk:
                 attempts=attempts,
             )
         if self.require_all and not np.all(success):
+            # No "pass require_all=False": the command line prints this message and has no
+            # such option. What is true for every reader is that nothing was returned and why;
+            # the Python-only way to get the partial batch is named as exactly that.
             raise ExhaustedAttemptsError(
                 f"The {self.name} engine built only {int(np.count_nonzero(success))} of "
                 f"{n_conformations} requested conformer(s) for a {plan.n_residues}-residue "
-                f"region. Last failure: {last_failure}. Pass require_all=False to accept a "
-                f"partial batch, which is reported through IDRResult.success.",
+                f"region. Last failure: {last_failure}. None of them is returned, because the "
+                f"engine is set to deliver every conformer asked for or none. (From Python, an "
+                f"engine constructed with require_all=False returns the ones that were built "
+                f"and flags them in IDRResult.success.)",
                 attempts=attempts,
             )
 
@@ -1302,8 +1297,20 @@ class SelfAvoidingWalk:
             # sequence order; the caller indexes these by residue and must not have to
             # know which end the walk started from.
             coords = coords[:, ::-1, :]
+        # What each conformer was audited against, for the caller to report. Only a region
+        # with a free end and a span is held to a distance; see _validate_conformer.
+        held_to = (
+            plan.held_to
+            if not plan.closes and plan.n_residues >= 2
+            else np.full(n_conformations, np.nan)
+        )
         return IDRResult.from_batch(
-            coords, success, self.name, attempts, relaxed_to, loose_junctions
+            coords,
+            success,
+            self.name,
+            attempts,
+            unconstrained_junctions=loose_junctions,
+            held_to_end_to_end=held_to,
         )
 
     # ------------------------------------------------------------------
@@ -1313,19 +1320,21 @@ class SelfAvoidingWalk:
     def _grow_batch(
         self,
         plan: _WalkPlan,
-        targets: np.ndarray,
+        conformers: np.ndarray,
         obstacle_tree: cKDTree | None,
         rng: np.random.Generator,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str | None]:
-        """Grow one conformer per entry of ``targets``, in lockstep.
+    ) -> tuple[np.ndarray, np.ndarray, str | None, bool]:
+        """Grow one conformer per entry of ``conformers``, in lockstep.
 
         Parameters
         ----------
         plan
             The resolved plan.
-        targets
-            ``(size,)`` end-to-end target for each conformer in this batch. Unused in
-            closure mode, where the anchors set the span.
+        conformers
+            ``(size,)`` indices, into the request's conformers, of the ones in this batch.
+            Each is steered toward its own entry of :attr:`_WalkPlan.targets` and audited
+            against its own entry of :attr:`_WalkPlan.held_to`; neither is used in closure
+            mode, where the anchors set the span.
         obstacle_tree
             Spatial index over the obstacle coordinates, or ``None``.
         rng
@@ -1334,9 +1343,10 @@ class SelfAvoidingWalk:
         Returns
         -------
         tuple
-            ``(coords, ok, rungs, reason)``: ``(size, n_residues, 3)`` coordinates,
-            ``(size,)`` success mask, ``(size,)`` loosest clash threshold each conformer
-            needed, and a description of the first failure seen, or ``None``.
+            ``(coords, ok, reason, start_is_blocked)``: ``(size, n_residues, 3)`` coordinates,
+            ``(size,)`` success mask, a description of the first failure seen, or ``None``, and
+            whether residue 0 was provably unplaceable -- for this batch, every other batch and
+            every later attempt alike; see the notes.
 
         Notes
         -----
@@ -1344,13 +1354,41 @@ class SelfAvoidingWalk:
         clash test for the whole batch -- up to ``size * _candidates_per_step()`` positions -- be a
         single KD-tree query. A conformer that dead-ends drops out of the batch
         immediately and its row stays NaN.
+
+        **The tail of a closure.** The last :data:`dodo.engines.closure.EXACT_BONDS` bonds of a
+        region that closes are grown as a unit, because that is the part the tables describe
+        exactly but for one thing -- which way the chain has to arrive at the far anchor --
+        and the correction for that is a rejection: :meth:`_grow_steps` returns, for each
+        finished tail, the probability with which it should be kept. A rejected tail is
+        redrawn from the same residues before it, up to :data:`_TAIL_TRIES` times.
+
+        A tail that *dead-ends* -- no clear candidate, or no closure -- is not redrawn: the
+        conformer fails the round and is restarted from its first residue like any other.
+        Redrawing it would be the cheaper thing, and was MEASURED to be the wrong one: holding
+        the earlier residues fixed until some tail fits keeps exactly the chains that lead
+        into crowded places. Against the reference ensembles that moved mean residue positions
+        by up to 2.6 A where restarting moves them 1.6 A (12 residues at a fifth of their
+        reach), and with obstacles around the loop it shifted the radius of gyration and the
+        pseudo-angles outside sampling noise; see the review notes for the table.
+
+        **The blocked start.** When the caller supplied the residue beyond the growth anchor,
+        residue 0 is drawn from the junction cone, and nothing about that step is random until
+        the final weighted pick: the candidates are a fixed template rotated onto a fixed axis,
+        and the reach, chain and obstacle filters applied to them depend only on the
+        plan and the obstacle set. They are also the same for every conformer, because nothing
+        per-conformer exists yet -- the corridor at residue 0 is either absent or set by the
+        anchors. So if no candidate survives the filters, none ever will, and retrying is 40
+        rounds of the same arithmetic. MEASURED on real rebuilds, that was 5.8% of wall time in
+        the default mode and 11.4% CA-only. The flag is how :meth:`generate` finds out.
         """
         n = plan.n_residues
+        targets = plan.targets[conformers]
+        held_to = plan.held_to[conformers]
         size = int(targets.size)
         coords = np.full((size, n, 3), np.nan, dtype=np.float64)
         alive = np.ones(size, dtype=bool)
-        rungs = np.full(size, CA_CLASH_DISTANCE, dtype=np.float64)
         reason: str | None = None
+        start_is_blocked = False
 
         first = 0
         if plan.start_anchor is None:
@@ -1359,55 +1397,53 @@ class SelfAvoidingWalk:
             coords[:, 0] = 0.0
             first = 1
 
-        for index in range(first, plan.n_grown):
-            live = np.flatnonzero(alive)
-            if live.size == 0:
-                break
-            candidates, weights, centres = self._candidates_for(plan, coords, live, index, rng)
-            seam_mask = None
-            if index == 0 and plan.start_seam_xyz is not None:
-                if plan.start_seam_reach is None:  # pragma: no cover - plan invariant
-                    raise GeometryError("A seam atom was supplied without its geometric reach.")
-                seam_distance = np.linalg.norm(
-                    candidates - plan.start_seam_xyz[None, None, :], axis=2
-                )
-                seam_mask = seam_distance <= plan.start_seam_reach + 1e-12
-                if plan.start_seam_avoid_xyz is not None:
-                    seam_mask &= _sphere_circle_has_clear_point(
-                        candidates,
-                        N_CA_BOND_LENGTH,
-                        plan.start_seam_xyz,
-                        C_N_PEPTIDE_BOND_LENGTH,
-                        plan.start_seam_avoid_xyz,
-                        IMPOSSIBLE_SEPARATION,
-                    )
-            chosen, ok, rung = self._select(
-                candidates,
-                weights=weights,
-                extra_mask=seam_mask,
-                reference=self._reference_for(plan, coords, live),
-                goal=plan.goal_for(
-                    index, targets[live], self._distance_from_origin(plan, coords, live, index)
-                ),
-                chain_points=self._chain_points(plan, coords, live, index),
-                obstacle_tree=obstacle_tree,
-                candidate_centres=centres,
-                rng=rng,
-            )
-            coords[live[ok], index] = chosen[ok]
-            rungs[live[ok]] = np.minimum(rungs[live[ok]], rung[ok])
-            alive[live[~ok]] = False
-            if not np.all(ok) and reason is None:
-                reason = (
-                    f"no candidate for residue {index} of {n} survived the clash, angle "
-                    f"and reachability filters"
-                )
+        # Everything a closure grows more than EXACT_BONDS from its far anchor is grown once;
+        # the rest is its tail. A region with a free end has no tail and is grown in one go.
+        tail_start = plan.n_grown
+        if plan.closes:
+            tail_start = min(plan.n_grown, max(first, n - closure.EXACT_BONDS))
+        reason, start_is_blocked, _ = self._grow_steps(
+            plan, coords, alive, targets, obstacle_tree, rng, first, tail_start
+        )
 
         if plan.closes and np.any(alive):
-            ok_closure, closure_reason = self._close(plan, coords, alive, rungs, obstacle_tree, rng)
-            alive &= ok_closure
-            if closure_reason is not None and reason is None:
-                reason = closure_reason
+            pending = alive.copy()
+            closed = np.zeros(size, dtype=bool)
+            for _ in range(_TAIL_TRIES):
+                if not np.any(pending):
+                    break
+                coords[pending, tail_start:] = np.nan
+                attempt = pending.copy()
+                tail_reason, tail_blocked, keep = self._grow_steps(
+                    plan, coords, attempt, targets, obstacle_tree, rng, tail_start, plan.n_grown
+                )
+                if tail_reason is not None and reason is None:
+                    reason = tail_reason
+                if tail_blocked:
+                    # Residue 0 lies in the tail and nothing can be placed there: no redraw,
+                    # here or in a later round, can change that.
+                    start_is_blocked = True
+                    break
+                rejected = np.zeros(size, dtype=bool)
+                judged = np.flatnonzero(attempt & np.isfinite(keep))
+                if judged.size:
+                    rejected[judged] = rng.random(judged.size) >= keep[judged]
+                    attempt &= ~rejected
+                if np.any(attempt):
+                    ok_closure, closure_reason = self._close(
+                        plan, coords, attempt, obstacle_tree, rng
+                    )
+                    attempt &= ok_closure
+                    if closure_reason is not None and reason is None:
+                        reason = closure_reason
+                closed |= attempt
+                pending = rejected
+            if np.any(pending) and reason is None:
+                reason = (
+                    f"the last residues were drawn {_TAIL_TRIES} times without an acceptable "
+                    f"approach to the junction at the far anchor"
+                )
+            alive &= closed
 
         # Final independent check. Everything above is meant to be correct by
         # construction, so this should never reject anything -- which is exactly why it is
@@ -1418,18 +1454,192 @@ class SelfAvoidingWalk:
             if obstacle_tree is not None:
                 found, _ = obstacle_tree.query(coords[row])
                 clearance = float(np.min(found))
-            problem = _validate_conformer(
-                coords[row],
-                plan,
-                float(targets[row]),
-                clearance,
-                float(rungs[row]),
-            )
+            problem = _validate_conformer(coords[row], plan, float(held_to[row]), clearance)
             if problem is not None:
                 alive[row] = False
                 if reason is None:
                     reason = f"generated conformer failed validation: {problem}"
-        return coords, alive, rungs, reason
+        return coords, alive, reason, start_is_blocked
+
+    def _grow_steps(
+        self,
+        plan: _WalkPlan,
+        coords: np.ndarray,
+        alive: np.ndarray,
+        targets: np.ndarray,
+        obstacle_tree: cKDTree | None,
+        rng: np.random.Generator,
+        start: int,
+        stop: int,
+    ) -> tuple[str | None, bool, np.ndarray]:
+        """Place residues ``start`` to ``stop - 1`` for every conformer still alive.
+
+        Parameters
+        ----------
+        plan
+            The resolved plan.
+        coords
+            ``(size, n_residues, 3)`` working coordinates, written in place.
+        alive
+            ``(size,)`` mask of the conformers to grow, cleared in place where one dead-ends.
+        targets
+            ``(size,)`` end-to-end steering target per conformer; unused when the plan closes.
+        obstacle_tree
+            Spatial index over the obstacle coordinates, or ``None``.
+        rng
+            Seeded generator.
+        start, stop
+            Residue indices, in growth order, to place: ``start <= index < stop``.
+
+        Returns
+        -------
+        tuple
+            ``(reason, start_is_blocked, keep)``: a description of the first dead end, or
+            ``None``; whether residue 0 was provably unplaceable; and, per conformer, the
+            probability with which a finished closure tail should be kept, NaN where none
+            applies. See :meth:`_grow_batch` for the first two and the notes for the third.
+
+        Notes
+        -----
+        **A closing region is guided, not scheduled.** Each of its residues is drawn with weight
+        ``w(angle) * G``, where ``G`` is the probability density that a free chain continuing
+        from the candidate lands on the far anchor in exactly the bonds that are left
+        (:func:`_closure_guidance`). That is the conditional law of the free chain given that
+        it closes, so the residues next to the anchor are distributed like any others -- which
+        is the whole point: the extension schedule this replaced left the closing pseudo-angle
+        19 to 26 degrees too sharp (see :mod:`dodo.engines.closure`). There is no corridor to
+        tune either: a candidate from which the anchor cannot be reached has ``G = 0``.
+
+        **The probability of keeping a tail.** ``G`` for three or more bonds knows where the
+        anchor is but not which way the chain has to arrive at it; the two-bond weight does,
+        because it includes the pseudo-angle centred on the anchor itself. So everything grown
+        before the two-bond step is a sample of the closed chain *without* that junction, and
+        the factor it is missing is known exactly once that step has been evaluated: the total
+        two-bond weight of the candidates it offered, over the same total with the junction left
+        out. That ratio is the mean junction density over the closures still open to the chain,
+        so it cannot exceed :data:`~dodo.engines.closure.VERTEX_DENSITY_CEILING`, and dividing
+        by that ceiling turns it into a probability. It is computed from every candidate,
+        clashing or not: it corrects for the junction, and a clash is dealt with where clashes
+        always are, by the mask. Without a residue beyond the far anchor there is no junction,
+        and a two-residue region has nothing grown before the step: neither has a correction.
+
+        **An atom bonded to an anchor** (:attr:`_WalkPlan.start_cone`, ``end_cone``) is the same
+        mathematics as the junction. At the start it removes part of the first residue's cone.
+        At the far anchor it removes part of every closure circle, so it sits beside the
+        junction density inside the two-bond weight as a factor of zero or one, the ratio above
+        becomes the mean of *both* over the closures still open, and the tail is kept with that
+        probability: the chain is the free chain conditioned on closing, on its junctions and
+        on the cones, with nothing bolted on after the fact.
+        """
+        n = plan.n_residues
+        size = coords.shape[0]
+        reason: str | None = None
+        start_is_blocked = False
+        keep = np.full(size, np.nan, dtype=np.float64)
+        end = plan.end_anchor
+
+        for index in range(start, stop):
+            live = np.flatnonzero(alive)
+            if live.size == 0:
+                break
+            candidates, weights, centres = self._candidates_for(plan, coords, live, index, rng)
+            # Bonds from this residue to the far anchor, the closure bond included.
+            remaining = n - index
+            step_weights, step_mask, goal = weights, None, None
+            if index == 0 and plan.start_cone is not None:
+                # The first residue is drawn only from the part of its cone that the atom
+                # bonded to the anchor allows. A restriction on one residue's own position
+                # multiplies the chain's density by zero or one, so drawing with the same
+                # weights among what is left is the conditional law, not an approximation.
+                step_mask = _inside_cone(plan.start_cone, centres, candidates)
+            without_junction = None
+            if end is not None:
+                if remaining == 2:
+                    guidance, without_junction = closure.closing_pair_weight(
+                        candidates, centres, end, plan.end_outer, plan.end_cone
+                    )
+                else:
+                    guidance = _closure_guidance(end, candidates, centres, remaining)
+                step_weights = guidance if weights is None else weights[None, :] * guidance
+                reachable = guidance > 0.0
+                step_mask = reachable if step_mask is None else step_mask & reachable
+            else:
+                goal = plan.goal_for(
+                    index, targets[live], self._distance_from_origin(plan, coords, live, index)
+                )
+            chosen, ok, resolved = self._select(
+                candidates,
+                weights=step_weights,
+                extra_mask=step_mask,
+                reference=self._reference_for(plan, coords, live),
+                goal=goal,
+                chain_points=self._chain_points(plan, coords, live, index),
+                obstacle_tree=obstacle_tree,
+                candidate_centres=centres,
+                rng=rng,
+            )
+            if index == 0 and plan.start_outer is not None and not np.any(resolved):
+                # `resolved`, not `ok`: it is the half of the outcome the random draw cannot
+                # change. index 0 is only ever grown from an anchor, and with the outer residue
+                # present _candidates_for took its deterministic cone branch.
+                start_is_blocked = True
+            coords[live[ok], index] = chosen[ok]
+            alive[live[~ok]] = False
+            if (
+                without_junction is not None
+                and without_junction is not guidance
+                and weights is not None
+                and index > 0
+            ):
+                with_junction = (weights[None, :] * guidance)[ok].sum(axis=1)
+                bare = (weights[None, :] * without_junction)[ok].sum(axis=1)
+                # The junction density is at most its ceiling and the cone's factor at most
+                # one; with no residue beyond the anchor only the cone is left.
+                ceiling = closure.VERTEX_DENSITY_CEILING if plan.end_outer is not None else 1.0
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    keep[live[ok]] = with_junction / bare / ceiling
+            if not np.all(ok) and reason is None:
+                reason = (
+                    f"no candidate for residue {index} of {n} survived the clash, angle "
+                    f"and reachability filters"
+                )
+        return reason, start_is_blocked, keep
+
+    def _fast_forward_blocked_rounds(
+        self, n_pending: int, attempts: int, rng: np.random.Generator
+    ) -> int:
+        """Account for the attempt rounds a blocked start makes pointless, without running them.
+
+        Parameters
+        ----------
+        n_pending
+            Conformers still outstanding, which with a blocked start is all of them.
+        attempts
+            Rounds already run.
+        rng
+            The caller's generator.
+
+        Returns
+        -------
+        int
+            The attempt count to report, :attr:`max_attempts`.
+
+        Notes
+        -----
+        The skipped rounds still happened as far as anything outside this method can tell, and
+        that is deliberate. Each would have failed at residue 0 after drawing one block of
+        uniforms -- the weighted pick in :meth:`_select` draws before it knows there is nothing
+        to pick from -- so the same blocks are drawn here and thrown away. The caller's generator
+        is then left exactly where the full 40 rounds would have left it, which is what keeps
+        every region built *after* a blocked one bit-identical to what it was before this
+        shortcut existed; and the attempt count reported is the budget, because the budget is
+        what was provably exhausted.
+        """
+        count = _candidates_per_step()
+        for _ in range(attempts, self.max_attempts):
+            for offset in range(0, n_pending, self.batch_size):
+                rng.random((min(self.batch_size, n_pending - offset), count))
+        return self.max_attempts
 
     def _candidates_for(
         self,
@@ -1492,7 +1702,7 @@ class SelfAvoidingWalk:
             candidates: np.ndarray = centre[:, None, :] + CA_CA_BOND_LENGTH * directions
             return candidates, None, np.asarray(centre, dtype=np.float64)
 
-        grid = backbone_angle_grid()
+        grid = _angle_grid()
         per_angle = _per_angle()
         if index == 0:
             # Junction step: the cone apex is the anchor and the axis runs from the fixed
@@ -1515,14 +1725,13 @@ class SelfAvoidingWalk:
         candidates = cone_candidates_batch(before, previous, angles=grid, per_angle=per_angle)
         # The cone apex: cone_candidates puts every row of its output exactly one bond length
         # from `previous`, which is what licenses the cull in _nearest_obstacle_distance.
-        return candidates, _angle_weights(grid, per_angle), np.asarray(previous, dtype=np.float64)
+        return candidates, _step_angle_weights(), np.asarray(previous, dtype=np.float64)
 
     def _close(
         self,
         plan: _WalkPlan,
         coords: np.ndarray,
         alive: np.ndarray,
-        rungs: np.ndarray,
         obstacle_tree: cKDTree | None,
         rng: np.random.Generator,
     ) -> tuple[np.ndarray, str | None]:
@@ -1536,8 +1745,6 @@ class SelfAvoidingWalk:
             ``(size, n_residues, 3)`` working coordinates, modified in place.
         alive
             ``(size,)`` mask of conformers still growing.
-        rungs
-            ``(size,)`` loosest clash threshold used so far, updated in place.
         obstacle_tree
             Spatial index over obstacles, or ``None``.
         rng
@@ -1625,7 +1832,17 @@ class SelfAvoidingWalk:
                 & solvable[:, None]
                 & finite
             )
-            weights = _gaussian_weight(angles)
+            # The density of a position on the circle, not the bare angle weight: the points
+            # of the circle are being compared as places, and a place on a small ring of the
+            # cone is worth more than one on a large ring. See closure.log_vertex_density.
+            weights = np.exp(closure.log_vertex_density(angles))
+
+        if plan.end_cone is not None:
+            extra &= _inside_cone(plan.end_cone, np.broadcast_to(end, (live.size, 3)), candidates)
+        if n == 1 and plan.start_cone is not None:
+            # A one-residue region: the closure residue is also the first, so the start
+            # anchor's cone applies to it too.
+            extra &= _inside_cone(plan.start_cone, attach, candidates)
 
         if plan.end_outer is not None:
             # The other junction: the pseudo-angle centred on the C-anchor is
@@ -1640,18 +1857,10 @@ class SelfAvoidingWalk:
             extra = (
                 extra & (junction >= BACKBONE_ANGLE_MIN) & (junction <= BACKBONE_ANGLE_MAX) & finite
             )
-            junction_weight = _gaussian_weight(junction)
+            junction_weight = np.exp(closure.log_vertex_density(junction))
             weights = junction_weight if weights is None else weights * junction_weight
 
-        if plan.end_seam_xyz is not None:
-            if plan.end_seam_reach is None:  # pragma: no cover - plan invariant
-                raise GeometryError("A seam atom was supplied without its geometric reach.")
-            seam_distance = np.linalg.norm(
-                candidates - plan.end_seam_xyz[None, None, :], axis=2
-            )
-            extra &= seam_distance <= plan.end_seam_reach + 1e-12
-
-        chosen, ok, rung = self._select(
+        chosen, ok, _ = self._select(
             candidates,
             weights=weights,
             extra_mask=extra,
@@ -1666,7 +1875,6 @@ class SelfAvoidingWalk:
             rng=rng,
         )
         coords[live[ok], index] = chosen[ok]
-        rungs[live[ok]] = np.minimum(rungs[live[ok]], rung[ok])
 
         result = np.zeros(alive.shape[0], dtype=bool)
         result[live[ok]] = True
@@ -1725,25 +1933,22 @@ class SelfAvoidingWalk:
         Returns
         -------
         tuple
-            ``(chosen, ok, rung)``: ``(n_live, 3)`` positions (NaN where none was found),
-            ``(n_live,)`` success mask, and ``(n_live,)`` clash threshold each conformer
-            had to accept against the *external obstacles*.
+            ``(chosen, ok, resolved)``: ``(n_live, 3)`` positions (NaN where none was found),
+            ``(n_live,)`` success mask, and ``(n_live,)`` whether any candidate passed every
+            hard filter. ``resolved`` is decided before anything is drawn, so unlike ``ok`` it
+            is a property of the inputs alone.
 
         Notes
         -----
-        Two clash tests, not one, and the split is the point. Distances to the region's own
-        placed residues, its anchors and its flanking residues are held to
-        :data:`~dodo.constants.CA_CLASH_DISTANCE` unconditionally: two alpha carbons of the
-        same chain at 2.5 A is not a concession, it is an overlap, and it is exactly what the
-        old single test produced -- the relaxation ladder was walked for every request, and
-        the final acceptance check then compared against whichever rung had been used, so
-        relaxed geometry could not be rejected by construction.
-
-        Only distances to the external obstacle set walk the ladder, and only when there is
-        an obstacle set at all. Those coordinates are all-atom positions of already-placed
-        residues, where a 2.8 A CA-to-heavy-atom approach is tight rather than impossible,
-        and every relaxation is reported through
-        :attr:`~dodo.engines.base.IDRResult.relaxed_to`.
+        Two clash tests -- one against the region's own placed residues, its anchors and its
+        flanking residues, one against the external obstacle set -- and both are held to
+        :data:`~dodo.constants.CA_CLASH_DISTANCE` with no exceptions. There used to be a
+        relaxation ladder: when no candidate cleared 3.20 A the threshold was lowered rung by
+        rung to 2.00 A, and the final acceptance check then compared against whichever rung had
+        been used, so relaxed geometry could not be rejected by construction. MEASURED, it
+        was responsible for 69 of 79 steric clashes across the fixture sweep while preventing
+        no region failures, and it was removed: a step with no clear candidate now fails, and
+        the region is retried or reported unbuilt.
         """
         n_live, count, _ = candidates.shape
         acceptable = np.ones((n_live, count), dtype=bool)
@@ -1771,14 +1976,15 @@ class SelfAvoidingWalk:
             acceptable &= (distance >= goal.lo) & (distance <= goal.hi)
             log_weight = log_weight + goal.log_weight(distance)
 
-        # The region's own trace: hard threshold, no ladder, ever.
+        # The region's own trace.
         acceptable &= self._chain_clear_mask(candidates, chain_points, candidate_centres)
 
-        rung_used = np.full(n_live, CA_CLASH_DISTANCE, dtype=np.float64)
         if obstacle_tree is None:
             chosen_mask = acceptable
         else:
-            nearest = self._nearest_obstacle_distance(candidates, obstacle_tree, candidate_centres)
+            nearest = self._nearest_obstacle_distance(
+                candidates, obstacle_tree, candidate_centres, acceptable
+            )
             chosen_mask = acceptable & (nearest >= CA_CLASH_DISTANCE)
         resolved = np.any(chosen_mask, axis=1)
 
@@ -1811,21 +2017,24 @@ class SelfAvoidingWalk:
         chosen = np.full((n_live, 3), np.nan, dtype=np.float64)
         ok = resolved & np.isfinite(key[np.arange(n_live), picked])
         chosen[ok] = candidates[np.arange(n_live), picked][ok]
-        rung_used[~ok] = CA_CLASH_DISTANCE
-        return chosen, ok, rung_used
+        return chosen, ok, resolved
 
     @staticmethod
     def _nearest_obstacle_distance(
         candidates: np.ndarray,
         obstacle_tree: cKDTree,
         centres: np.ndarray | None = None,
+        wanted: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Distance from every candidate to the nearest *external* obstacle atom.
+        """Distance from every candidate to the nearest *external* obstacle atom, if it clashes.
 
         Parameters
         ----------
         candidates
             ``(n_live, n_candidates, 3)`` positions.
+        wanted
+            ``(n_live, n_candidates)`` mask of the candidates whose answer the caller will
+            use, or ``None`` for all. The rest are returned as ``inf`` without being looked up.
         obstacle_tree
             Spatial index over external obstacles, shared by the whole batch.
         centres
@@ -1852,6 +2061,14 @@ class SelfAvoidingWalk:
         This is the hot loop of the whole package. Culling here replaces up to 355 queries with
         one, and on p300 it removes 94.4% of the query points; see
         :data:`_CANDIDATE_CLEAR_DISTANCE` for the measurement.
+
+        Two more things are free for the same reason. A candidate the caller has already
+        rejected is not looked up (``wanted``), and the lookup itself stops at
+        :data:`~dodo.constants.CA_CLASH_DISTANCE`: a candidate with nothing that close comes
+        back ``inf`` instead of its true distance, which the comparison cannot tell apart.
+        MEASURED on a crowded 11-residue loop of dnmt3a (632 obstacles in reach), per step:
+        the full lookup 96 to 132 us, bounded 44 to 78, and on the candidates still in play
+        17 to 28 for the last three residues, where most have already been ruled out.
         """
         n_live, count, _ = candidates.shape
         rows = np.arange(n_live)
@@ -1872,11 +2089,15 @@ class SelfAvoidingWalk:
 
         flat = candidates[rows].reshape(-1, 3)
         finite = np.all(np.isfinite(flat), axis=1)
+        if wanted is not None:
+            finite &= wanted[rows].reshape(-1)
         distances = np.full(flat.shape[0], np.inf)
         if np.any(finite):
             # workers=-1 only above _PARALLEL_QUERY_MINIMUM.
             workers = -1 if int(np.count_nonzero(finite)) >= _PARALLEL_QUERY_MINIMUM else 1
-            found, _ = obstacle_tree.query(flat[finite], workers=workers)
+            found, _ = obstacle_tree.query(
+                flat[finite], workers=workers, distance_upper_bound=CA_CLASH_DISTANCE
+            )
             distances[finite] = found
         nearest[rows] = distances.reshape(rows.size, count)
         return nearest
@@ -1938,6 +2159,18 @@ class SelfAvoidingWalk:
         reach = CA_CA_BOND_LENGTH + CA_CLASH_DISTANCE
         to_apex_sq = np.sum((chain_points - centres[:, None, :]) ** 2, axis=2)
         near = to_apex_sq <= reach * reach
+        if n_live == 1:
+            # One conformer -- every call the pipeline makes -- has no rows to pad to a common
+            # width, so the surviving points are gathered directly and the stable argsort over
+            # every chain point below (the only super-linear term in a long region) is skipped.
+            # Same points in the same order through the same arithmetic, so the same mask.
+            kept = chain_points[0, np.flatnonzero(near[0])]
+            if kept.shape[0] == 0:
+                return clear
+            offsets = candidates[0][:, None, :] - kept[None, :, :]
+            closest = np.sqrt(np.min(np.sum(offsets * offsets, axis=2), axis=1))
+            single: np.ndarray = ((closest >= CA_CLASH_DISTANCE) | ~finite[0])[None, :]
+            return single
         k = int(near.sum(axis=1).max())
         if k == 0:
             return clear
@@ -2082,13 +2315,14 @@ class SelfAvoidingWalk:
     def _reference_for(plan: _WalkPlan, coords: np.ndarray, live: np.ndarray) -> np.ndarray | None:
         """Return the per-conformer point that this step's distance goal measures from.
 
-        The far anchor in closure mode; residue 0 otherwise, since the end-to-end distance
-        of a free or terminal region is measured from there.
+        Residue 0, since the end-to-end distance of a free or terminal region is measured
+        from there; ``None`` where there is no distance goal -- a one-residue region, and any
+        region that closes onto a fixed anchor.
         """
-        if plan.end_anchor is not None:
-            return np.broadcast_to(plan.end_anchor, (live.size, 3))
-        if plan.n_residues < 2:
+        if plan.closes or plan.n_residues < 2:
             return None
+        if plan.origin_bonds:
+            return np.broadcast_to(_require_anchor(plan.start_anchor), (live.size, 3))
         origin: np.ndarray = coords[live, 0]
         return origin
 
@@ -2098,13 +2332,13 @@ class SelfAvoidingWalk:
     ) -> np.ndarray | None:
         """Distance of the last placed residue from residue 0, for the catch-up schedule.
 
-        ``None`` in closure mode, where the schedule is seeded from the anchors and not from
-        an end-to-end target, and for the first two residues, where there is nothing placed
-        to measure yet.
+        ``None`` in closure mode, where there is no end-to-end target to catch up with, and
+        for the first two residues, where there is nothing placed to measure yet.
         """
         if plan.closes or index < 1:
             return None
-        distances: np.ndarray = np.linalg.norm(coords[live, index - 1] - coords[live, 0], axis=-1)
+        origin = _require_anchor(plan.start_anchor) if plan.origin_bonds else coords[live, 0]
+        distances: np.ndarray = np.linalg.norm(coords[live, index - 1] - origin, axis=-1)
         return distances
 
     @staticmethod
@@ -2141,7 +2375,7 @@ class SelfAvoidingWalk:
         ``n_residues + 1``. That is what stops a mid-region residue from being placed on top
         of an anchor while still allowing the junction bonds themselves -- and it is why the
         flanking residues do not need to be passed in ``obstacles`` as well: they are part of
-        the chain, so they are held to the strict threshold rather than the relaxable one.
+        the chain, and are checked as part of it.
         """
         exclude = CLASH_EXCLUDE_WITHIN_RESIDUES
         kept = coords[live, : max(0, index - exclude)]
@@ -2165,20 +2399,39 @@ class SelfAvoidingWalk:
 # ---------------------------------------------------------------------------
 
 
+# The four helpers below are pure functions of constants, and the growth loop asks for each
+# of them at every residue of every conformer. MEASURED: rebuilding the angle grid alone (an
+# arange and an argsort) was four calls and 5 us per step. Cached once per process; the arrays
+# are handed out read-only because every caller shares them.
+
+
+@lru_cache(maxsize=1)
+def _angle_grid() -> np.ndarray:
+    """:func:`dodo.constants.backbone_angle_grid`, computed once and shared read-only."""
+    grid = backbone_angle_grid()
+    grid.setflags(write=False)
+    return grid
+
+
+@lru_cache(maxsize=1)
 def _per_angle() -> int:
     """Candidate positions per cone ring, capped by the per-residue candidate budget."""
-    grid_size = int(backbone_angle_grid().size)
+    grid_size = int(_angle_grid().size)
     return max(1, min(CANDIDATES_PER_ANGLE, MAX_CANDIDATES_PER_RESIDUE // grid_size))
 
 
+@lru_cache(maxsize=1)
 def _candidates_per_step() -> int:
     """Total candidates evaluated per residue."""
-    return int(backbone_angle_grid().size) * _per_angle()
+    return int(_angle_grid().size) * _per_angle()
 
 
-def _natural_fluctuation(n_bonds: int) -> float:
-    """Typical fluctuation in the span of an ``n_bonds`` subchain, in Angstroms."""
-    return STEERING_SIGMA_FACTOR * CA_CA_BOND_LENGTH * math.sqrt(max(n_bonds, 1))
+@lru_cache(maxsize=1)
+def _step_angle_weights() -> np.ndarray:
+    """:func:`_angle_weights` for the default grid, computed once and shared read-only."""
+    weights = _angle_weights(_angle_grid(), _per_angle())
+    weights.setflags(write=False)
+    return weights
 
 
 def _target_steering_width(target: np.ndarray, span: int, mean_target: float) -> np.ndarray:
@@ -2234,26 +2487,164 @@ def _target_steering_width(target: np.ndarray, span: int, mean_target: float) ->
     return width
 
 
-def _headroom_width(gap: float) -> float:
-    """Steering width for the direction in which overshooting cannot be recovered from.
+def _targets_to_hold_to(targets: np.ndarray, requested: float) -> np.ndarray:
+    """Return the end-to-end distance each finished conformer is audited against.
 
     Parameters
     ----------
-    gap
-        Distance from the schedule to the hard bound in that direction, in Angstroms.
+    targets
+        ``(n_conformations,)`` steering targets from :func:`sample_end_to_end_targets`,
+        already clipped to the range the engine will steer toward.
+    requested
+        The end-to-end distance the request asked for,
+        :attr:`dodo.engines.base.IDRRequest.target_end_to_end`.
 
     Returns
     -------
-    float
-        The width to use.
+    np.ndarray
+        ``(n_conformations,)`` distances. ``targets`` itself -- the same object -- whenever
+        their mean is the requested value, which is every request inside the steerable range;
+        otherwise ``targets`` shifted so that their mean is.
 
     Notes
     -----
-    Floored at half a bond length. Where the corridor itself is only a couple of Angstroms
-    wide -- the last step before a closure -- the corridor is doing the work and a width
-    much below it would concentrate every conformer on the same pseudo-angle.
+    A request is admitted when *some* reachable distance lies within tolerance of it, so a
+    target up to 10% beyond the geometric reach, or 10% inside the steric floor, gets as far as
+    here. The walk cannot steer there: the steering targets are clipped to
+    ``[min_reach, 0.98 * max_reach]``, and when the request is outside that range the sampler
+    cannot give the clipped part back, so their mean is the bound rather than the request.
+
+    Auditing each conformer against its *clipped* target then holds it to a number the engine
+    made up. MEASURED before this function existed, all reported as ``success=True``: a
+    20-residue region asked for 1.09 of its reach came back 12.1% short of the request, ten
+    conformers of a 50-residue region asked for the same averaged 11.2% short, and a 3-residue
+    region asked for 5.00 A -- 0.92 of the closest its ends can come -- came back at up to 5.92
+    A, 18.4% over. :class:`~dodo.engines.base.IDRRequest` says of the target that "engines must
+    not invent their own", and :attr:`~dodo.engines.base.IDRResult.end_to_end_distances` that
+    the achieved distance is to be compared against it. So the remainder the clip removed is
+    added back to what every conformer must achieve. For one conformer that is the request
+    itself; for a batch it is what makes the *mean* of the achieved distances answer to the
+    requested mean, which is what a batch is asked to match.
+
+    The steering is untouched -- the walk still aims where it can actually go -- so nothing
+    changes for a request inside the range. Outside it, a conformer that lands within tolerance
+    of the request succeeds exactly as before, and one that does not is now retried and, if
+    none does, reported as a failure instead of as a success.
     """
-    return max(HEADROOM_STEERING_FRACTION * abs(gap), 0.5 * CA_CA_BOND_LENGTH)
+    remainder = requested - float(targets.mean())
+    if abs(remainder) <= _MEAN_RESTORED_TOLERANCE * requested:
+        return targets
+    shifted: np.ndarray = targets + remainder
+    return shifted
+
+
+#: Slack on a cone's window when a candidate is tested against it, in degrees: rounding in
+#: the arccos, nothing more.
+_CONE_TOLERANCE: Final[float] = 1e-9
+
+
+def _cone(
+    anchor: np.ndarray | None,
+    atom: np.ndarray | None,
+    window: tuple[float, float] | None,
+) -> tuple[np.ndarray, float, float] | None:
+    """Turn a request's bonded atom and window into ``(axis, low, high)``, or ``None``."""
+    if anchor is None or atom is None or window is None:
+        return None
+    axis = atom - anchor
+    return axis / np.linalg.norm(axis), float(window[0]), float(window[1])
+
+
+def _inside_cone(
+    cone: tuple[np.ndarray, float, float], apex: np.ndarray, points: np.ndarray
+) -> np.ndarray:
+    """Say which points make an angle inside the window with a cone's axis.
+
+    Parameters
+    ----------
+    cone
+        ``(axis, low, high)``: unit vector and window in degrees.
+    apex
+        ``(n_live, 3)`` vertex the angle is measured at.
+    points
+        ``(n_live, n_candidates, 3)`` candidate positions.
+
+    Returns
+    -------
+    np.ndarray
+        ``(n_live, n_candidates)`` mask; False for non-finite points.
+    """
+    axis, low, high = cone
+    arm = points - apex[:, None, :]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cosine = (arm @ axis) / np.linalg.norm(arm, axis=2)
+    angle = np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+    inside: np.ndarray = (angle >= low - _CONE_TOLERANCE) & (angle <= high + _CONE_TOLERANCE)
+    return inside
+
+
+def _closure_guidance(
+    end: np.ndarray, candidates: np.ndarray, apex: np.ndarray, remaining: int
+) -> np.ndarray:
+    """Weight of each candidate for a residue three or more bonds from the far anchor.
+
+    Parameters
+    ----------
+    end
+        ``(3,)`` far anchor.
+    candidates
+        ``(n_live, n_candidates, 3)`` positions offered for this residue.
+    apex
+        ``(n_live, 3)`` residue the candidates are bonded to.
+    remaining
+        Bonds from this residue to the far anchor, at least 3. Two bonds have a closed form
+        that also knows the residue beyond the anchor:
+        :func:`dodo.engines.closure.closing_pair_weight`.
+
+    Returns
+    -------
+    np.ndarray
+        ``(n_live, n_candidates)`` relative probability density that a free chain continuing
+        from the candidate lands on the far anchor in exactly ``remaining`` bonds, and zero
+        where it cannot. Each row is scaled so that its largest entry is 1: only the ratios
+        within a row matter, and the density itself spans hundreds of orders of magnitude
+        along a long chain.
+
+    Notes
+    -----
+    The state of a growing chain is its last residue and the direction it arrived from, and
+    the density depends on the anchor through two numbers: how far it is, and the angle between
+    the incoming bond and the direction to it. :mod:`dodo.engines.closure` supplies the density
+    as a function of those. The reach test is applied here rather than left to the tables,
+    because beyond :data:`~dodo.engines.closure.EXACT_BONDS` the density is a formula that is
+    finite everywhere and a candidate the chain can no longer close from must be dropped, not
+    merely discouraged: it is a dead end several residues later.
+    """
+    # This runs once per residue of every closing region, on a few hundred candidates, where
+    # the cost is the number of numpy calls rather than the arithmetic. So the norm and the
+    # clip are written as the ufuncs they are made of -- the same operations in the same
+    # order, hence the same bits -- and the NaN repair runs only when there is a NaN.
+    to_end = end[None, None, :] - candidates
+    incoming = candidates - apex[:, None, :]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        distance = np.sqrt(np.add.reduce(to_end * to_end, axis=2))
+        cosine = np.add.reduce(incoming * to_end, axis=2) / (CA_CA_BOND_LENGTH * distance)
+        if not np.isfinite(cosine).all():
+            cosine = np.nan_to_num(cosine)
+        alpha = np.arccos(np.minimum(np.maximum(cosine, -1.0), 1.0))
+        log_density = closure.log_propagator(remaining, distance, alpha)
+        reachable = (distance <= max_reach(remaining)) & (distance >= min_reach(remaining))
+        if reachable.all():
+            # The usual case away from the far anchor, and then the two masks below select
+            # everything: skip them.
+            scaled = np.exp(log_density - log_density.max(axis=1, keepdims=True))
+            if np.isfinite(scaled).all():
+                everywhere: np.ndarray = scaled
+                return everywhere
+        log_density = np.where(reachable, log_density, -np.inf)
+        scaled = np.exp(log_density - log_density.max(axis=1, keepdims=True))
+    weight: np.ndarray = np.where(reachable & np.isfinite(scaled), scaled, 0.0)
+    return weight
 
 
 def _angle_weights(grid: np.ndarray, per_angle: int) -> np.ndarray:
@@ -2414,7 +2805,6 @@ def _validate_conformer(
     plan: _WalkPlan,
     target: float,
     obstacle_clearance: float,
-    obstacle_threshold: float,
 ) -> str | None:
     """Measure a finished conformer and return the first physical violation, or ``None``.
 
@@ -2425,14 +2815,12 @@ def _validate_conformer(
     plan
         The resolved plan, for the anchors and the flanking residues.
     target
-        This conformer's own end-to-end target in Angstroms.
+        The end-to-end distance this conformer is held to, in Angstroms: its entry of
+        :attr:`_WalkPlan.held_to`.
     obstacle_clearance
         Measured distance from this conformer to the nearest external obstacle atom, or
-        ``inf`` when there are no obstacles.
-    obstacle_threshold
-        The clash threshold this conformer was granted against the external obstacles: the
-        strict :data:`~dodo.constants.CA_CLASH_DISTANCE` unless a rung of the relaxation
-        ladder was needed, in which case that rung -- and the caller is told about it.
+        ``inf`` when there are no obstacles. Held to
+        :data:`~dodo.constants.CA_CLASH_DISTANCE`, like everything else.
 
     Returns
     -------
@@ -2455,13 +2843,19 @@ def _validate_conformer(
       where the caller supplied them, so each anchor is an angle **vertex**. Previously each
       anchor sat at one end of the trace and its pseudo-angle was structurally invisible: 41%
       of those angles were below the window floor and none of them was ever measured.
-    * The region's own steric check uses :data:`~dodo.constants.CA_CLASH_DISTANCE`, not the
-      relaxation rung. Comparing against the rung meant a conformer that relaxed to 2.0 A was
-      validated against 2.0 A, so the clash check could not reject what the ladder allowed.
+    * Every steric check uses :data:`~dodo.constants.CA_CLASH_DISTANCE`. It used to compare
+      against whichever rung of a relaxation ladder the conformer had needed, so a conformer
+      that relaxed to 2.0 A was validated against 2.0 A and the check could not reject what
+      the ladder had allowed. The ladder is gone; see :meth:`SelfAvoidingWalk._select`.
     * The end-to-end audit uses this conformer's own target and a tolerance that is a pure
       fraction of it. It used to reuse a tolerance floored at one bond length -- the same
       floored number the generator steered by -- so it was arithmetically independent and
       logically vacuous.
+
+    And a fourth, later: the target audited is the one the conformer is *held to*, not the one
+    it was steered at. The two differ only when the request lay outside what the engine will
+    steer toward, and then auditing against the steering target measured the conformer against
+    a number the engine had substituted for the caller's; see :func:`_targets_to_hold_to`.
     """
     if not np.all(np.isfinite(coords)):
         return "the trace contains non-finite coordinates"
@@ -2469,31 +2863,55 @@ def _validate_conformer(
     trace, offset = _spliced_trace(coords, plan)
     if trace.shape[0] >= 2:
         report = validate_ca_trace(trace, residue_offset=offset)
-        if not report.ok:
+        # The bond from an anchor to the fixed residue beyond it is the input's, not this
+        # engine's, and is not judged here; see _spliced_trace. Everything else on the trace is.
+        given = _given_bonds(plan)
+        ours = tuple(
+            violation
+            for violation in report.violations
+            if not (violation.kind == "bond_length" and violation.residue_index in given)
+        )
+        if ours:
             return (
-                f"{report.describe()} (the region's residues are 0..{plan.n_residues - 1}; "
-                f"negative indices are the fixed residues N-terminal to it)"
+                f"{replace(report, violations=ours).describe()} (the region's residues are "
+                f"0..{plan.n_residues - 1}; negative indices are the fixed residues N-terminal "
+                f"to it)"
             )
 
-    closest = _closest_non_bonded(trace)
-    if closest < CA_CLASH_DISTANCE:
-        return (
-            f"two non-bonded CA atoms of the chain are {closest:.3f} A apart, closer than "
-            f"the {CA_CLASH_DISTANCE:.2f} A minimum approach"
-        )
+    for label, cone, anchor, neighbour in (
+        ("start", plan.start_cone, plan.start_anchor, coords[0]),
+        ("far", plan.end_cone, plan.end_anchor, coords[-1]),
+    ):
+        if cone is None or anchor is None:
+            continue
+        axis, low, high = cone
+        bond = neighbour - anchor
+        cosine = float(np.dot(axis, bond) / np.linalg.norm(bond))
+        angle = math.degrees(math.acos(min(1.0, max(-1.0, cosine))))
+        if not low - _CONE_TOLERANCE <= angle <= high + _CONE_TOLERANCE:
+            return (
+                f"the angle between the atom bonded to the {label} anchor and the residue "
+                f"built next to it is {angle:.2f} degrees, outside the {low:g}-{high:g} window "
+                f"the request set"
+            )
 
-    if obstacle_clearance < obstacle_threshold:
+    if obstacle_clearance < CA_CLASH_DISTANCE:
         return (
             f"the region comes within {obstacle_clearance:.3f} A of an already-placed atom, "
-            f"closer than the {obstacle_threshold:.2f} A threshold in force"
+            f"closer than the {CA_CLASH_DISTANCE:.2f} A threshold in force"
         )
 
     if not plan.closes and plan.n_residues >= 2:
-        achieved = end_to_end(coords)
+        if plan.origin_bonds:
+            achieved = float(np.linalg.norm(coords[-1] - _require_anchor(plan.start_anchor)))
+            what = "distance from the anchor to the free end"
+        else:
+            achieved = end_to_end(coords)
+            what = "end-to-end distance"
         tolerance = plan.tolerance_fraction * target
         if abs(achieved - target) > tolerance:
             return (
-                f"end-to-end distance {achieved:.2f} A misses this conformer's {target:.2f} A "
+                f"{what} {achieved:.2f} A misses this conformer's {target:.2f} A "
                 f"target by more than the {tolerance:.2f} A tolerance"
             )
     return None
@@ -2520,19 +2938,28 @@ def _spliced_trace(coords: np.ndarray, plan: _WalkPlan) -> tuple[np.ndarray, int
 
     Notes
     -----
-    The flanking residues are placed at *exactly* one bond length from their anchor along the
-    true direction to them, rather than at their own coordinates. The pseudo-angle centred on
-    an anchor -- the whole reason they are here -- depends only on that direction, so nothing
-    being measured changes; what it buys is that a CA-CA distance in the *input* structure
-    which is not exactly 3.80 A (cis-proline sits near 2.9 A) cannot be reported as a
-    bond-length violation of geometry this engine did not generate. The real coordinates are
-    used for the clash check in :func:`_check_fixed_context`, which runs once at plan time.
+    Every fixed residue is spliced in **where it really is**. That matters for the flanking
+    residues, because the distance from an anchor to its neighbour in the input is not always
+    one ideal bond length -- a cis-proline sits near 2.9 A, and the pipeline accepts anything
+    within :data:`_OUTER_BOND_SLACK` of ideal -- and the walk avoided the neighbour's real
+    position while it grew (:meth:`SelfAvoidingWalk._chain_points`).
+
+    This used to splice in a copy of each flanking residue moved to exactly 3.81 A along the
+    same direction, so that the input's own bond could not be reported as a bond-length
+    violation of geometry this engine did not generate. The pseudo-angle at the anchor depends
+    only on that direction, so the angle check was unaffected -- but the steric check then ran
+    against a position nothing occupies, up to an Angstrom from the real one, and rejected
+    conformers that were clear of everything real. MEASURED on a compact 12-residue tail: 9.9%
+    of finished conformers thrown away with the neighbour at 2.90 A, 6.2% at 3.30 A, 3.3% at
+    4.80 A, none at 3.81 A; every one of them clear of the neighbour's true position.
+
+    The input's bond is now exempted by name instead: see :func:`_given_bonds`.
     """
     pieces = []
     offset = 0
     if plan.start_anchor is not None:
         if plan.start_outer is not None:
-            pieces.append(_at_bond_length(plan.start_anchor, plan.start_outer)[None, :])
+            pieces.append(plan.start_outer[None, :])
             offset -= 1
         pieces.append(plan.start_anchor[None, :])
         offset -= 1
@@ -2540,41 +2967,41 @@ def _spliced_trace(coords: np.ndarray, plan: _WalkPlan) -> tuple[np.ndarray, int
     if plan.end_anchor is not None:
         pieces.append(plan.end_anchor[None, :])
         if plan.end_outer is not None:
-            pieces.append(_at_bond_length(plan.end_anchor, plan.end_outer)[None, :])
+            pieces.append(plan.end_outer[None, :])
     trace: np.ndarray = np.concatenate(pieces, axis=0)
     return trace, offset
 
 
-def _at_bond_length(anchor: np.ndarray, outer: np.ndarray) -> np.ndarray:
-    """Place ``outer`` at exactly one CA-CA bond length from ``anchor``, same direction."""
-    offset = outer - anchor
-    length = float(np.linalg.norm(offset))
-    if length <= 0.0:
-        # Guarded rather than assumed: _check_fixed_context rejects this at plan time, and a
-        # zero-length direction here would produce NaN and turn a measured angle into an
-        # unmeasured one.
-        raise EngineError(
-            "Internal error: a flanking residue coincides with its anchor. This is a DODO "
-            "bug; please report it."
-        )
-    scaled: np.ndarray = anchor + offset * (CA_CA_BOND_LENGTH / length)
-    return scaled
+def _given_bonds(plan: _WalkPlan) -> frozenset[int]:
+    """Residue indices of the bonds in the spliced trace that the input supplied.
 
+    Parameters
+    ----------
+    plan
+        The resolved plan.
 
-def _closest_non_bonded(trace: np.ndarray) -> float:
-    """Smallest distance between two trace points more than the exclusion apart.
+    Returns
+    -------
+    frozenset of int
+        The index :func:`dodo.geometry.metrics.validate_ca_trace` reports a bond against -- its
+        first residue, in the numbering of :func:`_spliced_trace` -- for each bond between an
+        anchor and the fixed residue beyond it: ``-2`` at the growth start and ``n_residues`` at
+        the far end, where those residues were supplied.
 
-    Returns ``inf`` when the trace is too short to contain a non-bonded pair. The
-    exclusion is :data:`dodo.constants.CLASH_EXCLUDE_WITHIN_RESIDUES`: bonded neighbours
-    sit at 3.8 A and next-nearest at 5.0-7.5 A by construction, so counting either as a
-    clash would report every peptide bond as a violation.
+    Notes
+    -----
+    Both ends of such a bond are fixed coordinates the caller handed in, so its length is a
+    fact about the input and no conformer of the region can change it.
+    :func:`_check_fixed_context` has already refused, at plan time, an anchor whose neighbour is
+    too far off to be its neighbour at all. Every other bond in the trace has at least one end
+    this engine placed, and is held to the usual tolerance.
     """
-    if trace.shape[0] <= CLASH_EXCLUDE_WITHIN_RESIDUES + 1:
-        return float("inf")
-    index = np.arange(trace.shape[0])
-    separations = np.abs(np.subtract.outer(index, index))
-    distances = np.linalg.norm(trace[:, None, :] - trace[None, :, :], axis=2)
-    return float(np.min(distances[separations > CLASH_EXCLUDE_WITHIN_RESIDUES]))
+    given = set()
+    if plan.start_anchor is not None and plan.start_outer is not None:
+        given.add(-2)
+    if plan.end_anchor is not None and plan.end_outer is not None:
+        given.add(plan.n_residues)
+    return frozenset(given)
 
 
 if TYPE_CHECKING:

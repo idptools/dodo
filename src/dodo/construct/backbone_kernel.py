@@ -24,12 +24,18 @@ BIN = 30.0
 ANGLE_LO = 80.0
 ANGLE_HI = 160.0
 ANGLE_PENALTY = 1.0e5
+# Covalent separation, in bonds, at or below which two backbone atoms are close for covalent
+# reasons and are not scored as a contact: 1-2, 1-3 and 1-4 pairs. The validator's own number
+# (dodo.validate.clashes.EXCLUDE_WITHIN_BONDS; a test pins the copies equal), so that the pairs
+# the refinement scores are exactly the pairs the validator checks. It was 4 here, which left
+# the 1-5 pairs -- O(i)-C(i+1) and C(i)-O(i+1) above all -- outside the objective altogether.
+BONDED_WITHIN = 3
 
 
 # Constructs a right-handed orthonormal coordinate frame
-# aligned along the vector connecting point a to point b. 
+# aligned along the vector connecting point a to point b.
 # The importance here is that this creates a local reference frame
-# we can use for tranformations, etc, 
+# we can use for tranformations, etc,
 @nb.njit(cache=True, fastmath=False, inline="always")
 def _frame(ax, ay, az, bx, by, bz):
     # compute displacement
@@ -58,7 +64,7 @@ def _frame(ax, ay, az, bx, by, bz):
     fx /= fn
     fy /= fn
     fz /= fn
-    # compute vector cross product. 
+    # compute vector cross product.
     gx = uy * fz - uz * fy
     gy = uz * fx - ux * fz
     gz = ux * fy - uy * fx
@@ -113,7 +119,30 @@ def _dihedral(p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z, p3x, p3y, p3z):
     return math.degrees(math.atan2(cx * wx + cy * wy + cz * wz, vx * wx + vy * wy + vz * wz))
 
 
-# place C and N based on two consecutive alpha carbons and psi
+# place C and N based on two consecutive alpha carbons and psi, for a unit of the given geometry:
+# cos and sin of C's polar angle off the CA-CA axis, then cos and SIGNED sin of N's (positive puts
+# N across the axis from C -- trans -- and negative on C's side -- cis). One row of what
+# `backbone_refine.peptide_unit_geometry` returns, so both backends place from the same numbers.
+@nb.njit(cache=True, fastmath=False, inline="always")
+def _place_unit(ca_a, ca_b, psi, cc, sc, cn, sn):
+    ux, uy, uz, fx, fy, fz, gx, gy, gz = _frame(
+        ca_a[0], ca_a[1], ca_a[2], ca_b[0], ca_b[1], ca_b[2]
+    )
+    cp = math.cos(psi)
+    sp = math.sin(psi)
+    rx = cp * fx + sp * gx
+    ry = cp * fy + sp * gy
+    rz = cp * fz + sp * gz
+    Cx = ca_a[0] + CA_C * (cc * ux + sc * rx)
+    Cy = ca_a[1] + CA_C * (cc * uy + sc * ry)
+    Cz = ca_a[2] + CA_C * (cc * uz + sc * rz)
+    Nx = ca_b[0] + N_CA * (-cn * ux - sn * rx)
+    Ny = ca_b[1] + N_CA * (-cn * uy - sn * ry)
+    Nz = ca_b[2] + N_CA * (-cn * uz - sn * rz)
+    return Cx, Cy, Cz, Nx, Ny, Nz
+
+
+# place C and N for the TRANS unit: the same thing with the trans constants filled in.
 @nb.njit(cache=True, fastmath=False, inline="always")
 def _place(ca_a, ca_b, psi):
     ux, uy, uz, fx, fy, fz, gx, gy, gz = _frame(
@@ -178,19 +207,68 @@ def _oxy(cax, cay, caz, Cx, Cy, Cz, Nx, Ny, Nz):
     return Cx + C_O * dx, Cy + C_O * dy, Cz + C_O * dz
 
 
+# Summed squared overlap of one point against the neighbours listed in one padded row.
+#
+# The row is `k` slots wide but only its leading slots are real: `_neighbour_indices_grid` writes
+# the kept neighbours contiguously from slot 0 and leaves the rest at the sentinel, the index
+# of the pad row -- always the LAST row of `pts` (see `RegionKernel._fixed_padded` and
+# `_moving_tables`). So the first sentinel ends the row. MEASURED on p300: a row holds 6.6 real
+# neighbours on average out of 96 slots, so scanning to the end spent 93% of the clash loop on
+# padding; stopping here made refinement 2.2x faster for bit-identical output (a padded slot sits
+# 1e6 A away and never contributed a term). `test_neighbour_rows_are_contiguous` pins the layout
+# this relies on.
+#
+# Returns two things. The summed squared overlap, as ever. And how many of the neighbours are
+# closer than the VALIDATOR's contact limit for the two elements involved -- a contact the
+# finished model would be reported for. `contact_row` holds those limits, squared, for this
+# atom against a nitrogen, a carbon and an oxygen in that order. Which element a neighbour is
+# is read off its row: the self-avoidance block (`moving`) is every N, then every C, then every
+# O; in the fixed block the region's own alpha carbons come first (`n_res` of them, carbon) and
+# whatever follows is an obstacle of unknown element, which only the overlap term can see.
+#
+# The two are separate tests of the same distance. `limit` is the clash distance squared, inside
+# which the overlap term costs; `far` is the larger of that and the largest contact limit (see
+# `_far_squared`), so that one comparison still dismisses nearly every neighbour. A contact is
+# counted on the validator's limit alone -- NOT only inside the clash distance, which is a
+# parameter a caller may set below it. It was nested inside it at first, and the numpy path was
+# not: MEASURED at clash_distance=2.5 the two backends then disagreed on the objective (20,000.3
+# against 50,000.3 on one frame) and ended 0.21 A apart.
 @nb.njit(cache=True, fastmath=False, inline="always")
-def _clash(px, py, pz, pts, idx, k, limit, cd):
+def _clash(px, py, pz, pts, idx, k, limit, cd, far, n_res, contact_row, moving):
     tot = 0.0
+    below = 0
+    sentinel = pts.shape[0] - 1
     for j in range(k):
         i = idx[j]
+        if i == sentinel:
+            break
         dx = px - pts[i, 0]
         dy = py - pts[i, 1]
         dz = pz - pts[i, 2]
         d2 = dx * dx + dy * dy + dz * dz
-        if d2 < limit:
-            g = cd - math.sqrt(d2)
-            tot += g * g
-    return tot
+        if d2 < far:
+            if d2 < limit:
+                g = cd - math.sqrt(d2)
+                tot += g * g
+            if moving:
+                if d2 < contact_row[i // n_res]:
+                    below += 1
+            elif i < n_res and d2 < contact_row[1]:
+                below += 1
+    return tot, below
+
+
+# The squared distance beyond which a neighbour can add nothing: the clash distance, or the
+# largest contact limit where that is larger and the step is on.
+@nb.njit(cache=True, fastmath=False, inline="always")
+def _far_squared(limit, contact2, step):
+    far = limit
+    if step > 0.0:
+        for a in range(contact2.shape[0]):
+            for b in range(contact2.shape[1]):
+                if contact2[a, b] > far:
+                    far = contact2[a, b]
+    return far
 
 
 @nb.njit(cache=True, fastmath=False, inline="always")
@@ -198,6 +276,7 @@ def _unit_value(
     unit,
     az,
     ca,
+    geom,
     n_live,
     c_live,
     fixed_pad,
@@ -210,6 +289,12 @@ def _unit_value(
     rama_w,
     cd,
     limit,
+    far,
+    contact2,
+    step,
+    prior_az,
+    prior_k,
+    rama_class,
 ):
     """Everything one azimuth can change, for one peptide unit -- the objective's whole body.
 
@@ -220,7 +305,15 @@ def _unit_value(
     this body written out inside the candidate loop.
     """
     n_res = ca.shape[0]
-    Cx, Cy, Cz, Nx, Ny, Nz = _place(ca[unit], ca[unit + 1], math.radians(az))
+    Cx, Cy, Cz, Nx, Ny, Nz = _place_unit(
+        ca[unit],
+        ca[unit + 1],
+        math.radians(az),
+        geom[unit, 0],
+        geom[unit, 1],
+        geom[unit, 2],
+        geom[unit, 3],
+    )
     Ox, Oy, Oz = _oxy(ca[unit, 0], ca[unit, 1], ca[unit, 2], Cx, Cy, Cz, Nx, Ny, Nz)
     val = 0.0
     if 0 < unit < n_res - 1:
@@ -276,7 +369,7 @@ def _unit_value(
             j = 0
         if j > 11:
             j = 11
-        r = rama[i, j]
+        r = rama[rama_class[unit], i, j]
         val += rama_w * r * r
     if 0 < unit + 1 < n_res - 1:
         a = _angle(
@@ -339,22 +432,127 @@ def _unit_value(
             j = 0
         if j > 11:
             j = 11
-        r = rama[i, j]
+        r = rama[rama_class[unit + 1], i, j]
         val += rama_w * r * r
+    # The clash term: squared overlap against the flat clash distance, as tuned, plus a STEP for
+    # every generated atom or own alpha carbon closer than the validator's limit for the pair
+    # (rows of `contact2`: this atom is a nitrogen, a carbon, an oxygen). Same shape as the N-CA-C
+    # window above and for the same reason: the overlap term is soft on purpose, so on its own it
+    # can be outvoted into a contact the validator rejects. The step only decides between a
+    # candidate that has such a contact and one that does not; among candidates that are clean it
+    # is zero, and they are ranked by the tuned objective alone.
     K = fixed_idx.shape[2]
-    val += clash_w * _clash(Cx, Cy, Cz, fixed_pad, fixed_idx[0, unit], K, limit, cd)
-    val += clash_w * _clash(Nx, Ny, Nz, fixed_pad, fixed_idx[1, unit], K, limit, cd)
-    val += clash_w * _clash(Ox, Oy, Oz, fixed_pad, fixed_idx[2, unit], K, limit, cd)
     KM = moving_idx.shape[2]
-    val += clash_w * _clash(Cx, Cy, Cz, moving_pad, moving_idx[0, unit], KM, limit, cd)
-    val += clash_w * _clash(Nx, Ny, Nz, moving_pad, moving_idx[1, unit], KM, limit, cd)
-    val += clash_w * _clash(Ox, Oy, Oz, moving_pad, moving_idx[2, unit], KM, limit, cd)
+    below = 0
+    overlap, n = _clash(
+        Cx,
+        Cy,
+        Cz,
+        fixed_pad,
+        fixed_idx[0, unit],
+        K,
+        limit,
+        cd,
+        far,
+        n_res,
+        contact2[1],
+        False,
+    )
+    val += clash_w * overlap
+    below += n
+    overlap, n = _clash(
+        Nx,
+        Ny,
+        Nz,
+        fixed_pad,
+        fixed_idx[1, unit],
+        K,
+        limit,
+        cd,
+        far,
+        n_res,
+        contact2[0],
+        False,
+    )
+    val += clash_w * overlap
+    below += n
+    overlap, n = _clash(
+        Ox,
+        Oy,
+        Oz,
+        fixed_pad,
+        fixed_idx[2, unit],
+        K,
+        limit,
+        cd,
+        far,
+        n_res,
+        contact2[2],
+        False,
+    )
+    val += clash_w * overlap
+    below += n
+    overlap, n = _clash(
+        Cx,
+        Cy,
+        Cz,
+        moving_pad,
+        moving_idx[0, unit],
+        KM,
+        limit,
+        cd,
+        far,
+        n_res,
+        contact2[1],
+        True,
+    )
+    val += clash_w * overlap
+    below += n
+    overlap, n = _clash(
+        Nx,
+        Ny,
+        Nz,
+        moving_pad,
+        moving_idx[1, unit],
+        KM,
+        limit,
+        cd,
+        far,
+        n_res,
+        contact2[0],
+        True,
+    )
+    val += clash_w * overlap
+    below += n
+    overlap, n = _clash(
+        Ox,
+        Oy,
+        Oz,
+        moving_pad,
+        moving_idx[2, unit],
+        KM,
+        limit,
+        cd,
+        far,
+        n_res,
+        contact2[2],
+        True,
+    )
+    val += clash_w * overlap
+    below += n
+    val += step * below
+    # The placement prior: how far this azimuth is from the one the unit was PLACED at, weighted
+    # by how sure the placement was (zero for a unit with no prior, which then costs nothing).
+    k = prior_k[unit]
+    if k != 0.0:
+        val += k * (1.0 - math.cos(math.radians(az - prior_az[unit])))
     return val
 
 
 @nb.njit(cache=True, fastmath=False)
 def region_energy(  # noqa: D103 - documented at module level; njit rejects a docstring-only body
     ca,
+    geom,
     n_live,
     c_live,
     azimuths,
@@ -367,15 +565,26 @@ def region_energy(  # noqa: D103 - documented at module level; njit rejects a do
     clash_w,
     rama_w,
     cd,
+    contact2,
+    step,
+    lo,
+    hi,
+    prior_az,
+    prior_k,
+    rama_class,
 ):
-    n_units = ca.shape[0] - 1
+    # Units ``lo`` to ``hi - 1`` are the region's own. A unit outside that range joins the region
+    # to a fixed neighbour: its atoms are boundary conditions, read from the live arrays by the
+    # units beside it and never re-placed, so it has no score of its own to add.
     limit = cd * cd
+    far = _far_squared(limit, contact2, step)
     total = 0.0
-    for unit in range(n_units):
+    for unit in range(lo, hi):
         total += _unit_value(
             unit,
             azimuths[unit],
             ca,
+            geom,
             n_live,
             c_live,
             fixed_pad,
@@ -388,6 +597,12 @@ def region_energy(  # noqa: D103 - documented at module level; njit rejects a do
             rama_w,
             cd,
             limit,
+            far,
+            contact2,
+            step,
+            prior_az,
+            prior_k,
+            rama_class,
         )
     # Halved for the same reason the numpy scorer halves it: each unit's score covers the residues
     # on both of its sides, so summing over units double-counts every shared term.
@@ -397,6 +612,7 @@ def region_energy(  # noqa: D103 - documented at module level; njit rejects a do
 @nb.njit(cache=True, fastmath=False)
 def sweep_region(  # noqa: D103 - documented at module level; njit rejects a docstring-only body
     ca,
+    geom,
     n_live,
     c_live,
     o_live,
@@ -412,13 +628,22 @@ def sweep_region(  # noqa: D103 - documented at module level; njit rejects a doc
     clash_w,
     rama_w,
     cd,
+    contact2,
+    step,
+    lo,
+    hi,
+    prior_az,
+    prior_k,
+    rama_class,
 ):
     n_res = ca.shape[0]
-    n_units = n_res - 1
     limit = cd * cd
+    far = _far_squared(limit, contact2, step)
     swept = 0.0
     largest = 0.0
-    for unit in range(n_units):
+    # Only the region's own units turn (see ``region_energy``). A fixed end unit keeps the atoms
+    # it was given, which are a folded residue's own and the seam atoms bonded to them.
+    for unit in range(lo, hi):
         best_val = 1e30
         best_az = azimuths[unit]
         for t in range(candidates + 1):
@@ -430,6 +655,7 @@ def sweep_region(  # noqa: D103 - documented at module level; njit rejects a doc
                 unit,
                 az,
                 ca,
+                geom,
                 n_live,
                 c_live,
                 fixed_pad,
@@ -442,6 +668,12 @@ def sweep_region(  # noqa: D103 - documented at module level; njit rejects a doc
                 rama_w,
                 cd,
                 limit,
+                far,
+                contact2,
+                step,
+                prior_az,
+                prior_k,
+                rama_class,
             )
             if val < best_val:
                 best_val = val
@@ -451,7 +683,15 @@ def sweep_region(  # noqa: D103 - documented at module level; njit rejects a doc
             largest = d
         azimuths[unit] = best_az
         swept += best_val
-        Cx, Cy, Cz, Nx, Ny, Nz = _place(ca[unit], ca[unit + 1], math.radians(best_az))
+        Cx, Cy, Cz, Nx, Ny, Nz = _place_unit(
+            ca[unit],
+            ca[unit + 1],
+            math.radians(best_az),
+            geom[unit, 0],
+            geom[unit, 1],
+            geom[unit, 2],
+            geom[unit, 3],
+        )
         c_live[unit, 0] = Cx
         c_live[unit, 1] = Cy
         c_live[unit, 2] = Cz
@@ -462,7 +702,23 @@ def sweep_region(  # noqa: D103 - documented at module level; njit rejects a doc
         o_live[unit, 0] = Ox
         o_live[unit, 1] = Oy
         o_live[unit, 2] = Oz
-        if unit + 1 < n_units:
+        # Keep the self-avoidance block CURRENT. `moving_pad` is what every later unit of this
+        # sweep scores its self-clashes against (rows: every N, then every C, then every O, then
+        # the pad row), and it is a copy taken when the sweep began. Without these writes a unit
+        # was scored against where its neighbours WERE at the start of the sweep rather than
+        # where the units before it had just put them -- a different algorithm from the numpy
+        # path, which reads the live buffer, and the whole of the difference between the two
+        # backends: MEASURED on 12 all-atom frames, up to 1.00 A apart before, 8.5e-14 A after.
+        moving_pad[n_res + unit, 0] = Cx
+        moving_pad[n_res + unit, 1] = Cy
+        moving_pad[n_res + unit, 2] = Cz
+        moving_pad[unit + 1, 0] = Nx
+        moving_pad[unit + 1, 1] = Ny
+        moving_pad[unit + 1, 2] = Nz
+        moving_pad[2 * n_res + unit, 0] = Ox
+        moving_pad[2 * n_res + unit, 1] = Oy
+        moving_pad[2 * n_res + unit, 2] = Oz
+        if unit + 1 < hi:
             Ox, Oy, Oz = _oxy(
                 ca[unit + 1, 0],
                 ca[unit + 1, 1],
@@ -477,6 +733,9 @@ def sweep_region(  # noqa: D103 - documented at module level; njit rejects a doc
             o_live[unit + 1, 0] = Ox
             o_live[unit + 1, 1] = Oy
             o_live[unit + 1, 2] = Oz
+            moving_pad[2 * n_res + unit + 1, 0] = Ox
+            moving_pad[2 * n_res + unit + 1, 1] = Oy
+            moving_pad[2 * n_res + unit + 1, 2] = Oz
     return swept, largest
 
 
@@ -491,6 +750,36 @@ _PAD_COORDINATE: float = 1.0e6
 _MAX_GRID_CELLS: int = 4_000_000
 
 
+#: What a neighbour-cap error tells whoever reads it. True whichever way it was reached: nothing
+#: on the command line selects a backend, so the advice cannot be "pass backend='numpy'" -- the
+#: default already does the right thing and this error only surfaces when the kernel was asked
+#: for by name, or driven directly.
+_CAP_ADVICE: str = (
+    "The pure-numpy path has no such cap and gives the same result more slowly: it is what "
+    "refinement uses for a region like this by default (backend='auto', which is also what the "
+    "command line runs), and this error is raised only when the compiled kernel was asked for by "
+    "name. From Python, pass backend='auto' or backend='numpy', or raise "
+    "dodo.construct.backbone_kernel.MAX_NEIGHBOURS."
+)
+
+
+class NeighbourCapError(GeometryError):
+    """A peptide unit has more neighbours within its clash shell than a table row can hold.
+
+    Its own type because it is the one kernel failure that says nothing about the input being
+    wrong: the compiled path cannot score this region without truncating the objective, and the
+    numpy path, which has no cap, can. :func:`~dodo.construct.backbone_refine.refine_backbone`
+    catches exactly this under ``backend="auto"`` and refines the region there instead -- whether
+    it was the fixed table that overflowed when the kernel was built or the self-avoidance table
+    part-way through the sweeps. Still a :class:`~dodo.exceptions.GeometryError`, so a caller that
+    asked for ``backend="numba"`` by name sees what it always saw.
+
+    ``needed`` is the largest neighbour count any row required, when the raiser knew it.
+    """
+
+    needed: int | None = None
+
+
 def _check_neighbour_cap(worst: int) -> None:
     """Raise if any centre had more qualifying neighbours than a row can hold.
 
@@ -499,11 +788,13 @@ def _check_neighbour_cap(worst: int) -> None:
     rather than merely slow it down, so this is checked, never trusted.
     """
     if worst > MAX_NEIGHBOURS:
-        raise GeometryError(
+        error = NeighbourCapError(
             f"A peptide unit has {worst} neighbours within the clash shell but the compiled "
-            f"kernel's rows hold {MAX_NEIGHBOURS}, so the objective would be truncated. Raise "
-            f"MAX_NEIGHBOURS or use backend='numpy'."
+            f"kernel's rows hold {MAX_NEIGHBOURS}, so the compiled kernel cannot score this "
+            f"region without truncating its objective. {_CAP_ADVICE}"
         )
+        error.needed = int(worst)
+        raise error
 
 
 @nb.njit(cache=True, fastmath=False)
@@ -649,7 +940,7 @@ def _neighbour_indices_grid(
                             sep = (
                                 abs(own_chain[w, q] - chain_of[i]) + own_oxygen[w, q] + oxygen_of[i]
                             )
-                            if sep <= 4:
+                            if sep <= BONDED_WITHIN:
                                 continue
                             total[w] += 1
                             k = held[w]
@@ -692,12 +983,12 @@ def _neighbour_indices(tree, centres, reach, own_chain, own_oxygen, chain_of, ox
         separation = (
             np.abs(own_chain[:, None] - chain_of[found]) + own_oxygen[:, None] + oxygen_of[found]
         )
-        keep &= separation > 4
+        keep &= separation > BONDED_WITHIN
     if count == MAX_NEIGHBOURS and bool(keep[:, -1].any()):
-        raise GeometryError(
+        raise NeighbourCapError(
             f"A peptide unit has at least {MAX_NEIGHBOURS} neighbours within the clash shell, so "
-            f"the compiled kernel's neighbour cap would truncate the objective. Raise "
-            f"MAX_NEIGHBOURS or use backend='numpy'."
+            f"the compiled kernel cannot score this region without truncating its objective. "
+            f"{_CAP_ADVICE}"
         )
     padded = np.full((centres.shape[0], MAX_NEIGHBOURS), sentinel, dtype=np.int64)
     padded[:, :count] = np.where(keep, found, sentinel)
@@ -733,7 +1024,20 @@ class RegionKernel:
         clash_weight: float = 40.0,
         rama_weight: float = 20.0,
         rama_table: np.ndarray | None = None,
+        geometry: np.ndarray | None = None,
+        contact_limits: np.ndarray | None = None,
+        contact_step: float | None = None,
+        swept: tuple[int, int] | None = None,
+        rama_classes: np.ndarray | None = None,
     ) -> None:
+        from .backbone_refine import (
+            _CONTACT_PENALTY,
+            _CONTACT_ROUNDING,
+            NEIGHBOUR_SHELL,
+            peptide_unit_geometry,
+        )
+        from .backbone_refine import contact_limits as validator_limits
+
         if rama_table is None:
             from .backbone_refine import _RAMA_TABLE
 
@@ -743,13 +1047,43 @@ class RegionKernel:
         self.angle_weight = float(angle_weight)
         self.clash_weight = float(clash_weight)
         self.rama_weight = float(rama_weight)
-        self.rama_table = rama_table
+        # One table per residue class, ``(n_classes, 12, 12)``, and each residue's class. A
+        # single table and no classes -- every residue scored on the same map -- by default.
+        tables = np.ascontiguousarray(rama_table, dtype=np.float64)
+        self.rama_table = tables[None, :, :] if tables.ndim == 2 else tables
+        self._rama_class = (
+            np.zeros(np.asarray(ca).shape[0], dtype=np.int64)
+            if rama_classes is None
+            else np.ascontiguousarray(rama_classes, dtype=np.int64)
+        )
+        # Each unit's rigid geometry, ``(n_units, 4)``. The caller's when given, so that it and the
+        # numpy path place from the very same numbers; otherwise decided here by the same rule.
+        if geometry is None:
+            geometry, _ = peptide_unit_geometry(np.linalg.norm(np.diff(self.ca, axis=0), axis=1))
+        self.geometry = np.ascontiguousarray(geometry, dtype=np.float64)
+        # The validator's contact limits for (N, C, O) against (N, C, O), SQUARED, and what a
+        # generated atom closer than that to another one costs. The caller's when given, so that
+        # it and the numpy path apply the very same numbers; otherwise the same defaults.
+        if contact_limits is None:
+            contact_limits = validator_limits() + _CONTACT_ROUNDING
+        self._contact2 = np.ascontiguousarray(np.square(contact_limits), dtype=np.float64)
+        if contact_step is None:
+            contact_step = _CONTACT_PENALTY if self.clash_weight > 0.0 else 0.0
+        self._contact_step = float(contact_step)
 
         n_res = self.ca.shape[0]
         n_units = n_res - 1
+        # The half-open range of units that are turned and scored. Everything by default; a
+        # caller whose first or last residue is a fixed neighbour leaves that end's unit out.
+        self._lo: int = 0 if swept is None else int(swept[0])
+        self._hi: int = n_units if swept is None else int(swept[1])
+        # The placement prior, per unit: the azimuth it is centred on and its strength. None by
+        # default (strength zero everywhere); :meth:`set_prior` gives it one.
+        self._prior_az = np.zeros(n_units, dtype=np.float64)
+        self._prior_k = np.zeros(n_units, dtype=np.float64)
         fixed = self.ca if obstacles is None else np.vstack([self.ca, obstacles])
         self._fixed_padded = np.vstack([fixed, np.full((1, 3), _PAD_COORDINATE)])
-        self._reach = clash_distance + 3.0
+        self._reach = clash_distance + NEIGHBOUR_SHELL
         self._midpoints = 0.5 * (self.ca[:-1] + self.ca[1:])
         self._n_res = n_res
 
@@ -790,6 +1124,15 @@ class RegionKernel:
         )
         _check_neighbour_cap(worst)
 
+    def set_prior(self, azimuths: np.ndarray, strength: np.ndarray) -> None:
+        """Hold each unit near ``azimuths`` (degrees) with the given per-unit ``strength``.
+
+        The cost added to a unit at azimuth ``a`` is ``strength * (1 - cos(a - azimuth))``, in
+        the objective's units: nothing at the azimuth itself, ``2 * strength`` opposite it.
+        """
+        self._prior_az = np.ascontiguousarray(azimuths, dtype=np.float64).copy()
+        self._prior_k = np.ascontiguousarray(strength, dtype=np.float64).copy()
+
     def _moving_tables(
         self, n_live: np.ndarray, c_live: np.ndarray, o_live: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -797,6 +1140,12 @@ class RegionKernel:
 
         Unlike the fixed ones these cannot be precomputed: the atoms a unit could hit move as
         refinement proceeds.
+
+        Returns the coordinate block the tables index into (every N, then every C, then every O,
+        then one pad row) and the tables. WHICH atoms a unit is scored against is decided here,
+        once per sweep, as in the numpy path; WHERE they are is not frozen with it --
+        :func:`sweep_region` writes each accepted placement back into the block, so a unit is
+        scored against its neighbours' current positions.
         """
         live = np.ascontiguousarray(np.vstack([n_live, c_live, o_live]), dtype=np.float64)
         live_padded = np.vstack([live, np.full((1, 3), _PAD_COORDINATE)])
@@ -838,6 +1187,7 @@ class RegionKernel:
         return float(
             region_energy(
                 self.ca,
+                self.geometry,
                 np.ascontiguousarray(n_live),
                 np.ascontiguousarray(c_live),
                 np.ascontiguousarray(azimuths),
@@ -850,6 +1200,13 @@ class RegionKernel:
                 self.clash_weight,
                 self.rama_weight,
                 self.clash_distance,
+                self._contact2,
+                self._contact_step,
+                self._lo,
+                self._hi,
+                self._prior_az,
+                self._prior_k,
+                self._rama_class,
             )
         )
 
@@ -873,6 +1230,7 @@ class RegionKernel:
             sweeps = sweep + 1
             swept, largest = sweep_region(
                 self.ca,
+                self.geometry,
                 n_live,
                 c_live,
                 o_live,
@@ -888,6 +1246,13 @@ class RegionKernel:
                 self.clash_weight,
                 self.rama_weight,
                 self.clash_distance,
+                self._contact2,
+                self._contact_step,
+                self._lo,
+                self._hi,
+                self._prior_az,
+                self._prior_k,
+                self._rama_class,
             )
             improvement = float("inf") if previous is None else previous - swept
             previous = swept
@@ -898,16 +1263,23 @@ class RegionKernel:
 
 
 def seed_region(
-    ca: np.ndarray, c_xyz: np.ndarray, n_xyz: np.ndarray
+    ca: np.ndarray,
+    c_xyz: np.ndarray,
+    n_xyz: np.ndarray,
+    geometry: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Canonicalize a starting backbone into ``(n_live, c_live, o_live, azimuths)``.
 
     Bit-identical to the seeding :func:`~dodo.construct.backbone_refine.refine_backbone` does with
-    ``_place_unit``/``_place_oxygen``; the equivalence test pins that down.
+    ``_place_unit``/``_place_oxygen``; the equivalence test pins that down. ``geometry`` is each
+    unit's rigid geometry, decided from the trace by
+    :func:`~dodo.construct.backbone_refine.peptide_unit_geometry` when omitted.
     """
-    from .backbone_refine import _azimuth_frame
-    from .ca_backbone import _terminal_oxygen
+    from .backbone_refine import _azimuth_frame, peptide_unit_geometry
+    from .ca_backbone import _end_row, _terminal_oxygen
 
+    if geometry is None:
+        geometry, _ = peptide_unit_geometry(np.linalg.norm(np.diff(ca, axis=0), axis=1))
     n_units = ca.shape[0] - 1
     n_live = n_xyz.copy()
     c_live = c_xyz.copy()
@@ -921,12 +1293,15 @@ def seed_region(
             np.arctan2(float(np.dot(radial, second)), float(np.dot(radial, first)))
         )
     for unit in range(n_units):
-        cx, cy, cz, nx, ny, nz = _place(ca[unit], ca[unit + 1], math.radians(azimuths[unit]))
+        cx, cy, cz, nx, ny, nz = _place_unit(
+            ca[unit], ca[unit + 1], math.radians(azimuths[unit]), *geometry[unit]
+        )
         c_live[unit] = (cx, cy, cz)
         n_live[unit + 1] = (nx, ny, nz)
     for unit in range(n_units):
         o_live[unit] = _oxy(ca[unit, 0], ca[unit, 1], ca[unit, 2], *c_live[unit], *n_live[unit + 1])
-    o_live[-1] = _terminal_oxygen(ca[-1], c_live[-1], ca[-2])
+    beyond = ca[-3] if ca.shape[0] >= 3 else None
+    o_live[-1] = _terminal_oxygen(ca[-1], c_live[-1], n_live[-1], _end_row(ca[-1], ca[-2], beyond))
     return n_live, c_live, o_live, azimuths
 
 
@@ -960,7 +1335,7 @@ def refine_region(
         rama_weight=rama_weight,
         rama_table=rama_table,
     )
-    n_live, c_live, o_live, azimuths = seed_region(ca, c_xyz, n_xyz)
+    n_live, c_live, o_live, azimuths = seed_region(ca, c_xyz, n_xyz, refiner.geometry)
     sweeps, converged = refiner.sweep_to_convergence(
         n_live,
         c_live,

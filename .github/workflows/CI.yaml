@@ -7,11 +7,17 @@ name: CI
 # engine-less 12.7 KB wheel went unnoticed for months.
 #
 # Quoted deliberately: "on" cannot then be re-interpreted as a boolean.
+#
+# `push` has no branch filter, also deliberately. It used to list `main` and one feature branch
+# by name; work then moved to a branch with a different name, and from that push onwards nothing
+# ran at all -- the same silence as the `off:` key above, arrived at by a different road. A list
+# of branch names is a list that goes stale, so every push is tested, whatever the branch is
+# called. Pull requests are tested when they target main, which is also how a contribution from
+# a fork (whose pushes never reach this repository) gets a run.
 "on":
   push:
-    branches: [main, v2_nuke_repave]
   pull_request:
-    branches: [main, v2_nuke_repave]
+    branches: [main]
   schedule:
     # Weekly, to catch upstream breakage in the scientific stack rather than
     # discovering it mid-release. Exactly this would have caught the AlphaFold DB
@@ -64,6 +70,18 @@ jobs:
           print('dodo', dodo.__version__, 'imported cleanly')
           "
 
+      - name: Load the data file the walk engine ships
+        # The closure tables are loaded lazily, at the first region that has to close, so a
+        # wheel built without them imports cleanly and fails later, in the user's hands. This
+        # wheel came through the sdist -- the release path -- which the in-tree wheel test does
+        # not exercise.
+        run: |
+          /tmp/clean/bin/python -c "
+          from dodo.engines.closure import tables
+          tables()
+          print('closure tables loaded from the installed wheel')
+          "
+
       - name: Check the CLI entry point resolves
         run: /tmp/clean/bin/dodo --help
 
@@ -103,6 +121,23 @@ jobs:
             python-version: "3.11"
           - os: windows-latest
             python-version: "3.12"
+        include:
+          # One leg installs the optional extras as well.
+          #
+          # `xtc`: without it every test of the XTC reader and writer and of
+          # `dodo add-backbone --trajectory` skips -- 63 of the 64 in test_io_xtc.py when this
+          # was written -- and they skipped on EVERY leg, so the feature had no CI signal at all.
+          #
+          # `crosscheck` (mdtraj, gemmi, biotite): the tests that read DODO's PDB, mmCIF and XTC
+          # output back with software that shares no code with it. Those skipped on every leg
+          # too, so in CI the writers were only ever checked against DODO's own readers.
+          #
+          # `include` adds the key to the one existing leg that matches (it overwrites nothing),
+          # so this is not an extra job; the other legs keep proving that everything else works
+          # with all of these absent, which is what `pip install idptools-dodo` gives a user.
+          - os: ubuntu-latest
+            python-version: "3.12"
+            extras: "test,xtc,crosscheck"
 
     steps:
       - uses: actions/checkout@v4
@@ -118,7 +153,15 @@ jobs:
         # With dependencies, unlike the old workflow which ran
         # `pip install . --no-deps` against a conda env that declared no runtime
         # dependencies -- so the one existing test could never have passed.
-        run: python -m pip install -e ".[test]"
+        run: python -m pip install -e ".[${{ matrix.extras || 'test' }}]"
+
+      - name: Confirm the optional extra really installed
+        # A leg that claims to test the extra and silently resolved without it would pass while
+        # skipping everything it exists to run.
+        if: matrix.extras
+        run: >-
+          python -c "import importlib.metadata as m;
+          [print(name, m.version(name)) for name in ('xtclib', 'mdtraj', 'gemmi', 'biotite')]"
 
       - name: Run tests
         # Network tests are deselected here and run in a dedicated job, so a flaky

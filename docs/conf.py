@@ -6,15 +6,18 @@ that does not exist in 2.0.
 
 Two choices worth explaining, because both are load-bearing:
 
-**The API reference is generated, not written.** ``autosummary_generate`` with ``:recursive:``
-walks the real package, so a new module or a new public name appears in the docs without anyone
-remembering to add a page. A hand-maintained file per module drifts within days: both
-``assign_regions_from_spec`` and ``reposition_folded_domains`` became public during a single
-afternoon's work on this branch.
+**The API pages are generated; the list of modules is not.** ``autosummary_generate`` writes one
+page per entry of ``docs/api/index.rst`` from the module's own docstrings, so a new public NAME
+in a listed module appears without anyone adding it. The list of modules is kept by hand, and a
+new public module has to be added to it. It is not ``:recursive:`` on purpose: the package
+``__init__`` files are re-export shims, and walking them documents every re-exported object a
+second time (see the note at the top of ``api/index.rst``).
 
-**sparrow and STARLING are mocked.** Neither is a hard dependency -- sparrow is not on PyPI and
-STARLING is ~2.4 GB of weights -- and a docs build must not need either. DODO imports them lazily
-and inside functions, so autodoc only ever meets them in annotations.
+**sparrow is mocked.** It is a hard dependency of the package, installed from GitHub with it, but
+importing it pulls in torch, and a docs build has no use for either. DODO imports sparrow lazily,
+inside two functions, so autodoc only ever meets it in annotations and the mock costs nothing.
+``starling`` is in the mock list too although nothing in the package imports it; that entry is
+inert.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from __future__ import annotations
 import importlib.metadata
 
 project = "DODO"
-copyright = "2023-2026, Ryan Emenecker - Holehouse Lab"  # noqa: A001
+copyright = "2023-2026, Ryan Emenecker - Holehouse Lab"
 author = "Ryan Emenecker - Holehouse Lab"
 
 # Read the installed version rather than hardcoding one. hatch-vcs derives it from git tags, so

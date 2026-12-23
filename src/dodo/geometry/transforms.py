@@ -62,6 +62,23 @@ _ROTATION_TOLERANCE = 1e-9
 _IDENTITY = np.eye(3)
 _IDENTITY.setflags(write=False)
 
+#: World ``+z``, the fixed source direction of :func:`_rotation_from_z_batch`. Read-only for the
+#: same reason as :data:`_IDENTITY`.
+_Z_AXIS = np.array([0.0, 0.0, 1.0])
+_Z_AXIS.setflags(write=False)
+
+#: Ratio of the second singular value of a :func:`superpose` covariance to the first, at or
+#: below which the covariance is treated as rank one -- two point pairs, or collinear points.
+#:
+#: MEASURED on both sides. An *exactly* rank-one covariance does not come out with a second
+#: singular value of zero: over 240,000 two-pair and exactly-collinear problems, with centroids
+#: from 100 to 100,000 A off the origin, the worst ratio was 5.3e-16. Real, non-degenerate
+#: geometry sits a long way above that: three points with the third just 0.001 A -- one unit in
+#: the last place of a PDB coordinate -- off a 10 A line give 3.3e-9. So 1e-12 is three orders
+#: clear of rounding on one side and three clear of the least non-collinear input a coordinate
+#: file can express on the other.
+_RANK_ONE_TOLERANCE = 1e-12
+
 
 def _as_vector3(vector: np.ndarray | tuple[float, float, float], name: str) -> np.ndarray:
     """Coerce ``vector`` to a finite ``(3,)`` float64 array, or raise."""
@@ -353,6 +370,71 @@ def rotation_between_vectors_batch(
     return result
 
 
+def _rotation_from_z_batch(b: np.ndarray) -> np.ndarray:
+    """:func:`rotation_between_vectors_batch` with the source fixed at world ``+z``, bit for bit.
+
+    Parameters
+    ----------
+    b
+        ``(n, 3)`` target directions.
+
+    Returns
+    -------
+    np.ndarray
+        ``(n, 3, 3)`` proper rotations, byte-identical to
+        ``rotation_between_vectors_batch((0, 0, 1), b)`` -- signed zeros included.
+
+    Raises
+    ------
+    GeometryError
+        Exactly when the general function would, with the same message, because every input
+        this fast path does not handle is handed to it.
+
+    Notes
+    -----
+    This is the walk's per-residue hot path: one cone template, rotated from ``+z`` onto the
+    last bond of every live conformer. MEASURED for a single conformer, which is the only batch
+    size the pipeline uses: the general function costs 33 us per call, of which the rotation
+    itself (scipy) is under 4 us and ``np.cross`` another 7 -- the rest is argument coercion,
+    broadcasting the source, two finiteness scans and boolean-mask gathers, none of which a
+    fixed, already-unit source needs.
+
+    Nothing is approximated. With the source at ``(0, 0, 1)`` the cross product is spelled out
+    with the very operations ``np.cross`` performs (``a1 * b2 - a2 * b1`` and so on, so even the
+    sign of a zero component agrees), and every later step is the general function's own
+    expression in the same order. Agreement is asserted byte for byte in the geometry tests
+    rather than argued here: a rotation that differed in the last bit would not make any one
+    step wrong, but the walk is chaotic, and a last-bit change measurably diverges a long chain
+    by hundreds of Angstroms for the same seed.
+    """
+    b_arr = np.asarray(b, dtype=np.float64)
+    if b_arr.ndim == 2 and b_arr.shape[1] == 3 and b_arr.shape[0] > 0:
+        b_norm = np.sqrt(np.sum(b_arr * b_arr, axis=1))
+        # A NaN norm compares False and an infinite one is caught by isfinite, so non-finite and
+        # zero-length rows both fall through to the general function, which raises for them.
+        if bool(np.all(b_norm > ZERO_LENGTH_TOLERANCE)) and bool(np.all(np.isfinite(b_norm))):
+            unit_b = b_arr / b_norm[:, None]
+            bx, by, bz = unit_b[:, 0], unit_b[:, 1], unit_b[:, 2]
+            cross = np.empty_like(unit_b)
+            cross[:, 0] = 0.0 * bz - by
+            cross[:, 1] = bx - 0.0 * bz
+            cross[:, 2] = 0.0 * by - 0.0 * bx
+            sine = np.sqrt(np.sum(cross * cross, axis=1))
+            # Any (anti)parallel row sends the whole batch down the general path: it is rare (a
+            # bond within 1e-8 rad of the z axis) and its branches are not worth duplicating.
+            if bool(np.all(sine > _PARALLEL_SIN_TOLERANCE)):
+                cosine = np.clip(np.sum(_Z_AXIS * unit_b, axis=1), -1.0, 1.0)
+                raw = cross / sine[:, None]
+                raw_norm = np.sqrt(np.sum(raw * raw, axis=1))
+                unit_axis = raw / raw_norm[:, None]
+                angle = np.arctan2(sine, cosine)
+                rotations: np.ndarray = np.asarray(
+                    Rotation.from_rotvec(unit_axis * angle[:, None]).as_matrix(), dtype=np.float64
+                )
+                return rotations
+    return rotation_between_vectors_batch(_Z_AXIS, b_arr)
+
+
 def align_frame(
     origin: np.ndarray | tuple[float, float, float],
     direction: np.ndarray | tuple[float, float, float],
@@ -516,9 +598,33 @@ def superpose(
     preserved, chirality inverted, and nothing downstream able to tell. Negating the last
     singular direction gives the best *proper* rotation instead.
 
-    With fewer than three points the rotation is underdetermined and this returns the minimal
-    one -- for a single point, the identity and a pure translation. That is deliberate: the
-    remaining freedom belongs to the caller, who spends it on avoiding clashes.
+    **With fewer than three points -- or with collinear ones -- the rotation is underdetermined,
+    and this returns the minimal one.** For a single point that is the identity and a pure
+    translation. For two pairs, or any collinear set, the fit fixes only where one direction
+    goes: every rotation taking that direction onto its target fits equally well, and they
+    differ by a free spin about it. The one returned is the smallest, about the axis
+    perpendicular to both directions, so point sets that already coincide get the identity.
+    That is deliberate: the remaining freedom belongs to the caller, who spends it on avoiding
+    clashes.
+
+    It has to be chosen explicitly, because the SVD does not choose it. A rank-one covariance
+    has a two-dimensional null space on each side, LAPACK fills the two with unrelated bases,
+    and ``V U^T`` then carries whatever spin lies between them. MEASURED on the version of this
+    function that left it to the SVD: two *identical* point pairs came back rotated by 149.5
+    degrees, and of 257 calls made while rebuilding the dnmt3a dimer -- every one a
+    two-constraint unit -- 236 turned the unit further than the fit required, by a median of 86
+    degrees against 3.9 needed. Each such spin swings a folded domain about the line through its
+    attachment points for no reason; taking the minimal rotation instead cut the placement
+    attempts for those units from 210 to 117 over 24 seeds.
+
+    Raises
+    ------
+    GeometryError
+        If the two sets do not share shape ``(n, 3)`` with ``n >= 1``, if any coordinate or
+        weight is not finite, if the weights are the wrong length or negative, or if they sum
+        to zero. Non-finite coordinates are refused here rather than handed to the SVD, which
+        answers them with a :class:`numpy.linalg.LinAlgError` that no ``except DodoError``
+        in the pipeline would catch.
     """
     moving = np.atleast_2d(np.asarray(moving, dtype=np.float64))
     target = np.atleast_2d(np.asarray(target, dtype=np.float64))
@@ -529,6 +635,13 @@ def superpose(
         )
     if moving.shape[0] == 0:
         raise GeometryError("superpose needs at least one point pair.")
+    for name, points in (("moving", moving), ("target", target)):
+        if not np.all(np.isfinite(points)):
+            bad = int(np.count_nonzero(~np.all(np.isfinite(points), axis=1)))
+            raise GeometryError(
+                f"superpose: {name} contains non-finite values in {bad} of {points.shape[0]} "
+                f"rows. A rigid fit to a NaN or infinite coordinate is undefined."
+            )
 
     if weights is None:
         weight = np.ones(moving.shape[0], dtype=np.float64)
@@ -538,6 +651,8 @@ def superpose(
             raise GeometryError(
                 f"superpose got {weight.shape[0]} weights for {moving.shape[0]} points."
             )
+        if not np.all(np.isfinite(weight)):
+            raise GeometryError("superpose weights must be finite.")
         if np.any(weight < 0):
             raise GeometryError("superpose weights must be non-negative.")
     total = float(weight.sum())
@@ -550,7 +665,17 @@ def superpose(
         return _IDENTITY.copy(), target_centre - moving_centre
 
     covariance = (weight[:, None] * (moving - moving_centre)).T @ (target - target_centre)
-    u, _, vt = np.linalg.svd(covariance)
+    u, singular, vt = np.linalg.svd(covariance)
+    if singular[1] <= _RANK_ONE_TOLERANCE * singular[0]:
+        # Rank one, or rank zero when every point of either set sits on its centroid. The
+        # leading singular pair is the one direction the fit determines -- u[:, 0] in the moving
+        # set goes to vt[0] in the target, and the SVD fixes their signs jointly -- so the
+        # minimal rotation between them is the answer. With no direction at all there is
+        # nothing to rotate onto, and the identity is the minimal rotation.
+        minimal = (
+            rotation_between_vectors(u[:, 0], vt[0]) if singular[0] > 0.0 else _IDENTITY.copy()
+        )
+        return minimal, target_centre - minimal @ moving_centre
     correction = np.eye(3)
     correction[2, 2] = np.sign(np.linalg.det(vt.T @ u.T)) or 1.0
     rotation = vt.T @ correction @ u.T

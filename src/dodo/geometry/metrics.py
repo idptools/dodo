@@ -58,6 +58,16 @@ ViolationKind = Literal[
 #: than allowed to surface as NaN.
 COINCIDENT_TOLERANCE = 1e-9
 
+#: Relative margin added to the clash radius when the KD-tree is asked for candidate pairs.
+#:
+#: The tree only *nominates* pairs; whether a nominated pair is a clash is then decided on a
+#: separation computed with numpy, in the same arithmetic the walk engine uses when it accepts a
+#: candidate. The margin exists because the tree's own distance arithmetic is not numpy's, and
+#: MEASURED over a million pairs placed within 4 ulps of the radius the two disagree about
+#: which side a pair is on in 32 of them. Asking for slightly too much and filtering makes the
+#: verdict independent of that; 1e-9 is seven orders above an ulp and costs nothing.
+_PAIR_QUERY_MARGIN = 1e-9
+
 #: Slack applied to the pseudo-angle window before flagging a violation, in degrees.
 #:
 #: The generation grid contains the window endpoints exactly (91 and 150 degrees), and a
@@ -91,6 +101,25 @@ def _require_finite(coords: np.ndarray, name: str) -> None:
             f"NaN yields NaN; use validate_ca_trace if you want this reported rather than "
             f"raised."
         )
+
+
+def _describe_separation(separation: float, limit: float) -> tuple[str, str]:
+    """Format a separation and the limit it falls below so that the two read differently.
+
+    Three decimals for the separation and two for the limit is what every message here has
+    always used, and it is enough almost always. It is not enough for a pair a hair inside the
+    limit: 3.19996 A against 3.20 A would print as "3.200 A apart, closer than the 3.20 A clash
+    distance", which is true and reads as a contradiction. In that case both are printed to
+    however many decimals it takes to tell them apart.
+    """
+    shown, bound = f"{separation:.3f}", f"{limit:.2f}"
+    if float(shown) < float(bound):
+        return shown, bound
+    for decimals in range(4, 18):
+        shown, bound = f"{separation:.{decimals}f}", f"{limit:.{decimals}f}"
+        if float(shown) < float(bound):
+            break
+    return shown, bound
 
 
 def ca_bond_lengths(ca_coords: np.ndarray) -> np.ndarray:
@@ -411,6 +440,22 @@ def validate_ca_trace(
         a trace DODO did not generate: real structures populate the full 75-179 degree
         range, and flagging an experimentally observed 80 degree angle as invalid would
         be measuring the input against the generator's taste rather than against physics.
+    clash_distance
+        Two residues more than ``exclude_within`` apart along the chain clash when they are
+        *closer than* this, in Angstroms. Defaults to
+        :data:`dodo.constants.CA_CLASH_DISTANCE`; ``0`` switches the check off.
+
+        Strictly closer: a pair at exactly this distance is clear. That is the rule the walk
+        engine applies when it places a residue (a candidate at or beyond the distance is
+        accepted), and the two have to agree -- this function is the audit of that engine's
+        output, and an audit with a different boundary rejects what the generator was right
+        to build. It used to differ: pairs came straight from a KD-tree radius query, which
+        includes its boundary, so a pair at exactly 3.20 A was reported as "closer than the
+        3.20 A clash distance".
+    exclude_within
+        Residue separation at or below which a pair is never a clash. Defaults to
+        :data:`dodo.constants.CLASH_EXCLUDE_WITHIN_RESIDUES`: bonded neighbours sit one bond
+        length apart and next-nearest neighbours are fixed by the pseudo-angle.
     residue_offset
         Added to every residue index in the report. Pass ``span.start`` when validating a
         region in isolation so that the violations name residues in the structure's own
@@ -563,13 +608,26 @@ def validate_ca_trace(
         finite_rows = np.flatnonzero(np.all(np.isfinite(array), axis=1))
         if finite_rows.size > exclude_within + 1:
             tree = cKDTree(array[finite_rows])
-            for local_i, local_j in tree.query_pairs(clash_distance):
-                row_a = int(finite_rows[local_i])
-                row_b = int(finite_rows[local_j])
-                if abs(row_a - row_b) <= exclude_within:
-                    continue
-                separation = float(np.linalg.norm(array[row_a] - array[row_b]))
-                low_index, high_index = sorted((row_a + residue_offset, row_b + residue_offset))
+            # The tree nominates, numpy decides; see _PAIR_QUERY_MARGIN. Each nominated pair
+            # comes back once, lower row first, because finite_rows is ascending.
+            nominated = tree.query_pairs(
+                clash_distance * (1.0 + _PAIR_QUERY_MARGIN), output_type="ndarray"
+            )
+            first = finite_rows[nominated[:, 0]]
+            second = finite_rows[nominated[:, 1]]
+            apart = (second - first) > exclude_within
+            first, second = first[apart], second[apart]
+            offsets = array[first] - array[second]
+            separations = np.sqrt(np.sum(offsets * offsets, axis=1))
+            clashing = separations < clash_distance
+            first, second, separations = first[clashing], second[clashing], separations[clashing]
+            # Reported in (lower residue, higher residue) order, so that two reports of the
+            # same trace list the same pairs in the same order.
+            for k in np.lexsort((second, first)):
+                separation = float(separations[k])
+                low_index = int(first[k]) + residue_offset
+                high_index = int(second[k]) + residue_offset
+                shown, bound = _describe_separation(separation, clash_distance)
                 violations.append(
                     TraceViolation(
                         kind="steric_clash",
@@ -578,8 +636,8 @@ def validate_ca_trace(
                         low=clash_distance,
                         high=None,
                         message=(
-                            f"residues {low_index} and {high_index} are {separation:.3f} A "
-                            f"apart, closer than the {clash_distance:.2f} A clash distance"
+                            f"residues {low_index} and {high_index} are {shown} A "
+                            f"apart, closer than the {bound} A clash distance"
                             + (
                                 " -- they are effectively the same point"
                                 if separation < 0.5

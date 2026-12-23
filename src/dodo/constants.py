@@ -70,13 +70,6 @@ CA_CA_BOND_TOLERANCE: Final[float] = 0.10
 #: exclusion makes many closures geometrically impossible. 3.2 is the compromise.
 CA_CLASH_DISTANCE: Final[float] = 3.20
 
-#: Relaxation ladder applied when no candidate satisfies CA_CLASH_DISTANCE.
-#:
-#: CHOICE. Tried in order; the first value yielding a non-empty candidate set wins.
-#: Accepting a mild clash is strictly better than aborting the build, but the caller
-#: is told which rung was used so it can be reported rather than hidden.
-CLASH_RELAXATION_LADDER: Final[tuple[float, ...]] = (3.20, 2.80, 2.50, 2.00)
-
 #: Residue separation below which a CA pair is exempt from clash checking.
 #:
 #: DERIVED from chain connectivity: ``|i-j| == 1`` are covalently bonded at 3.8 A and
@@ -183,9 +176,6 @@ CA_C_O_ANGLE: Final[float] = 120.8  # MEASURED, degrees
 #: the window the coupled-clash polish already enforces on the atoms it moves.
 N_CA_C_WINDOW_MIN: Final[float] = 80.0
 N_CA_C_WINDOW_MAX: Final[float] = 160.0
-
-#: Backbone omega dihedral for a trans peptide, in degrees. MEASURED.
-OMEGA_TRANS: Final[float] = 180.0
 
 # ---------------------------------------------------------------------------
 # Region identification
@@ -511,6 +501,40 @@ THREE_TO_ONE: Final[dict[str, str]] = {
     "MLY": "K",  # methyllysine
     "CSO": "C",  # oxidized cysteine
     "CME": "C",  # modified cysteine
+    # More modified residues that deposited structures carry inside the polymer. The readers
+    # keep any residue the file places in a chain, so without an entry here one of these reads
+    # as 'X' and the dimension predictor has to guess at it. Each parent below was checked
+    # against gemmi's tabulated residues (gemmi.find_tabulated_residue(name).one_letter_code),
+    # not written from memory.
+    "KCX": "K",  # lysine NZ-carboxylic acid
+    "M3L": "K",  # N-trimethyllysine
+    "ALY": "K",  # N6-acetyllysine
+    "MLZ": "K",  # N-methyllysine
+    "LLP": "K",  # lysine-pyridoxal-5'-phosphate
+    "CSD": "C",  # cysteine sulfinic acid
+    "OCS": "C",  # cysteine sulfonic acid
+    "CSX": "C",  # S-oxycysteine
+    "CAS": "C",  # S-(dimethylarsenic)cysteine
+    "CSS": "C",  # S-mercaptocysteine
+    "NEP": "H",  # N1-phosphonohistidine
+    "FME": "M",  # N-formylmethionine
+    "PCA": "E",  # pyroglutamic acid
+    # Force-field names for protonation and disulfide states of standard residues. MD packages
+    # write these in ATOM records, so a structure that has been through Amber or CHARMM arrives
+    # with them. Reading one as unknown turned every histidine of such a file into 'X', which
+    # then stopped the rebuild at the dimension predictor. They are the standard residue with a
+    # different hydrogen count, and DODO does not model hydrogens.
+    "HID": "H",  # Amber: histidine, delta-protonated
+    "HIE": "H",  # Amber: histidine, epsilon-protonated
+    "HIP": "H",  # Amber: histidine, doubly protonated
+    "HSD": "H",  # CHARMM: histidine, delta-protonated
+    "HSE": "H",  # CHARMM: histidine, epsilon-protonated
+    "HSP": "H",  # CHARMM: histidine, doubly protonated
+    "CYX": "C",  # Amber: cysteine in a disulfide
+    "CYM": "C",  # Amber: deprotonated cysteine
+    "ASH": "D",  # Amber: protonated aspartate
+    "GLH": "E",  # Amber: protonated glutamate
+    "LYN": "K",  # Amber: neutral lysine
     "UNK": "X",
 }
 
@@ -581,31 +605,6 @@ ANCHOR_ALWAYS_EXEMPT_ATOMS: Final[frozenset[str]] = frozenset({"CA"})
 #: Per-residue additions to :data:`ANCHOR_EXEMPT_ATOMS`. See above for the measurement.
 ANCHOR_EXEMPT_ATOMS_BY_RESIDUE: Final[dict[str, frozenset[str]]] = {
     "PRO": frozenset({"CD"}),
-}
-
-#: Heavy-atom counts per residue, used to normalize the contact score. DERIVED by
-#: counting non-hydrogen atoms in each standard residue.
-HEAVY_ATOM_COUNTS: Final[dict[str, int]] = {
-    "GLY": 4,
-    "ALA": 5,
-    "SER": 6,
-    "CYS": 6,
-    "PRO": 7,
-    "VAL": 7,
-    "THR": 7,
-    "MET": 8,
-    "ASN": 8,
-    "LEU": 8,
-    "ILE": 8,
-    "ASP": 8,
-    "LYS": 9,
-    "GLU": 9,
-    "GLN": 9,
-    "HIS": 10,
-    "PHE": 11,
-    "TYR": 12,
-    "ARG": 11,
-    "TRP": 14,
 }
 
 

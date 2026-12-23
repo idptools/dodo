@@ -1,24 +1,29 @@
-# Compiling dodo's Documentation
+# Building DODO's documentation
 
-The docs for this project are built with [Sphinx](http://www.sphinx-doc.org/en/master/).
-To compile the docs, first ensure that Sphinx and the ReadTheDocs theme are installed.
+The documentation is built with [Sphinx](https://www.sphinx-doc.org/), the
+[furo](https://github.com/pradyunsg/furo) theme and
+[MyST](https://myst-parser.readthedocs.io/) for the Markdown pages. The API reference is generated
+from the docstrings by autosummary, from the list of modules in `api/index.rst`.
 
+Install the package with its `docs` extra, from the top of the repository:
 
 ```bash
-conda install sphinx sphinx_rtd_theme 
+python -m pip install -e ".[docs]"
 ```
 
+Then build, with warnings as errors — the same command CI runs:
 
-Once installed, you can use the `Makefile` in this directory to compile static HTML pages by
 ```bash
-make html
+python -m sphinx -b html -W docs docs/_build/html
 ```
 
-The compiled docs will be in the `_build` directory and can be viewed by opening `index.html` (which may itself 
-be inside a directory called `html/` depending on what version of Sphinx is installed).
+Open `docs/_build/html/index.html`. Both `docs/_build/` and the generated `docs/api/generated/`
+are git-ignored.
 
+The pages are `index.md`, `algorithm.md`, `guide.md` and `validation.md`, configured by
+`conf.py`. Every `python` fence in `guide.md` and `index.md`, and in the top-level `README.md`,
+is executed by `tests/unit/test_documentation.py`, so an example that stops working fails the
+suite. Shell fences are not executed by anything; run them when you change them.
 
-A configuration file for [Read The Docs](https://readthedocs.org/) (readthedocs.yaml) is included in the top level of the repository. To use Read the Docs to host your documentation, go to https://readthedocs.org/ and connect this repository. You may need to change your default branch to `main` under Advanced Settings for the project.
-
-If you would like to use Read The Docs with `autodoc` (included automatically) and your package has dependencies, you will need to include those dependencies in your documentation yaml file (`docs/requirements.yaml`).
-
+[Read the Docs](https://readthedocs.org/) builds the same pages from `readthedocs.yml` at the top
+of the repository, which installs the package with the `docs` extra and fails on warnings.

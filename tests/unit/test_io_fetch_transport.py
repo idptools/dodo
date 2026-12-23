@@ -203,3 +203,112 @@ class TestCacheGeneration:
         monkeypatch.setenv("DODO_CACHE_DIR", "/tmp/dodo-test-cache")
         resolved = fetch.default_cache_dir()
         assert resolved == Path("/tmp/dodo-test-cache") / fetch.CACHE_GENERATION
+
+
+def _serve_in_turn(responses: list[bytes]) -> tuple[int, list[str]]:
+    """Serve one canned response per connection, in order, on an ephemeral port.
+
+    ``{port}`` in a response is replaced by the port. Returns the port and a list that fills
+    with the request line and ``Host`` header of each request as it arrives.
+    """
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(len(responses))
+    port = int(server.getsockname()[1])
+    seen: list[str] = []
+
+    def run() -> None:
+        try:
+            for response in responses:
+                conn, _ = server.accept()
+                request = conn.recv(65535).decode("latin-1").splitlines()
+                host = next(line for line in request if line.lower().startswith("host:"))
+                seen.append(f"{request[0]} | {host}")
+                conn.sendall(response.replace(b"{port}", str(port).encode()))
+                conn.close()
+        except OSError:
+            pass
+        finally:
+            server.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    return port, seen
+
+
+def _through_dodos_opener(port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send DODO's next request to the local server, through DODO's own ``_urlopen``.
+
+    Only the first hop is swapped for the loopback address; what happens when that hop answers
+    with a redirect is left entirely to the code under test.
+    """
+    real = fetch._urlopen
+    local = urllib.request.Request(f"http://127.0.0.1:{port}/download/1ABC.pdb")
+    monkeypatch.setattr(fetch, "_urlopen", lambda _request, timeout: real(local, timeout))
+
+
+class TestRedirects:
+    """A redirect target is a URL out of a remote response, and gets the allowlist check too.
+
+    The check was applied to the URL DODO asked for and to nothing after it. ``urllib`` follows
+    redirects by itself, so an allowed host that answered 302 sent the request -- and the file
+    that landed in the cache -- to any host, over plain http.
+    """
+
+    REDIRECT = (
+        b"HTTP/1.1 302 Found\r\n"
+        b"Location: http://localhost:{port}/elsewhere/other.pdb\r\n"
+        b"Content-Length: 0\r\n\r\n"
+    )
+    FILE = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(BODY) + BODY
+
+    def test_a_redirect_off_the_allowlist_is_refused_and_nothing_is_cached(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        port, seen = _serve_in_turn([self.REDIRECT, self.FILE])
+        _through_dodos_opener(port, monkeypatch)
+        destination = tmp_path / "out.pdb"
+        with pytest.raises(RetrievalError, match="Refusing to fetch 'http://localhost"):
+            fetch._download_to(ALLOWED_URL, destination, timeout=10.0)
+        assert not destination.exists()
+        assert not list(tmp_path.iterdir()), "no partial file may survive either"
+        assert len(seen) == 1, "the redirect target must never have been requested"
+
+    def test_fetch_pdb_reports_it_as_a_retrieval_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        port, _ = _serve_in_turn([self.REDIRECT, self.FILE])
+        _through_dodos_opener(port, monkeypatch)
+        with pytest.raises(RetrievalError, match="Refusing to fetch"):
+            fetch.fetch_pdb("1ABC", format="pdb", cache_dir=tmp_path)
+        assert not list((tmp_path / "pdb").glob("*"))
+
+    def test_a_redirect_that_stays_on_the_allowlist_is_followed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With the loopback names on the allowlist, the same redirect is an ordinary one."""
+        monkeypatch.setattr(fetch, "_ALLOWED_HOSTS", frozenset({"localhost", "127.0.0.1"}))
+        monkeypatch.setattr(fetch, "_ALLOWED_SCHEMES", frozenset({"http"}))
+        port, seen = _serve_in_turn([self.REDIRECT, self.FILE])
+        destination = tmp_path / "out.pdb"
+        fetch._download_to(f"http://127.0.0.1:{port}/download/1ABC.pdb", destination, timeout=10.0)
+        assert destination.read_bytes() == BODY
+        assert [line.split(" | ")[1] for line in seen] == [
+            f"Host: 127.0.0.1:{port}",
+            f"Host: localhost:{port}",
+        ]
+
+    def test_every_hop_is_checked_not_only_the_first_redirect(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Allowed, allowed, then not: the chain is cut at the hop that leaves the allowlist."""
+        monkeypatch.setattr(fetch, "_ALLOWED_HOSTS", frozenset({"127.0.0.1"}))
+        monkeypatch.setattr(fetch, "_ALLOWED_SCHEMES", frozenset({"http"}))
+        stay = (
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/second\r\n"
+            b"Content-Length: 0\r\n\r\n"
+        )
+        port, seen = _serve_in_turn([stay, self.REDIRECT, self.FILE])
+        with pytest.raises(RetrievalError, match="Refusing to fetch 'http://localhost"):
+            fetch._download_to(f"http://127.0.0.1:{port}/first", tmp_path / "out.pdb", timeout=10.0)
+        assert len(seen) == 2

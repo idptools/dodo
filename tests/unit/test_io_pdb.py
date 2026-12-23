@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from dodo.constants import THREE_TO_ONE
 from dodo.exceptions import (
     EmptyStructureError,
     MalformedRecordError,
@@ -919,3 +920,458 @@ class TestRealFiles:
             s.validate()
             assert s.ca_indices.shape == (s.n_residues,)
             assert not np.isnan(s.xyz).any()
+
+
+# ---------------------------------------------------------------------------
+# Which HETATM records belong to a chain: decided from the file, not from the name
+# ---------------------------------------------------------------------------
+
+
+def residue_lines(
+    name: str, number: int, *, record: str = "ATOM", chain_id: str = "A", first_serial: int = 1
+) -> list[str]:
+    """One residue with a backbone N, CA and C, 3.8 A along x from its predecessor."""
+    x = 3.8 * number
+    return [
+        atom_line(
+            record=record,
+            serial=f"{first_serial + i:>5}",
+            name=atom,
+            res_name=name,
+            chain_id=chain_id,
+            res_seq=f"{number:>4}",
+            x=x + dx,
+            element=element,
+        )
+        for i, (atom, element, dx) in enumerate(
+            ((" N  ", " N", 0.0), (" CA ", " C", 1.45), (" C  ", " C", 2.5))
+        )
+    ]
+
+
+#: A modified residue DODO has no one-letter code for: sulfotyrosine. See
+#: ``TestPolymerMembership.test_the_example_residue_really_is_outside_the_table``.
+UNTABULATED = "TYS"
+
+
+def seqres(chain_id: str, names: list[str]) -> str:
+    return f"SEQRES   1 {chain_id} {len(names):>4}  " + " ".join(f"{name:>3}" for name in names)
+
+
+class TestPolymerMembership:
+    """A HETATM group is a residue of a chain when the file says so, and a ligand when it does not.
+
+    The reader used to decide by residue name alone: in ``THREE_TO_ONE`` meant polymer, anything
+    else meant ligand. Both halves were wrong on files as the RCSB writes them.
+    """
+
+    def test_a_free_amino_acid_after_ter_is_a_ligand_not_a_second_chain(self) -> None:
+        """A bound glutamate shares the protein's chain id, and came back as a chain of its own.
+
+        It then carried the protein's SEQRES, and ``rebuild(fill_missing=True)`` grew a second
+        copy of the protein around it -- or, with backbone placement on, raised
+        ``ValueError: zip() argument 2 is shorter than argument 1``.
+        """
+        lines = [
+            seqres("A", ["GLY", "GLU", "ALA"]),
+            *residue_lines("GLY", 1),
+            *residue_lines("GLU", 2, first_serial=4),
+            *residue_lines("ALA", 3, first_serial=7),
+            "TER      10      ALA A   3",
+            *residue_lines("GLU", 501, record="HETATM", first_serial=11),
+            "END",
+        ]
+        s = parse_pdb_lines(lines)
+        assert [(chain.chain_id, len(chain)) for chain in s.chains] == [("A", 3)]
+        assert s.residue_number.tolist() == [1, 2, 3]
+        assert s.chains[0].full_sequence == "GEA"
+        ligand_note = next(note for note in s.notes if "amino-acid ligand" in note)
+        assert "GLU x3" in ligand_note and "TER" in ligand_note
+
+    def test_the_example_residue_really_is_outside_the_table(self) -> None:
+        """The premise of every test here that says "a residue DODO has no letter for".
+
+        Those tests used KCX and M3L until both were given a one-letter code; after that a
+        HETATM KCX was kept for its name alone and the tests no longer reached the rule they
+        were written for. ``UNTABULATED`` is sulfotyrosine, which gemmi tabulates as an amino
+        acid (parent TYR), so the example is a real modified residue.
+        """
+        assert UNTABULATED not in THREE_TO_ONE
+        assert THREE_TO_ONE["KCX"] == "K"
+
+    def test_a_modified_residue_named_in_modres_is_kept(self) -> None:
+        """A HETATM residue DODO has no letter for, at the C-terminus: only MODRES places it.
+
+        No SEQRES, and no ATOM record of the chain after it. Without the MODRES record it is
+        indistinguishable from a ligand and is dropped; with it, it is a residue of the chain,
+        kept, and reads ``X``. It used to be deleted either way, leaving a hole in the chain.
+        """
+        records = [
+            *residue_lines("GLY", 1),
+            *residue_lines("ALA", 2, first_serial=4),
+            *residue_lines(UNTABULATED, 3, record="HETATM", first_serial=7),
+            "TER",
+        ]
+        assert parse_pdb_lines(records).residue_name.tolist() == ["GLY", "ALA"]
+        modres = f"MODRES 9XYZ {UNTABULATED} A    3  TYR  O-SULFO-L-TYROSINE"
+        s = parse_pdb_lines([modres, *records])
+        assert s.residue_name.tolist() == ["GLY", "ALA", UNTABULATED]
+        assert s.sequence == "GAX"
+        assert any(f"{UNTABULATED} x3" in note and "kept" in note for note in s.notes)
+
+    def test_a_modified_residue_named_in_seqres_is_kept_even_at_the_c_terminus(self) -> None:
+        """No MODRES, no ATOM record after it: SEQRES alone places it in the chain."""
+        lines = [
+            seqres("A", ["GLY", "ALA", UNTABULATED]),
+            *residue_lines("GLY", 1),
+            *residue_lines("ALA", 2, first_serial=4),
+            *residue_lines(UNTABULATED, 3, record="HETATM", first_serial=7),
+            "TER",
+        ]
+        s = parse_pdb_lines(lines)
+        assert s.residue_name.tolist() == ["GLY", "ALA", UNTABULATED]
+        assert s.chains[0].full_sequence == "GAX"
+
+    def test_a_hetatm_group_inside_a_chain_is_kept_with_no_header_at_all(self) -> None:
+        """Header-less files are common. ATOM records of the same chain on both sides place it."""
+        lines = [
+            *residue_lines("GLY", 1),
+            *residue_lines(UNTABULATED, 2, record="HETATM", first_serial=4),
+            *residue_lines("ALA", 3, first_serial=7),
+        ]
+        s = parse_pdb_lines(lines)
+        assert s.residue_name.tolist() == ["GLY", UNTABULATED, "ALA"]
+
+    def test_a_modified_residue_in_the_table_reads_as_its_parents_letter(self) -> None:
+        """KCX is carbamylated lysine: ``K`` in the chain's sequence and in its SEQRES."""
+        lines = [
+            seqres("A", ["GLY", "KCX", UNTABULATED]),
+            *residue_lines("GLY", 1),
+            *residue_lines("KCX", 2, record="HETATM", first_serial=4),
+            *residue_lines(UNTABULATED, 3, record="HETATM", first_serial=7),
+            "TER",
+        ]
+        s = parse_pdb_lines(lines)
+        assert s.residue_name.tolist() == ["GLY", "KCX", UNTABULATED]
+        assert s.sequence == "GKX"
+        assert s.chains[0].full_sequence == "GKX"
+        kept = next(note for note in s.notes if "no one-letter code" in note)
+        assert "KCX" not in kept, "KCX has a letter; only the residue without one is remarked on"
+
+    def test_a_ligand_that_follows_the_chain_with_no_ter_is_still_a_ligand(self) -> None:
+        """No TER, no SEQRES, same chain id: nothing places it in the chain, so it stays out.
+
+        The guard on the rule above. Without it, every ligand in a file that has no TER
+        records would become a residue.
+        """
+        lines = [
+            *residue_lines("GLY", 1),
+            *residue_lines("ALA", 2, first_serial=4),
+            *residue_lines("SAM", 301, record="HETATM", first_serial=7),
+        ]
+        s = parse_pdb_lines(lines)
+        assert s.residue_name.tolist() == ["GLY", "ALA"]
+        assert any(
+            "SAM x3" in note and "not a recognized polymer residue" in note for note in s.notes
+        )
+
+    def test_a_hetatm_group_absent_from_the_chains_seqres_is_a_ligand(self) -> None:
+        """Before the TER, with a backbone of its own -- and SEQRES does not list it."""
+        lines = [
+            seqres("A", ["GLY", "ALA"]),
+            *residue_lines("GLY", 1),
+            *residue_lines("ALA", 2, first_serial=4),
+            *residue_lines("SAM", 301, record="HETATM", first_serial=7),
+            "TER",
+        ]
+        s = parse_pdb_lines(lines)
+        assert s.residue_name.tolist() == ["GLY", "ALA"]
+
+    def test_a_capping_group_is_dropped_and_said_to_be(self) -> None:
+        """ACE is in SEQRES and sits in the chain, and is not a residue: it has no alpha carbon.
+
+        Kept, it would be a residue with no CA, and one of those makes region identification
+        refuse the whole structure.
+        """
+        cap = atom_line(record="HETATM", name=" C  ", res_name="ACE", res_seq="   0")
+        lines = [
+            seqres("A", ["ACE", "GLY", "ALA"]),
+            cap,
+            *residue_lines("GLY", 1, first_serial=2),
+            *residue_lines("ALA", 2, first_serial=5),
+            "TER",
+        ]
+        s = parse_pdb_lines(lines)
+        assert s.residue_name.tolist() == ["GLY", "ALA"]
+        assert s.ca_indices.shape == (2,)
+        assert any("ACE x1" in note and "no alpha carbon" in note for note in s.notes)
+
+    def test_a_second_chain_of_the_same_id_may_open_with_a_hetatm_residue(self) -> None:
+        """After chain A's TER, a selenomethionine followed by ATOM records opens another chain A.
+
+        The rule that makes a HETATM group after TER a ligand must not take the first residue
+        off a chain that merely reuses the id.
+        """
+        lines = [
+            *residue_lines("GLY", 1),
+            *residue_lines("ALA", 2, first_serial=4),
+            "TER",
+            *residue_lines("MSE", 1, record="HETATM", first_serial=8),
+            *residue_lines("ALA", 2, first_serial=11),
+            "TER",
+        ]
+        s = parse_pdb_lines(lines)
+        assert [(chain.chain_id, chain.sequence) for chain in s.chains] == [
+            ("A", "GA"),
+            ("A", "MA"),
+        ]
+
+    def test_amber_and_charmm_residue_names_are_standard_residues(self) -> None:
+        """HIE, HSD and CYX are histidine and cysteine under a force field's names.
+
+        They are ATOM records and were always kept, but read as ``X``; and ``X`` in a region to
+        be rebuilt stopped the dimension predictor with ``Invalid amino acid detected: X``.
+        """
+        lines = [
+            *residue_lines("HIE", 1),
+            *residue_lines("HSD", 2, first_serial=4),
+            *residue_lines("CYX", 3, first_serial=7),
+        ]
+        s = parse_pdb_lines(lines)
+        assert s.sequence == "HHC"
+        assert not any("unrecognized residue name" in note for note in s.notes)
+
+
+class TestChainsThatShareAnId:
+    def test_three_ter_separated_chains_raise_no_false_alarm(self) -> None:
+        """Three copies of chain A, each closed by TER, are three chains and nothing is wrong.
+
+        A two-state marker kept neighbours apart but gave the first and third the same label,
+        so the reader reported their residues as "in more than one run ... out of order" --
+        and printed the marker, a control character, in the note.
+        """
+        lines: list[str] = []
+        for copy in range(3):
+            lines += [
+                atom_line(serial=f"{3 * copy + i:>5}", res_seq=f"{i:>4}", x=3.8 * i, y=30.0 * copy)
+                for i in (1, 2, 3)
+            ]
+            lines.append("TER")
+        s = parse_pdb_lines(lines)
+        assert [(chain.chain_id, len(chain)) for chain in s.chains] == [("A", 3)] * 3
+        assert not any("more than one run" in note for note in s.notes)
+        assert all(character.isprintable() for note in s.notes for character in note)
+        assert any("2 TER record(s)" in note for note in s.notes)
+
+    def test_records_of_one_chain_split_by_another_with_no_ter_are_still_reported(self) -> None:
+        """A, B, A with no TER anywhere is a file out of order, and the note saying so stays."""
+        lines = [
+            *ca_trace(2, chain_id="A"),
+            *ca_trace(2, chain_id="B"),
+            *ca_trace(2, chain_id="A"),
+        ]
+        s = parse_pdb_lines(lines)
+        assert [chain.chain_id for chain in s.chains] == ["A", "B", "A"]
+        assert any("more than one run" in note and "A:1" in note for note in s.notes)
+
+
+class TestAlternatesGroupedByConformer:
+    def test_a_stretch_written_conformer_by_conformer_is_read_once(self) -> None:
+        """Every altLoc A atom of two residues, then every altLoc B atom of the same two.
+
+        Grouping alternates by contiguous run read the stretch twice -- residues 1, 2, 1, 2 --
+        because within each run only one altLoc ever appears.
+        """
+        lines = [
+            atom_line(serial="    1", alt_loc="A", res_name="SER", res_seq="   1", x=1.0),
+            atom_line(serial="    2", alt_loc="A", res_name="THR", res_seq="   2", x=4.8),
+            atom_line(serial="    3", alt_loc="B", res_name="SER", res_seq="   1", x=1.0, y=1.0),
+            atom_line(serial="    4", alt_loc="B", res_name="THR", res_seq="   2", x=4.8, y=1.0),
+            atom_line(serial="    5", res_name="GLY", res_seq="   3", x=8.6),
+        ]
+        s = parse_pdb_lines(lines)
+        assert s.residue_number.tolist() == [1, 2, 3]
+        assert s.xyz[:, 1].tolist() == [0.0, 0.0, 0.0], "altLoc A is the conformer kept"
+        assert any("Dropped 2 alternate-conformer atom(s)" in note for note in s.notes)
+
+
+class TestNonFiniteCoordinates:
+    @pytest.mark.parametrize("text", ["     nan", "     inf", "    -inf", "  1e999 "])
+    def test_a_non_finite_coordinate_is_refused_with_the_atom_and_the_line(self, text: str) -> None:
+        """``float`` reads all four without complaint.
+
+        The structure was returned holding NaN or infinity, with nothing in its notes, and
+        ``rebuild`` then failed inside a KD-tree: "data must be finite, check for nan or inf
+        values". The writers have always refused to write such a coordinate.
+        """
+        good = atom_line()
+        bad = atom_line(serial="    2", res_seq="   2", res_name="GLY")
+        bad = bad[:30] + text + bad[38:]
+        with pytest.raises(MalformedRecordError) as excinfo:
+            parse_pdb_lines([good, bad])
+        assert excinfo.value.line_number == 2
+        message = str(excinfo.value)
+        assert "'CA'" in message and "GLY A2" in message and "non-finite" in message
+
+    def test_a_non_finite_hydrogen_that_is_dropped_anyway_does_not_stop_the_read(self) -> None:
+        hydrogen = atom_line(serial="    2", name=" HA ", element=" H")
+        hydrogen = hydrogen[:30] + "     nan" + hydrogen[38:]
+        assert parse_pdb_lines([atom_line(), hydrogen]).n_atoms == 1
+
+
+class TestElementColumn:
+    def test_text_that_is_not_an_element_falls_back_to_the_atom_name(self) -> None:
+        """Pre-1996 files carry an entry code and a line number in columns 73-80.
+
+        Past line 999 that puts digits in the element columns. Read as an element, ``10`` kept
+        a hydrogen that should have been dropped and was written back out as ``10``.
+        """
+        lines = [
+            "ATOM   1001  N   THR A   1      17.047  14.099   3.625  1.00 13.79      1CRN1070",
+            "ATOM   1002  CA  THR A   1      16.967  12.784   4.338  1.00 13.79      1CRN1071",
+            "ATOM   1003  HA  THR A   1      15.685  12.755   5.133  1.00 13.79      1CRN1072",
+        ]
+        s = parse_pdb_lines(lines)
+        assert s.atom_name.tolist() == ["N", "CA"], "the hydrogen is recognised and dropped"
+        assert s.element.tolist() == ["N", "C"]
+        assert any("not an element symbol" in note and "10 x3" in note for note in s.notes)
+
+    def test_a_real_two_letter_element_is_still_taken_from_the_column(self) -> None:
+        selenium = atom_line(record="HETATM", name="SE  ", res_name="MSE", element="SE")
+        s = parse_pdb_lines([selenium, atom_line(record="HETATM", serial="    2", res_name="MSE")])
+        assert s.element.tolist() == ["SE", "C"]
+        assert not any("not an element symbol" in note for note in s.notes)
+
+
+class TestTextDecoding:
+    def test_a_utf8_byte_order_mark_does_not_cost_the_first_atom(self, tmp_path: Path) -> None:
+        """A BOM glued itself to the first record name, so a file opening with ATOM lost that atom.
+
+        139 atoms were read from a 140-atom file, with an empty notes list.
+        """
+        path = tmp_path / "bom.pdb"
+        path.write_bytes(b"\xef\xbb\xbf" + ("\n".join(ca_trace(3)) + "\n").encode())
+        assert read_pdb(path).n_atoms == 3
+
+    @pytest.mark.parametrize("mark", ["\ufeff", "\xef\xbb\xbf"])
+    def test_a_byte_order_mark_on_lines_handed_in_directly_is_dropped(self, mark: str) -> None:
+        lines = ca_trace(3)
+        assert parse_pdb_lines([mark + lines[0], *lines[1:]]).n_atoms == 3
+
+    @pytest.mark.parametrize("byte", [b"\x85", b"\x0c", b"\x0b", b"\x1c", b"\x1e"])
+    def test_only_real_line_terminators_end_a_record(self, tmp_path: Path, byte: bytes) -> None:
+        r"""``str.splitlines`` also breaks at form feed, ``\x85`` and four separators.
+
+        ``\x85`` is the second byte of a UTF-8 Angstrom sign, so a REMARK giving a resolution
+        in Angstroms was cut there and its tail became a record of its own -- an ATOM record,
+        if that is what it happened to look like.
+        """
+        tail = atom_line(serial="   99", res_seq="  99").encode()
+        path = tmp_path / "remark.pdb"
+        path.write_bytes(
+            b"REMARK   2 RESOLUTION.    2.00 "
+            + byte
+            + tail
+            + b"\n"
+            + ("\n".join(ca_trace(3))).encode()
+        )
+        assert read_pdb(path).n_atoms == 3
+
+    def test_crlf_and_bare_cr_line_endings_still_read(self, tmp_path: Path) -> None:
+        for ending in (b"\r\n", b"\r"):
+            path = tmp_path / "endings.pdb"
+            path.write_bytes(ending.join(line.encode() for line in ca_trace(3)) + ending)
+            assert read_pdb(path).n_atoms == 3
+
+
+class TestWhatTheNotesSay:
+    def test_per_atom_b_factors_that_will_not_be_written_back_are_noted(self) -> None:
+        """A Structure keeps the alpha carbon's B-factor and occupancy for the whole residue."""
+        lines = [
+            atom_line(serial="    1", name=" N  ", element=" N", b_factor=" 11.00"),
+            atom_line(serial="    2", b_factor=" 22.00"),
+            atom_line(
+                serial="    3", name=" NZ ", element=" N", b_factor=" 88.00", occupancy="  0.50"
+            ),
+        ]
+        s = parse_pdb_lines(lines)
+        assert s.b_factor.tolist() == [22.0]
+        note = next(note for note in s.notes if "Per-atom" in note)
+        assert "B-factors differ between the atoms of 1 residue(s)" in note
+        assert "occupancies differ between the atoms of 1 residue(s)" in note
+
+    def test_uniform_per_residue_values_draw_no_note(self) -> None:
+        """An AlphaFold model: pLDDT is the same on every atom of a residue."""
+        s = read_pdb(DATA / "dnmt3a.pdb")
+        assert not any("Per-atom" in note for note in s.notes)
+
+    def test_a_chain_that_is_not_protein_is_named_as_such(self) -> None:
+        """DNA is read faithfully and is then why ``rebuild`` refuses the structure.
+
+        That refusal lists residues with no CA. The reader says which chain it is and why.
+        """
+        dna = [
+            atom_line(
+                serial=f"{10 + i:>5}",
+                name=" P  ",
+                res_name=name,
+                chain_id="B",
+                res_seq=f"{i + 1:>4}",
+                element=" P",
+            )
+            for i, name in enumerate([" DA", " DT", " DG"])
+        ]
+        s = parse_pdb_lines([*ca_trace(3), "TER", *dna, "TER"])
+        note = next(note for note in s.notes if "is not protein" in note)
+        assert note.startswith("Chain 'B'") and "DA x1" in note and "alpha carbon" in note
+        assert not any("Chain 'A' is not protein" in note for note in s.notes)
+
+
+class TestReadFileLines:
+    """The one way into a file's records, for code outside ``dodo.io`` that needs them."""
+
+    BODY = "REMARK   1 TEXT\n" + "\n".join(ca_trace(2)) + "\nCONECT    1    2\n"
+
+    @pytest.mark.parametrize("name", ["plain.pdb", "plain.pdb.gz"])
+    @pytest.mark.parametrize("packed", [False, True])
+    @pytest.mark.parametrize("marked", [False, True])
+    def test_gzip_and_a_byte_order_mark_are_handled_whatever_the_name(
+        self, tmp_path: Path, name: str, packed: bool, marked: bool
+    ) -> None:
+        from dodo.io import read_file_lines
+
+        raw = (b"\xef\xbb\xbf" if marked else b"") + self.BODY.encode()
+        path = tmp_path / name
+        path.write_bytes(gzip.compress(raw) if packed else raw)
+        lines = read_file_lines(path)
+        assert lines == self.BODY.splitlines()
+        assert parse_pdb_lines(lines).n_atoms == 2
+
+    def test_lines_end_only_where_a_line_ends(self, tmp_path: Path) -> None:
+        from dodo.io import read_file_lines
+
+        path = tmp_path / "remark.pdb"
+        path.write_bytes(b"REMARK   2 RESOLUTION. 2.00 \xc3\x85 AND\x0cMORE\r\nEND\r\n")
+        assert read_file_lines(path) == ["REMARK   2 RESOLUTION. 2.00 \xc3\x85 AND\x0cMORE", "END"]
+
+    def test_failures_are_dodo_errors(self, tmp_path: Path) -> None:
+        from dodo.io import read_file_lines
+
+        with pytest.raises(StructureFileError, match="Could not read"):
+            read_file_lines(tmp_path / "absent.pdb")
+        path = tmp_path / "latin.cif"
+        path.write_bytes(b"data_x\n_a.b 'Z\xeddek'\n")
+        with pytest.raises(StructureFileError, match="Could not decode"):
+            read_file_lines(path, encoding="utf-8")
+        assert read_file_lines(path)[1] == "_a.b 'Z\xeddek'"
+
+    def test_the_content_check_tells_mmcif_from_pdb(self, tmp_path: Path) -> None:
+        """A column-aligned mmCIF row starts with ``ATOM  `` too; STAR constructs decide."""
+        from dodo.io import looks_like_mmcif, read_file_lines, structure_to_cif_text
+
+        assert not looks_like_mmcif(self.BODY.splitlines())
+        cif = tmp_path / "really_cif.pdb"
+        cif.write_bytes(gzip.compress(structure_to_cif_text(parse_pdb_lines(ca_trace(2))).encode()))
+        assert looks_like_mmcif(read_file_lines(cif))
+        assert not looks_like_mmcif([])
+        assert not looks_like_mmcif(["just some text", "and more of it"])

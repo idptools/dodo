@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gzip
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +23,14 @@ from dodo.exceptions import (
     StructureFileError,
     UnsupportedFormatError,
 )
-from dodo.io.cif import parse_cif_text, read_cif, read_unobserved_residues
+from dodo.io.cif import (
+    _EVERY_MODEL,
+    _READ_CATEGORIES,
+    _parse_blocks,
+    parse_cif_text,
+    read_cif,
+    read_unobserved_residues,
+)
 from dodo.structure import Structure
 
 DATA = Path(__file__).resolve().parents[1] / "data" / "structures"
@@ -745,9 +753,9 @@ class TestAlternateLocations:
 class TestFixedWidthStorage:
     """Every identifier is checked against the width ``Structure`` actually stores.
 
-    A clipped identity field merges two distinct residues or chains, which is the exact
-    silent data loss this reader exists to prevent, so those raise. A clipped label is
-    only lossy, so it is noted.
+    A clipped insertion code merges two distinct residues, which is the exact silent data loss
+    this reader exists to prevent, so that raises. A clipped label is only lossy, so it is
+    noted -- by ``Structure`` itself, once. Chain ids are stored whole.
     """
 
     def test_over_wide_insertion_code_raises_rather_than_merging_residues(self) -> None:
@@ -773,15 +781,28 @@ class TestFixedWidthStorage:
         assert s.n_residues == 2
         assert s.insertion_code.tolist() == ["A", "B"]
 
-    def test_over_wide_chain_id_raises(self) -> None:
+    @pytest.mark.parametrize("ids", [("AAAAA", "AAAAB"), ("I0-10", "I0-11")])
+    def test_long_chain_ids_are_read_whole_as_distinct_chains(self, ids: tuple[str, str]) -> None:
+        """Chain ids are not stored at a fixed width, so a long one is neither clipped nor refused.
+
+        This used to be ``test_over_wide_chain_id_raises`` and assert a ``StructureFileError``:
+        ``Structure`` kept chain ids in a four-character array, which would have merged
+        ``AAAAA`` and ``AAAAB`` into one chain, so the reader refused the file. ``Structure``
+        now holds chain ids as Python strings on its chains (``structure.IDENTIFIER_WIDTHS``
+        lists what *is* fixed-width, and chain ids are not in it), so there is nothing to
+        refuse -- and a biological assembly whose copies are named ``I0-10`` and ``I0-11``
+        reads as the two chains it is.
+        """
+        first, second = ids
         rows = "\n".join(
             [
-                row(serial=1, atom="CA", asym="AAAAA", auth_asym="AAAAA"),
-                row(serial=2, atom="CA", asym="AAAAB", auth_asym="AAAAB", x=10.0),
+                row(serial=1, atom="CA", asym=first, auth_asym=first),
+                row(serial=2, atom="CA", asym=second, auth_asym=second, x=10.0),
             ]
         )
-        with pytest.raises(StructureFileError, match="chain_id"):
-            parse_cif_text(make_cif(rows))
+        s = parse_cif_text(make_cif(rows))
+        assert [chain.chain_id for chain in s.chains] == [first, second]
+        assert s.n_residues == 2
 
     def test_over_wide_element_is_noted(self) -> None:
         s = parse_cif_text(make_cif(row(atom="CA", element="XYZQ")))
@@ -796,6 +817,11 @@ class TestFixedWidthStorage:
     def test_over_wide_atom_name_is_noted(self) -> None:
         s = parse_cif_text(make_cif(row(atom="CA") + "\n" + row(serial=2, atom="HHHHH")))
         assert any("atom name" in note and "HHHHH" in note for note in s.notes)
+
+    def test_a_clipped_label_is_noted_once_not_twice(self) -> None:
+        """``Structure`` records what it clips; the reader used to say the same thing again."""
+        s = parse_cif_text(make_cif(row(atom="CA", comp="ABCD")))
+        assert sum("ABCD" in note and "longer than" in note for note in s.notes) == 1
 
     def test_two_component_ids_for_one_residue_are_reported_as_such(self) -> None:
         """One residue identity carrying two component ids is not a dtype problem.
@@ -1113,8 +1139,10 @@ class TestReadCif:
 
 
 class TestRealFiles:
-    def test_p300(self) -> None:
-        s = read_cif(DATA / "p300.cif")
+    """Large mmCIF inputs generated from raw PDB records, without the mmCIF writer."""
+
+    def test_p300(self, cif_from_pdb: Callable[[str], Path]) -> None:
+        s = read_cif(cif_from_pdb("p300"))
         assert [c.chain_id for c in s.chains] == ["A"]
         assert s.n_residues == 2414
         assert s.n_atoms == 18457
@@ -1125,46 +1153,45 @@ class TestRealFiles:
         assert float(s.b_factor.min()) >= 0.0
         assert float(s.b_factor.max()) <= 100.0
 
-    def test_arf19(self) -> None:
-        s = read_cif(DATA / "arf19.cif")
+    def test_arf19(self, cif_from_pdb: Callable[[str], Path]) -> None:
+        s = read_cif(cif_from_pdb("arf19"))
         assert [c.chain_id for c in s.chains] == ["A"]
         assert s.n_residues == 1086
         assert s.chains[0].uniprot_id == "Q8RYC8"
         assert s.chains[0].full_sequence == s.sequence
 
     @pytest.mark.slow
-    def test_6kn7_large_assembly(self) -> None:
+    def test_6kn7_large_assembly(self, cif_from_pdb: Callable[[str], Path]) -> None:
+        path = cif_from_pdb("6kn7")
         start = time.perf_counter()
-        s = read_cif(DATA / "6kn7.cif")
+        s = read_cif(path)
         elapsed = time.perf_counter() - start
-        print(
-            f"\n6kn7.cif ({(DATA / '6kn7.cif').stat().st_size / 1e6:.1f} MB) "
-            f"read in {elapsed:.2f} s: {s!r}"
-        )
+        print(f"\n6kn7.cif ({path.stat().st_size / 1e6:.1f} MB) read in {elapsed:.2f} s: {s!r}")
         assert len(s.chains) == 29
         assert s.n_atoms == 61511
         # 61916 _atom_site rows minus 405 ADP atoms; every one of them accounted for.
         note = next(n for n in s.notes if "non-polymer" in n)
         assert "ADP x405" in note
-        assert elapsed < 30.0, "a 6.8 MB entry must not take half a minute"
+        assert elapsed < 30.0, "a 62,000-row entry must not take half a minute"
 
     @pytest.mark.slow
-    def test_6kn7_uses_author_chain_ids(self) -> None:
+    def test_6kn7_uses_author_chain_ids(self, cif_from_pdb: Callable[[str], Path]) -> None:
         """Author chain ids, which are the ones the PDB file and the paper use.
 
-        In 6kn7 the label ids differ from the author ids for 18 of the 29 chains
-        (author ``a`` is label ``AA``), so a label-based reader disagrees with the
-        equivalent PDB file about what a chain is called.
+        The PDB-derived mmCIF gives every chain a synthetic label id (``label_0``, etc.) so a
+        label-based reader disagrees with the PDB about what every chain is called.
         """
-        s = read_cif(DATA / "6kn7.cif")
+        s = read_cif(cif_from_pdb("6kn7"))
         ids = [c.chain_id for c in s.chains]
         assert {"a", "b", "c"} <= set(ids)
-        assert not {"AA", "BA", "CA"} & set(ids)
+        assert not any(chain_id.startswith("label_") for chain_id in ids)
         assert ids == sorted(set(ids), key=ids.index), "chains must not repeat"
 
     @pytest.mark.slow
-    def test_6kn7_deposited_sequences_cover_every_chain(self) -> None:
-        s = read_cif(DATA / "6kn7.cif")
+    def test_6kn7_deposited_sequences_cover_every_chain(
+        self, cif_from_pdb: Callable[[str], Path]
+    ) -> None:
+        s = read_cif(cif_from_pdb("6kn7"))
         assert all(c.full_sequence for c in s.chains)
         # Every chain is at least as long deposited as observed; the difference is what
         # the depositor did not model.
@@ -1173,7 +1200,7 @@ class TestRealFiles:
             assert len(chain.full_sequence) >= len(chain.sequence)
 
     @pytest.mark.slow
-    def test_p300_cif_and_pdb_agree(self) -> None:
+    def test_p300_cif_and_pdb_agree(self, cif_from_pdb: Callable[[str], Path]) -> None:
         """The same entry read as mmCIF and as PDB must give the same chains and sequence.
 
         Parsed here with a deliberately independent five-line PDB reader rather than
@@ -1188,7 +1215,7 @@ class TestRealFiles:
                     if not residues or residues[-1] != key:
                         residues.append(key)
 
-        s = read_cif(DATA / "p300.cif")
+        s = read_cif(cif_from_pdb("p300"))
         assert [k[0] for k in residues][:1] == [c.chain_id for c in s.chains]
         assert [k[1] for k in residues] == s.residue_number.tolist()
         assert [k[2] for k in residues] == [str(i) for i in s.insertion_code.tolist()]
@@ -1196,17 +1223,425 @@ class TestRealFiles:
         assert pdb_sequence == s.sequence
 
     @pytest.mark.slow
-    def test_real_files_have_no_unobserved_residue_records(self) -> None:
-        # None of the fixtures carry the category; assert the documented empty result
-        # rather than pretending the feature is exercised by them.
-        for name in ("p300.cif", "arf19.cif", "6kn7.cif"):
-            assert read_unobserved_residues((DATA / name).read_text()) == {}
+    def test_pdb_derived_files_have_no_unobserved_residue_records(
+        self, cif_from_pdb: Callable[[str], Path]
+    ) -> None:
+        # The conversion adds no unobserved-residue category. Its absence must read as empty;
+        # the depositor-supplied category is exercised by the independent inline fixtures.
+        for stem in ("p300", "arf19", "6kn7"):
+            assert read_unobserved_residues(cif_from_pdb(stem).read_text()) == {}
 
     @pytest.mark.slow
-    @pytest.mark.parametrize("name", ["p300.cif", "arf19.cif", "6kn7.cif"])
-    def test_real_files_satisfy_every_structure_invariant(self, name: str) -> None:
-        s = read_cif(DATA / name)
+    @pytest.mark.parametrize("stem", ["p300", "arf19", "6kn7"])
+    def test_real_files_satisfy_every_structure_invariant(
+        self, stem: str, cif_from_pdb: Callable[[str], Path]
+    ) -> None:
+        s = read_cif(cif_from_pdb(stem))
         s.validate()
         # A CA for every residue, which every downstream geometric operation assumes.
         assert s.ca_xyz.shape == (s.n_residues, 3)
         assert np.isfinite(s.xyz).all()
+
+
+# ---------------------------------------------------------------------------
+# Which HETATM rows belong to a polymer: decided from the file, not from the component id
+# ---------------------------------------------------------------------------
+
+ENTITY_TAGS = (
+    "group_PDB",
+    "label_atom_id",
+    "type_symbol",
+    "label_comp_id",
+    "label_asym_id",
+    "label_entity_id",
+    "label_seq_id",
+    "auth_seq_id",
+    "auth_asym_id",
+    "Cartn_x",
+    "Cartn_y",
+    "Cartn_z",
+)
+
+
+def entity_rows(
+    group: str,
+    comp: str,
+    auth_seq: int,
+    *,
+    asym: str = "A",
+    entity: str = "1",
+    label_seq: int | str = ".",
+    auth_asym: str = "A",
+    atoms: tuple[tuple[str, str], ...] = (("N", "N"), ("CA", "C"), ("C", "C")),
+) -> str:
+    """Build the rows of one residue, in ENTITY_TAGS order, 3.8 A along x from the last."""
+    return "\n".join(
+        f"{group} {atom} {element} {comp} {asym} {entity} {label_seq} {auth_seq} {auth_asym} "
+        f"{3.8 * auth_seq + offset:.3f} 0.000 0.000"
+        for offset, (atom, element) in enumerate(atoms)
+    )
+
+
+#: A modified residue DODO has no one-letter code for. Sulfotyrosine: gemmi tabulates it as an
+#: amino acid (parent TYR), so it is a real polymer residue, and it is not in THREE_TO_ONE. The
+#: tests that need "a polymer residue outside the table" assert that it still is -- they used
+#: KCX until KCX was given a letter, and then tested nothing.
+UNTABULATED = "TYS"
+
+#: A chain holding a selenomethionine and a sulfotyrosine, with a free glutamate, an ADP and
+#: a water bound to it -- laid out as the RCSB lays it out: every bound molecule under the
+#: protein's author chain id, under a label_asym_id and entity of its own, with no label_seq_id.
+RCSB_STYLE_ROWS = "\n".join(
+    [
+        entity_rows("ATOM", "GLY", 10, label_seq=1),
+        entity_rows("HETATM", "MSE", 11, label_seq=2),
+        entity_rows("HETATM", UNTABULATED, 12, label_seq=3),
+        entity_rows("ATOM", "ALA", 13, label_seq=4),
+        entity_rows("HETATM", "GLU", 501, asym="B", entity="2"),
+        entity_rows("HETATM", "ADP", 502, asym="C", entity="3", atoms=(("PB", "P"),)),
+        entity_rows("HETATM", "HOH", 601, asym="D", entity="4", atoms=(("O", "O"),)),
+    ]
+)
+
+ENTITY_TABLE = "loop_\n_entity.id\n_entity.type\n1 polymer\n2 non-polymer\n3 non-polymer\n4 water\n"
+
+
+class TestPolymerMembership:
+    """The decision the PDB reader takes from MODRES, SEQRES and TER, from mmCIF's tables."""
+
+    def test_the_example_residue_really_is_outside_the_table(self) -> None:
+        """The premise of every test below that says "a residue DODO has no letter for"."""
+        assert UNTABULATED not in THREE_TO_ONE
+        assert "MSE" in THREE_TO_ONE
+
+    def test_label_seq_id_tells_a_modified_residue_from_a_ligand(self) -> None:
+        """A residue with a ``label_seq_id`` was deleted; a free GLU with none became a residue.
+
+        The residue is one DODO has no one-letter code for (see ``UNTABULATED``): the file
+        places it in the polymer, so it is kept and reads ``X``. The glutamate used to join
+        chain A as residue 501; the reader then blamed "the _entity_poly strand mapping" and
+        ``fill_missing`` was refused for the chain.
+        """
+        s = parse_cif_text(make_cif(RCSB_STYLE_ROWS, tags=ENTITY_TAGS))
+        assert s.residue_name.tolist() == ["GLY", "MSE", UNTABULATED, "ALA"]
+        assert s.sequence == "GMXA"
+        assert any("amino-acid ligand" in note and "GLU x3" in note for note in s.notes)
+        assert any(f"{UNTABULATED} x3" in note and "kept" in note for note in s.notes)
+        skipped = next(note for note in s.notes if "non-polymer component" in note)
+        assert "ADP x1" in skipped and "HOH x1" in skipped and UNTABULATED not in skipped
+
+    def test_a_modified_residue_in_the_table_reads_as_its_parents_letter(self) -> None:
+        """KCX is carbamylated lysine: kept like any polymer residue, and it reads ``K``."""
+        rows = "\n".join(
+            [
+                entity_rows("ATOM", "GLY", 10, label_seq=1),
+                entity_rows("HETATM", "KCX", 11, label_seq=2),
+                entity_rows("HETATM", "HOH", 601, asym="D", entity="4", atoms=(("O", "O"),)),
+            ]
+        )
+        s = parse_cif_text(make_cif(rows, tags=ENTITY_TAGS))
+        assert s.residue_name.tolist() == ["GLY", "KCX"]
+        assert s.sequence == "GK"
+        assert not any("no one-letter code" in note for note in s.notes)
+
+    def test_the_entity_table_decides_when_label_seq_id_is_blank_everywhere(self) -> None:
+        """Decide from ``_entity.type`` when no row has a ``label_seq_id``, as gemmi writes.
+
+        Then the column says nothing, and ``_entity.type`` is what tells the polymer's
+        HETATM residues from the non-polymers.
+        """
+        rows = "\n".join(
+            " ".join([*line.split()[:6], ".", *line.split()[7:]])
+            for line in RCSB_STYLE_ROWS.splitlines()
+        )
+        s = parse_cif_text(make_cif(rows, tags=ENTITY_TAGS, preamble=ENTITY_TABLE))
+        assert s.residue_name.tolist() == ["GLY", "MSE", UNTABULATED, "ALA"]
+
+    def test_entity_poly_alone_marks_its_entities_as_polymer(self) -> None:
+        rows = "\n".join(
+            " ".join([*line.split()[:6], "1", *line.split()[7:]])
+            for line in RCSB_STYLE_ROWS.splitlines()
+        )
+        preamble = "_entity_poly.entity_id 1\n_entity_poly.pdbx_strand_id A\n"
+        s = parse_cif_text(make_cif(rows, tags=ENTITY_TAGS, preamble=preamble))
+        assert UNTABULATED in s.residue_name.tolist(), (
+            "entity 1 is a polymer: so are its HETATM rows"
+        )
+
+    def test_a_label_seq_id_set_on_every_row_decides_nothing(self) -> None:
+        """Some writers copy the residue number into ``label_seq_id`` on every row, ligands too.
+
+        Read as "polymer", that would turn every ligand and water in such a file into a residue.
+        With no row to contrast against, the column is not trusted and the component id decides,
+        as it always did.
+        """
+        rows = "\n".join(
+            [
+                backbone(1),
+                row(group="HETATM", serial=20, atom="PB", element="P", comp="ADP", label_seq=600),
+                row(group="HETATM", serial=21, atom="O", element="O", comp="HOH", label_seq=601),
+            ]
+        )
+        s = parse_cif_text(make_cif(rows))
+        assert s.residue_name.tolist() == ["ALA"]
+
+    def test_a_cap_listed_in_the_polymer_is_dropped_and_said_to_be(self) -> None:
+        """ACE has a ``label_seq_id`` -- it is in the entity's sequence -- and no alpha carbon."""
+        rows = "\n".join(
+            [
+                entity_rows("HETATM", "ACE", 9, label_seq=1, atoms=(("C", "C"), ("O", "O"))),
+                entity_rows("ATOM", "GLY", 10, label_seq=2),
+                entity_rows("HETATM", "HOH", 601, asym="D", entity="4", atoms=(("O", "O"),)),
+            ]
+        )
+        s = parse_cif_text(make_cif(rows, tags=ENTITY_TAGS))
+        assert s.residue_name.tolist() == ["GLY"]
+        assert any("ACE x2" in note and "no alpha carbon" in note for note in s.notes)
+
+    def test_two_chains_that_share_an_author_id_stay_two_chains(self) -> None:
+        """Keep two chains ``A`` apart by ``label_asym_id``: mmCIF has no TER to do it."""
+        rows = "\n".join(
+            [
+                entity_rows("ATOM", "GLY", 1, label_seq=1),
+                entity_rows("ATOM", "ALA", 2, label_seq=2),
+                entity_rows("ATOM", "GLY", 1, asym="B", entity="2", label_seq=1),
+                entity_rows("ATOM", "ALA", 2, asym="B", entity="2", label_seq=2),
+            ]
+        )
+        s = parse_cif_text(make_cif(rows, tags=ENTITY_TAGS))
+        assert [(chain.chain_id, chain.sequence) for chain in s.chains] == [
+            ("A", "GA"),
+            ("A", "GA"),
+        ]
+        assert not any("more than one run" in note for note in s.notes)
+
+
+class TestNonFiniteCoordinates:
+    @pytest.mark.parametrize("text", ["nan", "inf", "-inf", "1e999"])
+    def test_a_non_finite_coordinate_is_refused_with_the_atom_and_the_line(self, text: str) -> None:
+        """``float`` reads all four; the structure was returned holding them, with no note."""
+        rows = "\n".join(
+            [
+                row(serial=1),
+                row(serial=2, comp="GLY", auth_seq=2, label_seq=2).replace(" 0.0 ", f" {text} ", 1),
+            ]
+        )
+        with pytest.raises(MalformedRecordError) as excinfo:
+            parse_cif_text(make_cif(rows))
+        message = str(excinfo.value)
+        assert "'CA' (id 2)" in message and "GLY A2" in message and "non-finite" in message
+        assert (
+            excinfo.value.line_number == make_cif(rows).splitlines().index(rows.splitlines()[1]) + 1
+        )
+
+
+class TestTextDecoding:
+    def test_a_byte_order_mark_does_not_hide_the_data_block(self, tmp_path: Path) -> None:
+        """With a BOM in front of ``data_`` the file was refused as "not mmCIF"."""
+        path = tmp_path / "bom.cif"
+        path.write_bytes(b"\xef\xbb\xbf" + small_structure(2).encode())
+        assert read_cif(path).n_residues == 2
+        assert parse_cif_text("\ufeff" + small_structure(2)).n_residues == 2
+
+    @pytest.mark.parametrize("character", ["\x0c", "\x0b", "\x1c", "\x85", "\u2028", "\u2029"])
+    def test_only_real_line_terminators_end_a_line(self, character: str) -> None:
+        """A form feed or U+2028 inside a quoted title cut the value in two.
+
+        ``str.splitlines`` breaks there; STAR does not. The file was refused with "Unterminated
+        '-quoted value", which gemmi reads without complaint.
+        """
+        text = small_structure(2).replace(
+            "data_test", f"data_test\n_struct.title 'alpha{character}synuclein'"
+        )
+        assert parse_cif_text(text).n_residues == 2
+
+    def test_crlf_and_bare_cr_line_endings_still_read(self) -> None:
+        for ending in ("\r\n", "\r"):
+            assert parse_cif_text(small_structure(2).replace("\n", ending)).n_residues == 2
+
+
+class TestSequenceFromEntityPolySeq:
+    PREAMBLE = (
+        "loop_\n_entity_poly.entity_id\n_entity_poly.pdbx_strand_id\n_entity_poly.type\n"
+        "1 A polypeptide(L)\n"
+        "loop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.hetero\n_entity_poly_seq.mon_id\n"
+        "_entity_poly_seq.num\n1 n MET 1\n1 n KCX 2\n1 n TYS 3\n1 n GLY 4\n"
+    )
+    #: MET, then KCX (carbamylated lysine, in the table: K), then TYS (not in it: X), then GLY.
+    SEQUENCE = "MKXG"
+
+    def test_the_monomer_list_is_read_when_entity_poly_carries_no_sequence(self) -> None:
+        """AlphaFold 3 output and DODO's own ``seqres=True`` files state a sequence only here.
+
+        The reader looked at ``_entity_poly.pdbx_seq_one_letter_code`` and nowhere else, and
+        reported each entity as having "no sequence".
+        """
+        assert THREE_TO_ONE["KCX"] == "K" and "TYS" not in THREE_TO_ONE
+        s = parse_cif_text(make_cif(backbone(2), preamble=self.PREAMBLE))
+        assert s.chains[0].full_sequence == self.SEQUENCE
+        assert any("_entity_poly_seq" in note for note in s.notes)
+        assert not any("has no sequence" in note for note in s.notes)
+
+    def test_the_atoms_name_the_chain_when_entity_poly_is_absent(self) -> None:
+        """What DODO's mmCIF writer used to emit for ``seqres=True``: the monomer list alone."""
+        preamble = self.PREAMBLE[self.PREAMBLE.index("loop_\n_entity_poly_seq") :]
+        rows = entity_rows("ATOM", "ALA", 2, label_seq=2)
+        s = parse_cif_text(make_cif(rows, tags=ENTITY_TAGS, preamble=preamble))
+        assert s.chains[0].full_sequence == self.SEQUENCE
+
+    def test_a_position_listed_twice_contributes_one_residue(self) -> None:
+        """Microheterogeneity: two monomers at one ``num``. The sequence has one position there."""
+        preamble = self.PREAMBLE.replace("1 n KCX 2\n", "1 y KCX 2\n1 y SER 2\n")
+        s = parse_cif_text(make_cif(backbone(2), preamble=preamble))
+        assert s.chains[0].full_sequence == self.SEQUENCE
+
+    def test_alphafold3_output_has_a_full_sequence(self) -> None:
+        path = (
+            DATA.parent
+            / "complexes_full_sequences_modeled"
+            / "fold_yeast_med2_med3_med15_model_0.cif"
+        )
+        s = read_cif(path)
+        assert [chain.full_sequence for chain in s.chains] == [chain.sequence for chain in s.chains]
+
+
+def numbered_models(n_models: int, *, n_residues: int = 3) -> str:
+    return "\n".join(
+        row(serial=m * 10 + i, label_seq=i, auth_seq=i, x=float(m), y=float(i), model=m)
+        for m in range(1, n_models + 1)
+        for i in range(1, n_residues + 1)
+    )
+
+
+class TestOneModelIsReadWithoutStoringTheOthers:
+    """Reading one model used to hold every model's rows: 654 MB for one model of a 42 MB file."""
+
+    def test_only_the_requested_models_rows_are_kept(self) -> None:
+        text = make_cif(numbered_models(5))
+        (block,) = _parse_blocks(text, categories=_READ_CATEGORIES, atom_site_model=3)
+        loop = block.loops["atom_site"]
+        assert len(loop.rows) == 3
+        assert {r[loop.column("pdbx_pdb_model_num")] for r in loop.rows} == {"3"}
+        assert loop.model_filter is not None
+        assert loop.model_filter.skipped == 12
+        assert loop.model_filter.models_seen == {"1", "2", "3", "4", "5"}
+        (whole,) = _parse_blocks(text, categories=_READ_CATEGORIES, atom_site_model=_EVERY_MODEL)
+        assert len(whole.loops["atom_site"].rows) == 15
+
+    @pytest.mark.parametrize("model", [None, 1, 2, 5])
+    def test_the_structure_and_its_notes_are_what_filtering_afterwards_gave(
+        self, model: int | None
+    ) -> None:
+        """The note that accounts for every row has to count the rows that were never stored."""
+        s = parse_cif_text(make_cif(numbered_models(5)), model=model)
+        chosen = 1 if model is None else model
+        assert s.xyz[:, 0].tolist() == [float(chosen)] * 3
+        assert s.notes[0].startswith("Read 3 atom(s) from 15 _atom_site record(s)")
+        assert (
+            f"_atom_site contains 5 model(s) (1, 2, 3, 4, 5); model {chosen} was read and 12 "
+            "atom(s) from other or unnumbered models were skipped." in s.notes[1]
+        )
+
+    def test_a_model_that_is_not_there_is_still_named_missing(self) -> None:
+        with pytest.raises(StructureFileError, match=r"model=7 is not present.*1, 2, 3"):
+            parse_cif_text(make_cif(numbered_models(3)), model=7)
+
+    def test_rows_with_no_model_number_at_all_are_one_unnumbered_model(self) -> None:
+        rows = "\n".join(row(serial=i, label_seq=i, auth_seq=i, model="?") for i in (1, 2, 3))
+        assert parse_cif_text(make_cif(rows)).n_residues == 3
+
+    def test_placeholder_rows_before_the_first_numbered_row_belong_to_no_model(self) -> None:
+        rows = "\n".join(
+            [
+                row(serial=1, label_seq=1, auth_seq=1, model="?"),
+                row(serial=2, label_seq=2, auth_seq=2, model=4),
+                row(serial=3, label_seq=3, auth_seq=3, model="."),
+            ]
+        )
+        s = parse_cif_text(make_cif(rows))
+        assert s.residue_number.tolist() == [2]
+        assert "model 4 was read and 2 atom(s)" in s.notes[1]
+
+
+class TestPlainRowsAreReadWhole:
+    """The loop parser takes a plain one-line row whole; every other row goes token by token.
+
+    Both routes must give the same rows. Here each text is parsed as written, and again with a
+    comment appended to every row -- which is legal, changes no value, and forces every row down
+    the token-by-token route.
+    """
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            numbered_models(3),
+            backbone(1) + "\n" + row(serial=9, alt="A", icode="B", occupancy="?", b="."),
+            "\n".join(f"  {line}  " for line in numbered_models(2).splitlines()),
+            numbered_models(2).replace(" ", "\t"),
+        ],
+        ids=["three models", "placeholders in a row", "padded lines", "tab-separated"],
+    )
+    @pytest.mark.parametrize("model", [_EVERY_MODEL, None, 2], ids=["every", "first", "second"])
+    def test_both_routes_give_the_same_loop(self, rows: str, model: object) -> None:
+        plain = make_cif(rows)
+        commented = make_cif("\n".join(f"{line} # row" for line in rows.splitlines()))
+        (fast,) = _parse_blocks(plain, categories=_READ_CATEGORIES, atom_site_model=model)
+        (slow,) = _parse_blocks(commented, categories=_READ_CATEGORIES, atom_site_model=model)
+        a, b = fast.loops["atom_site"], slow.loops["atom_site"]
+        assert a.rows == b.rows
+        assert a.row_lines == b.row_lines
+        assert a.model_filter == b.model_filter
+
+    def test_a_row_split_over_two_lines_among_plain_rows(self) -> None:
+        lines = numbered_models(1).splitlines()
+        first, rest = lines[1].split(" ", 5)[:5], lines[1].split(" ", 5)[5]
+        broken = "\n".join([lines[0], " ".join(first), rest, lines[2]])
+        (block,) = _parse_blocks(make_cif(broken), categories=_READ_CATEGORIES)
+        (whole,) = _parse_blocks(make_cif(numbered_models(1)), categories=_READ_CATEGORIES)
+        assert block.loops["atom_site"].rows == whole.loops["atom_site"].rows
+
+    def test_an_incomplete_last_row_is_still_an_error(self) -> None:
+        text = make_cif(numbered_models(1) + "\nATOM 99 C")
+        with pytest.raises(MalformedRecordError, match="last row is incomplete"):
+            parse_cif_text(text)
+
+    def test_progress_counts_every_row_whichever_route_reads_it(self) -> None:
+        counted: list[int] = []
+        parse_cif_text(make_cif(numbered_models(4)), on_progress=counted.append)
+        assert sum(counted) == 12
+
+
+class TestWhatTheNotesSay:
+    def test_per_atom_b_factors_that_will_not_be_written_back_are_noted(self) -> None:
+        """A Structure keeps the alpha carbon's value for the whole residue; say so on reading."""
+        rows = "\n".join(
+            [
+                row(serial=1, atom="N", element="N", b="11.00"),
+                row(serial=2, atom="CA", b="22.00"),
+                row(serial=3, atom="NZ", element="N", b="88.00", occupancy="0.50"),
+            ]
+        )
+        s = parse_cif_text(make_cif(rows))
+        assert s.b_factor.tolist() == [22.0]
+        note = next(note for note in s.notes if "Per-atom" in note)
+        assert "B-factors differ between the atoms of 1 residue(s)" in note
+        assert "occupancies differ between the atoms of 1 residue(s)" in note
+
+    def test_uniform_per_residue_values_draw_no_note(self) -> None:
+        assert not any("Per-atom" in note for note in parse_cif_text(small_structure(2)).notes)
+
+    def test_a_chain_that_is_not_protein_is_named_as_such(self) -> None:
+        """A nucleic-acid chain is kept and is then why ``rebuild`` refuses the structure."""
+        rows = "\n".join(
+            [
+                backbone(1),
+                row(serial=20, atom="P", element="P", comp="DA", auth_asym="B", asym="B"),
+                row(
+                    serial=21, atom="P", element="P", comp="DT", auth_asym="B", asym="B", auth_seq=2
+                ),
+            ]
+        )
+        s = parse_cif_text(make_cif(rows))
+        note = next(note for note in s.notes if "is not protein" in note)
+        assert note.startswith("Chain 'B'") and "DA x1" in note and "DT x1" in note
+        assert not any("Chain 'A' is not protein" in note for note in s.notes)

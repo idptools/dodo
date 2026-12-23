@@ -59,7 +59,7 @@ import urllib.parse
 import urllib.request
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -101,10 +101,15 @@ UNIPROT_SEARCH_URL: Final[str] = "https://rest.uniprot.org/uniprotkb/search"
 
 #: Hosts DODO will talk to. Checked on every request, including URLs that came *out of*
 #: a remote response: ``pdbUrl`` is remote data, and remote data does not get to point
-#: DODO at ``file:///`` or at an arbitrary third-party host.
+#: DODO at ``file:///`` or at an arbitrary third-party host. A redirect is a URL out of a
+#: remote response too, and every hop of one is checked the same way
+#: (:class:`_CheckedRedirectHandler`).
 _ALLOWED_HOSTS: Final[frozenset[str]] = frozenset(
     {"alphafold.ebi.ac.uk", "files.rcsb.org", "rest.uniprot.org"}
 )
+
+#: Schemes DODO will use. Only https: none of these services needs anything else.
+_ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"https"})
 
 #: Sequence length above which AlphaFold DB splits a prediction into ``-F1``, ``-F2``,
 #: ... fragments, or omits it entirely. Published by EBI alongside the database.
@@ -221,6 +226,15 @@ _MID_BODY_ERRORS: Final[tuple[type[BaseException], ...]] = (
 )
 
 
+class _RejectedAccessionError(RetrievalError):
+    """AFDB answered HTTP 400 for an accession: it does not accept it as an identifier.
+
+    Still a :class:`~dodo.exceptions.RetrievalError` to every caller. It has a name of its own
+    only so that :func:`fetch_alphafold_model` can tell "AFDB does not know this name" -- which
+    it answers with 400 or 404, depending -- from every other failure.
+    """
+
+
 class _HttpStatusError(Exception):
     """Internal carrier for a non-2xx response.
 
@@ -237,16 +251,6 @@ class _HttpStatusError(Exception):
         super().__init__(f"HTTP {status} from {url}")
 
 
-def _urlopen(request: urllib.request.Request, timeout: float) -> Any:
-    """Open ``request``, the single point at which DODO touches the network.
-
-    Every remote read in DODO funnels through here. That is deliberate: it is the seam
-    the offline tests monkeypatch, so the whole retrieval layer is testable without a
-    network, and it is the one place a timeout can be verified to be present.
-    """
-    return urllib.request.urlopen(request, timeout=timeout)
-
-
 def _check_url(url: str) -> None:
     """Reject any URL that is not https to a known service host.
 
@@ -254,14 +258,53 @@ def _check_url(url: str) -> None:
     ------
     RetrievalError
         If the scheme is not https or the host is not one DODO talks to. This guards
-        the URLs taken from AFDB's JSON response, which are remote data.
+        the URLs taken from AFDB's JSON response, which are remote data, and every URL a
+        server redirects to, which is remote data as well.
     """
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname not in _ALLOWED_HOSTS:
+    if parsed.scheme not in _ALLOWED_SCHEMES or parsed.hostname not in _ALLOWED_HOSTS:
         raise RetrievalError(
             f"Refusing to fetch {url!r}: DODO only makes https requests to "
             f"{', '.join(sorted(_ALLOWED_HOSTS))}."
         )
+
+
+class _CheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to a URL DODO would have been allowed to ask for directly.
+
+    ``urllib`` follows redirects on its own, to any host and to plain ``http``. The allowlist
+    used to be applied to the URL DODO asked for and to nothing after it, so a redirect from
+    an allowed host carried the request -- and the file that ended up in the cache -- anywhere
+    at all. A redirect target is a URL that came out of a remote response, exactly like
+    ``pdbUrl``, and gets exactly the same check, on every hop.
+    """
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        _check_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+#: The opener every request goes through: urllib's default handlers, with the redirect handler
+#: replaced by the one that checks each hop.
+_OPENER: Final = urllib.request.build_opener(_CheckedRedirectHandler)
+
+
+def _urlopen(request: urllib.request.Request, timeout: float) -> Any:
+    """Open ``request``, the single point at which DODO touches the network.
+
+    Every remote read in DODO funnels through here. That is deliberate: it is the seam
+    the offline tests monkeypatch, so the whole retrieval layer is testable without a
+    network, and it is the one place a timeout can be verified to be present.
+    """
+    return _OPENER.open(request, timeout=timeout)
 
 
 def _open(url: str, *, timeout: float, accept: str | None = None) -> Any:
@@ -631,7 +674,7 @@ def _afdb_prediction(accession: str, *, timeout: float) -> list[dict[str, Any]]:
                 f"protein really is absent you will need a locally predicted structure."
             ) from exc
         if exc.status == 400:
-            raise RetrievalError(
+            raise _RejectedAccessionError(
                 f"AlphaFold DB rejected {accession!r} as a malformed identifier "
                 f"(HTTP 400). This is a bad accession, not a missing structure and not "
                 f"a network problem: check the spelling."
@@ -819,7 +862,34 @@ def fetch_alphafold_model(
                 )
 
     if not entries:
-        entries = _afdb_prediction(normalized, timeout=timeout)
+        try:
+            entries = _afdb_prediction(normalized, timeout=timeout)
+        except (StructureNotFoundError, _RejectedAccessionError) as unknown:
+            # AFDB does not know the name. Usually that is the end of it -- but accession
+            # syntax is loose enough that real gene symbols satisfy it (P2RY12, B3GAT1,
+            # H2AC11, R3HDM1), and resolve_uniprot_accession, which cannot tell offline, hands
+            # those back unchanged. So before giving up, ask UniProt what the name is.
+            resolved = _name_behind_accession_syntax(normalized, timeout=timeout)
+            if resolved is None:
+                raise
+            message = (
+                f"{normalized} has the form of a UniProt accession but UniProt has no entry "
+                f"under it, so it was read as a protein name instead: the top hit of a UniProt "
+                f"search for it is {resolved}, and that is the model that was fetched. Confirm "
+                f"that {resolved} is the protein you meant."
+            )
+            try:
+                model = fetch_alphafold_model(
+                    resolved, timeout=timeout, cache_dir=cache_dir, refresh=refresh
+                )
+            except StructureNotFoundError as inner:
+                raise StructureNotFoundError(
+                    f"{normalized} has the form of a UniProt accession but UniProt has no "
+                    f"entry under it; read as a protein name it resolves to {resolved}, and "
+                    f"that has no AlphaFold model either. {inner}"
+                ) from unknown
+            warnings.warn(message, UserWarning, stacklevel=2)
+            return replace(model, notes=(message, *model.notes))
         _write_json(metadata_path, entries)
 
     matches = _select_entries(normalized, entries)
@@ -858,7 +928,8 @@ def fetch_alphafold_model(
                 raise StructureNotFoundError(
                     f"AlphaFold DB advertised {model_url} for {entry_id} but the file is "
                     f"not there (HTTP 404). This usually means a release changed while "
-                    f"cached metadata was still in use: retry with refresh=True."
+                    f"cached metadata was still in use, so fetch it again with the cache "
+                    f"ignored: refresh=True from Python, --no-cache on the command line."
                 ) from exc
             raise RetrievalError(
                 f"Downloading {model_url} failed with HTTP {exc.status}. Retrying is "
@@ -912,6 +983,39 @@ def fetch_alphafold_model(
         warnings.warn(fragment_message, UserWarning, stacklevel=2)
 
     return model
+
+
+def _name_behind_accession_syntax(name: str, *, timeout: float) -> str | None:
+    """Resolve a name AFDB did not know, if it is a protein name shaped like an accession.
+
+    Two questions, both put to UniProt. Is there an entry under this accession? If there is,
+    the name is an accession and AFDB simply has no model for it. If there is not, what does
+    a search for it as a protein name return?
+
+    Returns
+    -------
+    str or None
+        The accession the name resolves to, or ``None`` if it is a real accession, resolves to
+        nothing, resolves to itself, or UniProt could not be asked. ``None`` always means "the
+        failure AFDB reported stands"; nothing here raises in its place.
+    """
+    url = UNIPROT_FASTA_URL.format(accession=urllib.parse.quote(name, safe="-"))
+    try:
+        _get_bytes(url, timeout=timeout, accept="text/plain")
+    except _HttpStatusError as exc:
+        if exc.status not in (400, 404):
+            return None
+    except RetrievalError:
+        return None
+    else:
+        return None  # UniProt has an entry under it: it is an accession.
+    try:
+        hit = _search_uniprot(name, timeout=timeout)
+    except RetrievalError:
+        return None
+    if hit is None or hit == name:
+        return None
+    return hit
 
 
 def _fragment_message(
@@ -1271,7 +1375,10 @@ def resolve_uniprot_accession(name: str, *, timeout: float = 30.0) -> str:
     Resolution order, in precedence:
 
     1. If ``name`` is already accession syntax it is returned uppercased, with no
-       network request at all.
+       network request at all. A few gene symbols have accession syntax too (``P2RY12``,
+       ``B3GAT1``, ``H2AC11``); nothing offline tells them from accessions, so they come back
+       unchanged here, and :func:`fetch_alphafold_model` resolves one as a name when
+       AlphaFold DB turns out not to know it.
     2. The UniProtKB REST search, top hit. Standard library only, so the base install
        can do this.
     3. The optional ``getSequence`` package, only if step 2 found nothing and only if

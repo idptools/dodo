@@ -8,6 +8,7 @@ this pedantic.
 
 from __future__ import annotations
 
+import gzip
 import math
 from pathlib import Path
 
@@ -25,9 +26,11 @@ from dodo.constants import (
 from dodo.exceptions import (
     EmptyStructureError,
     GeometryError,
+    InvalidParameterError,
     InvalidRegionError,
     StructureFileError,
 )
+from dodo.io.pdb import read_pdb
 from dodo.io.write import _hybrid36, structure_to_pdb_lines, write_pdb
 from dodo.structure import Domain, DomainKind, Span, Structure
 
@@ -1281,3 +1284,625 @@ class TestMatchingTopology:
         first, second = self._structure(), self._structure()
         assert matching_topology(first, second)
         _require_matching_topology([first, second])  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Chain ids: only the ones that do not fit are replaced
+# ---------------------------------------------------------------------------
+
+
+def chains_named(*chain_ids: str) -> Structure:
+    """Two alpha carbons per chain, in the order given."""
+    n = 2 * len(chain_ids)
+    return Structure.from_atom_records(
+        xyz=np.arange(3 * n, dtype=float).reshape(n, 3),
+        atom_name=["CA"] * n,
+        element=["C"] * n,
+        residue_name=["ALA"] * n,
+        residue_number=[1, 2] * len(chain_ids),
+        chain_id=[chain_id for chain_id in chain_ids for _ in range(2)],
+    )
+
+
+class TestChainIdRemap:
+    def test_ids_that_already_fit_are_left_alone(self) -> None:
+        """One id that does not fit used to get the whole set renumbered from ``A``.
+
+        With chains ``B``, ``A``, ``AA`` the file called the input's chain B ``A`` and its chain
+        A ``B``: "chain A" of the output was not chain A of the input.
+        """
+        s = chains_named("B", "A", "AA")
+        lines = atom_lines(structure_to_pdb_lines(s))
+        assert [line[21] for line in lines] == ["B", "B", "A", "A", "C", "C"]
+        note = next(note for note in s.notes if "remapped" in note)
+        assert "AA->C" in note
+        assert "B->" not in note and "A->B" not in note
+
+    def test_a_replacement_never_takes_an_id_another_chain_holds(self) -> None:
+        s = chains_named("AA", "A", "B", "C")
+        assert [line[21] for line in atom_lines(structure_to_pdb_lines(s))][::2] == list("DABC")
+
+    def test_long_assembly_chain_ids_get_one_character_each_and_stay_apart(
+        self, tmp_path: Path
+    ) -> None:
+        """``I0-10`` and ``I0-11`` do not fit one column; truncating both to ``I`` merges them."""
+        s = chains_named("I0-10", "I0-11")
+        path = tmp_path / "assembly.pdb"
+        write_pdb(s, path)
+        back = read_pdb(path)
+        assert [(chain.chain_id, len(chain)) for chain in back.chains] == [("A", 2), ("B", 2)]
+        assert any("I0-10->A" in note and "I0-11->B" in note for note in s.notes)
+
+    def test_more_unfit_chains_than_free_characters_is_refused(self) -> None:
+        """62 single characters exist; ids already in use are not free to hand out again."""
+        fitting = [str(digit) for digit in range(10)]
+        unfit = [f"X{index}" for index in range(53)]
+        with pytest.raises(StructureFileError, match="only 52 of the 62"):
+            structure_to_pdb_lines(chains_named(*fitting, *unfit))
+        structure_to_pdb_lines(chains_named(*fitting, *unfit[:52]))
+
+
+# ---------------------------------------------------------------------------
+# A name ending in .gz is written as gzip
+# ---------------------------------------------------------------------------
+
+
+class TestGzipOutput:
+    def test_a_gz_name_is_written_compressed_and_reads_back(self, tmp_path: Path) -> None:
+        """``out.pdb.gz`` used to hold plain text.
+
+        ``gunzip`` rejected it, and so did DODO: ``read_structure`` failed with "Not a gzipped
+        file" on a file ``write_structure`` had just written.
+        """
+        from dodo.io import read_structure, write_structure
+
+        s = make_structure(4)
+        path = tmp_path / "out.pdb.gz"
+        write_structure(s, path)
+        assert path.read_bytes()[:2] == b"\x1f\x8b"
+        assert gzip.decompress(path.read_bytes()).decode("ascii").splitlines() == [
+            *structure_to_pdb_lines(s),
+            "END",
+        ]
+        # Three decimals is what the format holds; the comparison is to that precision.
+        assert np.allclose(read_structure(path).xyz, s.xyz, atol=5e-4)
+
+    def test_the_same_structure_gives_the_same_bytes(self, tmp_path: Path) -> None:
+        """No timestamp in the gzip header: output stays reproducible for a fixed seed."""
+        first, second = tmp_path / "a.pdb.gz", tmp_path / "b.pdb.gz"
+        write_pdb(make_structure(4), first)
+        write_pdb(make_structure(4), second)
+        assert first.read_bytes() == second.read_bytes()
+
+    def test_one_file_per_structure_keeps_the_format_extension_last(self, tmp_path: Path) -> None:
+        """``out.pdb.gz`` numbers as ``out_1.pdb.gz``, not ``out.pdb_1.gz``."""
+        write_pdb(
+            [make_structure(2), make_structure(3)], tmp_path / "out.pdb.gz", models_as_frames=False
+        )
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["out_1.pdb.gz", "out_2.pdb.gz"]
+        assert read_pdb(tmp_path / "out_2.pdb.gz").n_residues == 3
+
+    def test_a_plain_name_is_still_plain_text(self, tmp_path: Path) -> None:
+        path = tmp_path / "out.pdb"
+        write_pdb(make_structure(2), path)
+        assert path.read_text().startswith("ATOM")
+
+
+class TestReadStructureByContent:
+    """Read a file by what it holds, not by what it is called.
+
+    The reader that wrote ``out.pdb.gz`` as plain text could not read it back; nor could it
+    read PDB content with no extension, though its own comment said it sniffed for that.
+    """
+
+    def test_plain_text_under_a_gz_name(self, tmp_path: Path) -> None:
+        from dodo.io import read_structure
+
+        path = tmp_path / "plain.pdb.gz"
+        path.write_text("\n".join([*structure_to_pdb_lines(make_structure(3)), "END"]) + "\n")
+        assert read_structure(path).n_residues == 3
+
+    def test_gzip_under_a_plain_name(self, tmp_path: Path) -> None:
+        from dodo.io import read_structure, structure_to_cif_text
+
+        text = structure_to_cif_text(make_structure(3))
+        path = tmp_path / "really_gzipped_cif.pdb"
+        path.write_bytes(gzip.compress(text.encode()))
+        assert read_structure(path).n_residues == 3
+
+    @pytest.mark.parametrize("name", ["model", "model.txt", "model.structure"])
+    def test_pdb_content_under_a_name_that_says_nothing(self, tmp_path: Path, name: str) -> None:
+        from dodo.io import read_structure
+
+        path = tmp_path / name
+        path.write_text("\n".join([*structure_to_pdb_lines(make_structure(3)), "END"]) + "\n")
+        assert read_structure(path).n_residues == 3
+
+    def test_content_that_is_neither_is_still_refused(self, tmp_path: Path) -> None:
+        from dodo.exceptions import UnsupportedFormatError
+        from dodo.io import read_structure
+
+        path = tmp_path / "notes.txt"
+        path.write_text("these are not the coordinates you are looking for\n")
+        with pytest.raises(UnsupportedFormatError, match="neither PDB nor mmCIF"):
+            read_structure(path)
+
+
+# ---------------------------------------------------------------------------
+# Frames after the first reuse the first frame's fixed columns
+# ---------------------------------------------------------------------------
+
+
+def frames_of(base: Structure, n: int) -> list[Structure]:
+    rng = np.random.default_rng(7)
+    frames = []
+    for _ in range(n):
+        frame = base.copy()
+        frame.xyz[:] = base.xyz + rng.normal(0.0, 0.7, base.xyz.shape)
+        frames.append(frame)
+    return frames
+
+
+def frame_by_frame(frames: list[Structure], **options: object) -> tuple[list[str], list[list[str]]]:
+    """Build what a multi-model file must contain the slow way: each frame rendered alone."""
+    lines: list[str] = []
+    notes: list[list[str]] = []
+    for number, frame in enumerate(frames, start=1):
+        copy = frame.copy()
+        rendered = structure_to_pdb_lines(copy, conect=False, model_num=number, **options)  # type: ignore[arg-type]
+        lines += [line for line in rendered if not line.startswith(("SEQRES", "MODRES", "CRYST1"))]
+        notes.append(list(copy.notes))
+    return lines, notes
+
+
+class TestLaterFramesReuseTheFirstFramesColumns:
+    """Only columns 31-54 are formatted for a frame whose annotations equal frame 1's.
+
+    These pin that shortcut to the slow route it replaces: the bytes, and the notes each frame is
+    left with.
+    """
+
+    @pytest.mark.parametrize("ca_only", [False, True])
+    def test_every_frame_is_what_rendering_it_alone_gives(
+        self, tmp_path: Path, ca_only: bool
+    ) -> None:
+        frames = frames_of(make_structure(6), 4)
+        expected, _ = frame_by_frame(frames, ca_only=ca_only)
+        path = tmp_path / "frames.pdb"
+        write_pdb(frames, path, conect=False, ca_only=ca_only)
+        assert path.read_text().splitlines() == [*expected, "END"]
+
+    def test_every_frame_is_left_with_the_notes_rendering_it_alone_leaves(
+        self, tmp_path: Path
+    ) -> None:
+        """A blank chain id, a missing element and a missing occupancy each leave a note."""
+        base = Structure.from_atom_records(
+            xyz=np.arange(12, dtype=float).reshape(4, 3) * 1.9,
+            atom_name=["N", "CA", "CA", "CA"],
+            element=["N", "C", "", "C"],
+            residue_name=["ALA", "ALA", "GLY", "GLY"],
+            residue_number=[1, 1, 2, 3],
+            chain_id=["", "", "", "BB"],
+            occupancy=[1.0, 1.0, float("nan"), 1.0],
+        )
+        frames = frames_of(base, 3)
+        expected_lines, expected_notes = frame_by_frame(frames)
+        before = [list(frame.notes) for frame in frames]
+        path = tmp_path / "frames.pdb"
+        write_pdb(frames, path, conect=False)
+        assert path.read_text().splitlines() == [*expected_lines, "END"]
+        left = [
+            [n for n in frame.notes if n not in b] for frame, b in zip(frames, before, strict=True)
+        ]
+        wanted = [
+            [n for n in notes if n not in b]
+            for notes, b in zip(expected_notes, before, strict=True)
+        ]
+        assert left == wanted
+        assert all(len(notes) == 3 for notes in left), "remapped ids, inferred element, occupancy"
+
+    def test_a_frame_with_its_own_b_factors_is_rendered_in_full(self, tmp_path: Path) -> None:
+        frames = frames_of(make_structure(5), 3)
+        frames[1].b_factor[:] = 12.5
+        frames[2].occupancy[:] = 0.25
+        expected, _ = frame_by_frame(frames)
+        path = tmp_path / "frames.pdb"
+        write_pdb(frames, path, conect=False)
+        assert path.read_text().splitlines() == [*expected, "END"]
+
+    @pytest.mark.parametrize("value", [float("nan"), 1.0e6])
+    def test_a_bad_coordinate_in_a_later_frame_is_still_refused(
+        self, tmp_path: Path, value: float
+    ) -> None:
+        frames = frames_of(make_structure(5), 3)
+        frames[2].xyz[3, 1] = value
+        with pytest.raises((GeometryError, StructureFileError)):
+            write_pdb(frames, tmp_path / "frames.pdb")
+        assert not (tmp_path / "frames.pdb").exists()
+
+
+# ---------------------------------------------------------------------------
+# Modified residues written as HETATM come back as residues
+# ---------------------------------------------------------------------------
+
+
+#: A modified residue DODO has no one-letter code for: sulfotyrosine, which gemmi tabulates as an
+#: amino acid (parent TYR). ``TestResidueClassification`` asserts it is still outside the table.
+UNTABULATED = "TYS"
+
+
+class TestModifiedResiduesRoundTrip:
+    """A modified residue is HETATM plus MODRES, whether or not DODO has a letter for it."""
+
+    def modified(self) -> Structure:
+        """ALA, KCX (carbamylated lysine: in the table, ``K``), ALA, and one outside the table."""
+        s = make_structure(4)
+        s.residue_name[1] = "KCX"
+        s.residue_name[3] = UNTABULATED
+        return s
+
+    def test_each_gets_a_modres_record_naming_its_parent_where_dodo_knows_it(self) -> None:
+        """HETATM is the record for a modified residue and for a ligand; MODRES says which.
+
+        The standard-residue column carries ``LYS`` for KCX and is blank for the residue DODO
+        has no letter for: blank claims nothing.
+        """
+        lines = structure_to_pdb_lines(self.modified())
+        assert [line for line in lines if line.startswith("MODRES")] == [
+            "MODRES      KCX A    2  LYS  MODIFIED RESIDUE",
+            f"MODRES      {UNTABULATED} A    4       MODIFIED RESIDUE",
+        ]
+        first_atom = next(i for i, line in enumerate(lines) if line.startswith(("ATOM", "HETATM")))
+        assert all(i < first_atom for i, line in enumerate(lines) if line.startswith("MODRES"))
+
+    def test_both_are_written_as_hetatm(self) -> None:
+        """The record type follows the residue, not whether DODO happens to have a letter for it.
+
+        KCX used to change record type the day it was added to the table: residues in it were
+        written as ATOM, residues outside it as HETATM.
+        """
+        records = {
+            line[17:20]: line[:6] for line in atom_lines(structure_to_pdb_lines(self.modified()))
+        }
+        assert records == {"ALA": "ATOM  ", "KCX": "HETATM", UNTABULATED: "HETATM"}
+
+    def test_a_structure_with_none_gets_none(self) -> None:
+        assert not any(
+            line.startswith("MODRES") for line in structure_to_pdb_lines(make_structure(4))
+        )
+
+    @pytest.mark.parametrize("suffix", [".pdb", ".cif"])
+    def test_they_survive_a_write_and_a_read(self, tmp_path: Path, suffix: str) -> None:
+        """A C-terminal modified residue came back from DODO's own PDB output as a ligand.
+
+        Name, atoms and sequence letter all come back: ``K`` for KCX, ``X`` for the other.
+        """
+        from dodo.io import read_structure, write_structure
+
+        s = self.modified()
+        path = tmp_path / f"modified{suffix}"
+        write_structure(s, path, seqres=True)
+        back = read_structure(path)
+        assert back.residue_name.tolist() == ["ALA", "KCX", "ALA", UNTABULATED]
+        assert back.n_atoms == s.n_atoms
+        assert back.sequence == s.sequence == "AKAX"
+        assert back.chains[0].full_sequence == "AKAX"
+
+    def test_many_frames_carry_the_records_once(self, tmp_path: Path) -> None:
+        path = tmp_path / "frames.pdb"
+        write_pdb(frames_of(self.modified(), 3), path)
+        assert sum(line.startswith("MODRES") for line in path.read_text().splitlines()) == 2
+        assert read_pdb(path, model=3).residue_name.tolist() == ["ALA", "KCX", "ALA", UNTABULATED]
+
+    def test_gemmi_reads_the_records_and_the_parent(self, tmp_path: Path) -> None:
+        """The column positions, checked by a reader that is not DODO's."""
+        gemmi = pytest.importorskip("gemmi")
+        path = tmp_path / "modified.pdb"
+        write_pdb(self.modified(), path)
+        structure = gemmi.read_structure(str(path))
+        assert [
+            (mod.chain_name, mod.res_id.name, mod.res_id.seqid.num, mod.parent_comp_id)
+            for mod in structure.mod_residues
+        ] == [("A", "KCX", 2, "LYS"), ("A", UNTABULATED, 4, "")]
+
+
+class TestResidueClassification:
+    """Which residues are standard (ATOM) and which are modified (HETATM, with a MODRES parent).
+
+    The table of one-letter codes holds standard residues, force-field names for standard
+    residues, and modified residues, and does not say which is which; the writer has to. These
+    fail if the table gains a name the writer would class wrongly.
+    """
+
+    def test_the_example_residue_really_is_outside_the_table(self) -> None:
+        from dodo.constants import THREE_TO_ONE
+
+        assert UNTABULATED not in THREE_TO_ONE
+        assert THREE_TO_ONE["KCX"] == "K"
+
+    @pytest.mark.parametrize(
+        ("name", "record", "parent"),
+        [
+            ("ALA", "ATOM  ", None),
+            ("SEC", "ATOM  ", None),
+            ("UNK", "ATOM  ", None),
+            ("HIE", "ATOM  ", None),
+            ("CYX", "ATOM  ", None),
+            ("MSE", "HETATM", "MET"),
+            ("SEP", "HETATM", "SER"),
+            ("TPO", "HETATM", "THR"),
+            ("PTR", "HETATM", "TYR"),
+            ("HYP", "HETATM", "PRO"),
+            ("KCX", "HETATM", "LYS"),
+            ("PCA", "HETATM", "GLU"),
+            (UNTABULATED, "HETATM", ""),
+        ],
+    )
+    def test_record_type_and_modres_parent(
+        self, name: str, record: str, parent: str | None
+    ) -> None:
+        """MSE, SEP and every other modified residue in the table used to go out as ATOM."""
+        lines = structure_to_pdb_lines(make_structure(2, residue_name=name))
+        assert {line[:6] for line in atom_lines(lines)} == {record}
+        modres = [line for line in lines if line.startswith("MODRES")]
+        if parent is None:
+            assert modres == []
+        else:
+            assert [line[24:27].strip() for line in modres] == [parent, parent]
+
+    def test_every_name_in_the_table_is_classed_as_gemmi_classes_it(self) -> None:
+        """Standard, modified with the same parent, or a force-field name gemmi does not know."""
+        gemmi = pytest.importorskip("gemmi")
+        from dodo.constants import ONE_TO_THREE, THREE_TO_ONE
+        from dodo.io.write import (
+            _FORCE_FIELD_STANDARD_NAMES,
+            _is_standard_residue,
+            _standard_parent,
+        )
+
+        for name, letter in THREE_TO_ONE.items():
+            info = gemmi.find_tabulated_residue(name)
+            if name in _FORCE_FIELD_STANDARD_NAMES:
+                assert not info.found(), f"{name} is a real component, not just a force-field name"
+                assert _is_standard_residue(name)
+                continue
+            assert info.found() and info.is_amino_acid(), name
+            assert _is_standard_residue(name) == info.is_standard(), name
+            if not info.is_standard():
+                assert info.one_letter_code.upper() == letter, name
+                assert _standard_parent(name) == ONE_TO_THREE[letter], name
+
+    def test_every_modified_name_has_a_parent_to_write(self) -> None:
+        """The same check without gemmi: nothing in the table is HETATM with a blank parent."""
+        from dodo.constants import ONE_TO_THREE, THREE_TO_ONE
+        from dodo.io.write import _is_standard_residue, _standard_parent
+
+        for name in THREE_TO_ONE:
+            if not _is_standard_residue(name):
+                assert _standard_parent(name) in ONE_TO_THREE.values(), name
+
+
+class TestForceFieldResidueNames:
+    @pytest.mark.parametrize(
+        "name", ["HIE", "HID", "HIP", "HSD", "HSE", "HSP", "CYX", "ASH", "GLH"]
+    )
+    def test_they_are_written_as_atom_records_and_read_back(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        """Histidine and cysteine under a force field's names are standard residues.
+
+        They were read (as ``X``), written as HETATM, and dropped when DODO read its own output:
+        20 atoms in five residues came back as 8 atoms in two.
+        """
+        s = make_structure(3, residue_name=name)
+        assert all(line.startswith("ATOM  ") for line in atom_lines(structure_to_pdb_lines(s)))
+        path = tmp_path / "ff.pdb"
+        write_pdb(s, path)
+        back = read_pdb(path)
+        assert back.n_residues == 3
+        assert "X" not in back.sequence
+
+
+# ---------------------------------------------------------------------------
+# A multi-model file is written a model at a time
+# ---------------------------------------------------------------------------
+
+
+def traced_peak(write: object) -> int:
+    """Return the most memory, in bytes, that calling ``write()`` had allocated at one time."""
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        write()  # type: ignore[operator]
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+class TestAnEnsembleIsWrittenAModelAtATime:
+    """The file used to be held about four times over before any of it was written.
+
+    Every line of every frame went into one list, then one string, then one bytes object.
+    MEASURED on 200 models of 9,656 atoms: 607 MB beyond the models to write a 153 MB file,
+    against 22 MB now. The bytes are the same; ``TestLaterFramesReuseTheFirstFramesColumns``
+    pins those.
+    """
+
+    @pytest.mark.parametrize("name", ["out.pdb", "out.pdb.gz"])
+    def test_memory_does_not_grow_with_the_number_of_models(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        base = make_structure(40)
+        few, many = frames_of(base, 40), frames_of(base, 160)
+        peak_few = traced_peak(lambda: write_pdb(few, tmp_path / name))
+        peak_many = traced_peak(lambda: write_pdb(many, tmp_path / name))
+        # Four times the models: four times the memory before, the same now.
+        assert peak_many < 1.5 * peak_few
+
+    def test_the_compressed_stream_holds_the_same_records_and_no_timestamp(
+        self, tmp_path: Path
+    ) -> None:
+        frames = frames_of(make_structure(12), 5)
+        write_pdb(frames, tmp_path / "plain.pdb")
+        write_pdb(frames, tmp_path / "packed.pdb.gz")
+        packed = (tmp_path / "packed.pdb.gz").read_bytes()
+        assert gzip.decompress(packed) == (tmp_path / "plain.pdb").read_bytes()
+        # RFC 1952: byte 3 is the flags (bit 3 would announce a file name), bytes 4-7 the time.
+        assert packed[:2] == b"\x1f\x8b"
+        assert packed[3] == 0
+        assert packed[4:8] == b"\x00\x00\x00\x00"
+        write_pdb(frames, tmp_path / "again.pdb.gz")
+        assert (tmp_path / "again.pdb.gz").read_bytes() == packed
+
+    @pytest.mark.parametrize(
+        ("spoil", "error"),
+        [
+            ("not finite", GeometryError),
+            ("out of range", StructureFileError),
+            ("no domains", InvalidRegionError),
+            ("not ascii", StructureFileError),
+        ],
+    )
+    def test_a_later_frame_that_cannot_be_written_leaves_the_file_that_was_there(
+        self, tmp_path: Path, spoil: str, error: type[Exception]
+    ) -> None:
+        """Nothing is opened until every frame is known to be writable."""
+        frames = frames_of(make_structure(6), 4)
+        for frame in frames:
+            frame.chains[0].domains = [
+                Domain(structure=frame, span=Span(0, 6), kind=DomainKind.FOLDED)
+            ]
+        if spoil == "not finite":
+            frames[2].xyz[3, 1] = float("nan")
+        elif spoil == "out of range":
+            frames[2].xyz[3, 1] = 123456.0
+        elif spoil == "no domains":
+            frames[2].chains[0].domains = []
+        else:
+            frames[2].element[3] = "\u00e9"
+        out = tmp_path / "out.pdb"
+        out.write_text("what was there before\n")
+        notes_before = [list(frame.notes) for frame in frames]
+        with pytest.raises(error):
+            write_pdb(frames, out, annotate_regions=spoil == "no domains")
+        assert out.read_text() == "what was there before\n"
+        assert [list(frame.notes) for frame in frames][2] == notes_before[2]
+
+
+class TestOutputWrittenInPieces:
+    """``_open_output``: the file a multi-model write goes through."""
+
+    def test_the_pieces_are_the_file(self, tmp_path: Path) -> None:
+        from dodo.io.write import _open_output
+
+        with _open_output(tmp_path / "x.pdb") as write:
+            write(b"one\n")
+            write(b"two\n")
+        assert (tmp_path / "x.pdb").read_bytes() == b"one\ntwo\n"
+
+    def test_a_gz_name_is_compressed_as_one_stream(self, tmp_path: Path) -> None:
+        from dodo.io.write import _open_output
+
+        with _open_output(tmp_path / "x.pdb.gz") as write:
+            write(b"one\n")
+            write(b"two\n")
+        assert gzip.decompress((tmp_path / "x.pdb.gz").read_bytes()) == b"one\ntwo\n"
+
+    def test_a_failure_part_way_removes_what_was_written(self, tmp_path: Path) -> None:
+        """Half a multi-model file opens in a viewer as a shorter ensemble: worse than none."""
+        from dodo.io.write import _open_output
+
+        out = tmp_path / "x.pdb"
+        with pytest.raises(RuntimeError, match="stop"), _open_output(out) as write:
+            write(b"MODEL        1\n")
+            raise RuntimeError("stop")
+        assert not out.exists()
+
+    def test_a_file_that_cannot_be_opened_is_not_removed(self, tmp_path: Path) -> None:
+        """Removing on failure must not reach a file this call never managed to open."""
+        import os
+
+        from dodo.io.write import _open_output
+
+        out = tmp_path / "theirs.pdb"
+        out.write_text("somebody else's\n")
+        out.chmod(0o444)
+        if os.access(out, os.W_OK):
+            pytest.skip("this user can write a read-only file")
+        with pytest.raises(StructureFileError, match="Cannot write"), _open_output(out) as write:
+            write(b"never\n")
+        assert out.read_text() == "somebody else's\n"
+
+
+# ---------------------------------------------------------------------------
+# Connectivity the caller already knows
+# ---------------------------------------------------------------------------
+
+
+def stretched(n_residues: int, junction: int, *, all_atom: bool = False) -> Structure:
+    """Return a chain with one long virtual bond: residues after ``junction`` moved 6 A on."""
+    structure = make_structure(n_residues, all_atom=all_atom)
+    structure.xyz[structure.residue_index > junction, 0] += 6.0
+    return structure
+
+
+class TestBondsGivenByTheCaller:
+    """``bonded_to_next`` replaces the distance test, and changes nothing when it is not given."""
+
+    def test_without_it_a_junction_is_decided_by_distance(self) -> None:
+        pairs = conect_pairs(structure_to_pdb_lines(stretched(5, 1)))
+        assert pairs == {(1, 2), (3, 4), (4, 5)}
+
+    def test_a_junction_the_caller_calls_bonded_is_written_whatever_its_length(self) -> None:
+        lines = structure_to_pdb_lines(stretched(5, 1), bonded_to_next=[True] * 4)
+        assert conect_pairs(lines) == {(1, 2), (2, 3), (3, 4), (4, 5)}
+
+    def test_a_junction_the_caller_calls_broken_is_not_written_however_short(self) -> None:
+        lines = structure_to_pdb_lines(
+            make_structure(5, all_atom=False), bonded_to_next=[True, False, True, False]
+        )
+        assert conect_pairs(lines) == {(1, 2), (3, 4)}
+
+    def test_the_peptide_bond_is_what_is_written_when_its_atoms_are_there(self) -> None:
+        """The same choice of atoms as without the argument: C-N if present, else CA-CA."""
+        known = conect_pairs(structure_to_pdb_lines(make_structure(3), bonded_to_next=[True, True]))
+        assert known == conect_pairs(structure_to_pdb_lines(make_structure(3)))
+        broken = conect_pairs(
+            structure_to_pdb_lines(make_structure(3), bonded_to_next=[False, False])
+        )
+        # Three bonds inside each of three residues, and nothing between them.
+        assert len(broken) == 9
+        assert len(known) == 11
+
+    def test_nothing_is_bonded_across_chains_whatever_it_says(self) -> None:
+        both = Structure.from_atom_records(
+            xyz=np.array([[0.0, 0.0, 0.0], [3.8, 0.0, 0.0], [7.6, 0.0, 0.0], [11.4, 0.0, 0.0]]),
+            atom_name=["CA"] * 4,
+            element=["C"] * 4,
+            residue_name=["ALA"] * 4,
+            residue_number=[1, 2, 1, 2],
+            chain_id=["A", "A", "B", "B"],
+        )
+        lines = structure_to_pdb_lines(both, bonded_to_next=[True, True, True])
+        # Serial 3 is the TER record between the chains.
+        assert conect_pairs(lines) == {(1, 2), (4, 5)}
+
+    def test_a_multi_model_file_records_the_bonds_given_not_those_of_its_first_model(
+        self, tmp_path: Path
+    ) -> None:
+        """One CONECT block serves every model, so one model's coordinates must not decide it."""
+        frames = [stretched(5, 1), make_structure(5, all_atom=False)]
+        write_pdb(frames, tmp_path / "by_distance.pdb")
+        write_pdb(frames, tmp_path / "given.pdb", bonded_to_next=np.ones(4, dtype=bool))
+        by_distance = conect_pairs((tmp_path / "by_distance.pdb").read_text().splitlines())
+        given = conect_pairs((tmp_path / "given.pdb").read_text().splitlines())
+        assert by_distance == {(1, 2), (3, 4), (4, 5)}
+        assert given == {(1, 2), (2, 3), (3, 4), (4, 5)}
+
+    @pytest.mark.parametrize(
+        "wrong", [[True, True], [True] * 5, [1, 0, 1, 1], np.ones((4, 1), dtype=bool), "TTTT"]
+    )
+    def test_it_has_to_be_one_boolean_per_junction(self, wrong: object) -> None:
+        with pytest.raises(InvalidParameterError, match=r"bonded_to_next must be 4 booleans"):
+            structure_to_pdb_lines(make_structure(5, all_atom=False), bonded_to_next=wrong)  # type: ignore[arg-type]

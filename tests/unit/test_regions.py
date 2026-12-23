@@ -829,9 +829,7 @@ class TestManualSpec:
         """The messages used to quote internal positional indices, which appear nowhere."""
         structure = make_structure(100, all_atom=False, first_residue_number=20)
         with pytest.raises(InvalidRegionError, match=r"unassigned residues 60-79"):
-            assign_regions_from_spec(
-                structure, {"A": [("folded", 20, 59), ("folded", 80, 119)]}
-            )
+            assign_regions_from_spec(structure, {"A": [("folded", 20, 59), ("folded", 80, 119)]})
 
 
 class TestWholeStructureScoringHappensOnce:
@@ -893,3 +891,493 @@ class TestWholeStructureScoringHappensOnce:
         for assignment, chain in zip(assignments, structure.chains, strict=True):
             expected = profile.smoothed[chain.span.slice] >= CONTACT_SCORE_THRESHOLD
             assert np.array_equal(assignment.folded_mask, expected)
+
+
+# ---------------------------------------------------------------------------
+# Regressions from the December 2026 review: everything sequential stops at a chain boundary
+# ---------------------------------------------------------------------------
+
+_STRUCTURES = Path(__file__).resolve().parents[1] / "data" / "structures"
+
+
+def _records(structure: Structure, chain_id: str) -> dict[str, object]:
+    """One structure's atoms as flat ``from_atom_records`` arguments, under one chain id."""
+    return {
+        "xyz": structure.xyz.copy(),
+        "atom_name": structure.atom_name.tolist(),
+        "element": structure.element.tolist(),
+        "residue_name": structure.residue_name[structure.residue_index].tolist(),
+        "residue_number": structure.residue_number[structure.residue_index].tolist(),
+        "chain_id": [chain_id] * structure.n_atoms,
+        "b_factor": structure.b_factor[structure.residue_index].tolist(),
+    }
+
+
+def _joined(first: dict[str, object], second: dict[str, object]) -> Structure:
+    """Two sets of records, one after the other, as one structure."""
+    merged = {
+        key: (
+            np.vstack([first[key], second[key]])  # type: ignore[list-item]
+            if key == "xyz"
+            else [*first[key], *second[key]]  # type: ignore[misc]
+        )
+        for key in first
+    }
+    return Structure.from_atom_records(**merged)  # type: ignore[arg-type]
+
+
+@pytest.fixture(scope="module")
+def chain_and_far_neighbour() -> tuple[Structure, dict[str, object], dict[str, object]]:
+    """dnmt3a alone, its records as chain A, and a copy as chain B 5000 A away."""
+    import dodo
+
+    alone = dodo.read_structure(_STRUCTURES / "dnmt3a.pdb")
+    chain = _records(alone, "A")
+    # A second, densely packed chain placed where no atom of it is within reach of the
+    # first: it cannot change a single contact, only what sits next to chain A in the file.
+    neighbour = _records(alone, "B")
+    neighbour["xyz"] = alone.xyz + np.array([5000.0, 0.0, 0.0])
+    return alone, chain, neighbour
+
+
+class TestSmoothingStopsAtChainBoundaries:
+    """A chain's scores must not depend on which chain happens to come next in the file.
+
+    The profile was smoothed over the whole structure and sliced per chain afterwards, so the
+    seven-residue window averaged a chain's last three residues with the next chain's first
+    three. Measured: the terminus of dnmt3a scored 700.6 alone and 586.9 with an unrelated
+    chain 5000 A away following it, and three chains of 6kn7 got different regions.
+    """
+
+    @pytest.mark.parametrize("profile_name", ["density_profile", "contact_profile"])
+    @pytest.mark.parametrize("order", ["chain first", "chain second"])
+    def test_scores_are_identical_alone_and_beside_a_far_chain(
+        self,
+        chain_and_far_neighbour: tuple[Structure, dict[str, object], dict[str, object]],
+        profile_name: str,
+        order: str,
+    ) -> None:
+        from dodo.regions import contact
+
+        alone, chain, neighbour = chain_and_far_neighbour
+        profile = getattr(contact, profile_name)
+        if order == "chain first":
+            both, position = _joined(chain, neighbour), 0
+        else:
+            both, position = _joined(neighbour, chain), 1
+        span = both.chains[position].span
+
+        expected = profile(alone)
+        got = profile(both)
+
+        # The premise: the far chain really changes no contact of this one.
+        assert np.array_equal(got.raw[span.slice], expected.raw)
+        assert np.array_equal(got.smoothed[span.slice], expected.smoothed)
+
+    def test_region_call_is_identical_alone_and_beside_a_far_chain(
+        self, chain_and_far_neighbour: tuple[Structure, dict[str, object], dict[str, object]]
+    ) -> None:
+        alone, chain, neighbour = chain_and_far_neighbour
+        expected = assign_regions(alone)[0]
+        for both, position in ((_joined(chain, neighbour), 0), (_joined(neighbour, chain), 1)):
+            got = assign_regions(both)[position]
+            assert got.describe().split(": ", 1)[1] == expected.describe().split(": ", 1)[1]
+            assert np.array_equal(got.score, expected.score)
+            assert got.notes == expected.notes
+
+    @pytest.mark.parametrize("profile_name", ["density_profile", "contact_profile"])
+    def test_identical_chains_of_a_dimer_get_identical_profiles(self, profile_name: str) -> None:
+        """The two chains of dnmt3a_dimer have the same contacts, so the same scores.
+
+        They used to differ at six residues -- the three either side of the A/B boundary --
+        and chain A alone carried a note about its last residue being absorbed.
+        """
+        import dodo
+        from dodo.regions import contact
+
+        dimer = dodo.read_structure(_STRUCTURES / "dnmt3a_dimer.pdb")
+        chain_a, chain_b = dimer.chains
+        profile = getattr(contact, profile_name)(dimer)
+
+        assert np.array_equal(profile.raw[chain_a.span.slice], profile.raw[chain_b.span.slice])
+        assert np.array_equal(
+            profile.smoothed[chain_a.span.slice], profile.smoothed[chain_b.span.slice]
+        )
+
+    def test_identical_chains_of_a_dimer_get_identical_regions_and_notes(self) -> None:
+        import dodo
+
+        dimer = dodo.read_structure(_STRUCTURES / "dnmt3a_dimer.pdb")
+        first, second = assign_regions(dimer)
+        assert first.describe().split(": ", 1)[1] == second.describe().split(": ", 1)[1]
+        assert first.notes == second.notes
+
+    def test_each_chain_is_smoothed_exactly_as_if_it_were_alone(self) -> None:
+        """Chain by chain, the smoothed profile is ``smooth`` applied to that chain's raw one."""
+        import dodo
+        from dodo.constants import CONTACT_SCORE_SMOOTHING_WINDOW
+        from dodo.regions.contact import density_profile
+
+        structure = dodo.read_structure(_STRUCTURES / "6kn7.pdb")
+        profile = density_profile(structure)
+        for chain in structure.chains:
+            expected = smooth(profile.raw[chain.span.slice], CONTACT_SCORE_SMOOTHING_WINDOW)
+            assert np.array_equal(profile.smoothed[chain.span.slice], expected), chain.chain_id
+
+    def test_the_three_6kn7_chains_that_depended_on_their_neighbours(self) -> None:
+        """Pinned: the calls that changed when the window stopped crossing chain boundaries.
+
+        Before the fix these read ``FD 11-284`` (Q and X) and
+        ``IDR 41-44; FD 45-189; IDR 190-210`` (b). Chains Q and X had their first residues
+        lifted over the threshold by the end of the chain before them; chain b had its last
+        residues pulled under it by the start of the chain after, which dropped the seed that
+        kept its C-terminal stretch inside the folded domain. Every other chain is unchanged.
+        """
+        import dodo
+
+        structure = dodo.read_structure(_STRUCTURES / "6kn7.pdb")
+        calls = {a.chain_id: a.describe().split(": ", 1)[1] for a in assign_regions(structure)}
+        assert calls["Q"] == "IDR 11-14; FD 15-284"
+        assert calls["X"] == "IDR 11-14; FD 15-284"
+        assert calls["b"] == "IDR 41-44; FD 45-210"
+
+
+class TestSequenceExclusionStopsAtChainBoundaries:
+    def test_a_contact_across_a_chain_boundary_is_counted(self) -> None:
+        """Chain B's first residues are not sequence neighbours of chain A's last.
+
+        Two 6-residue chains laid end to end, 1 A apart at the join. With ``exclude_within=2``
+        the residues either side of the join differ by 1 to 2 in index and used to be excluded
+        as if bonded.
+        """
+        from dodo.regions.contact import ca_neighbour_counts
+
+        spacing = 3.8
+        first = np.array([[spacing * i, 0.0, 0.0] for i in range(6)])
+        second = first + np.array([spacing * 5 + 1.0, 0.0, 0.0])
+        structure = Structure.from_atom_records(
+            xyz=np.vstack([first, second]),
+            atom_name=["CA"] * 12,
+            element=["C"] * 12,
+            residue_name=["GLY"] * 12,
+            residue_number=list(range(1, 7)) * 2,
+            chain_id=["A"] * 6 + ["B"] * 6,
+        )
+
+        counts = ca_neighbour_counts(structure, radius=12.0, exclude_within=2)
+
+        # By hand: within 12 A, more than 2 apart in the SAME chain, or anything in the other.
+        assert counts.tolist() == [1, 1, 1, 2, 3, 4, 4, 3, 2, 1, 1, 1]
+
+    def test_a_single_chain_is_unaffected(self) -> None:
+        from dodo.regions.contact import ca_neighbour_counts
+
+        structure = make_structure(12, all_atom=False, spacing=3.8)
+        counts = ca_neighbour_counts(structure, radius=12.0, exclude_within=2)
+        assert counts.tolist() == [1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 1, 1]
+
+
+class TestAutoChoosesPerChain:
+    """``auto`` asks each chain whether it has side chains, not the structure as a whole."""
+
+    @staticmethod
+    def mixed() -> tuple[Structure, Structure]:
+        """dnmt3a_dimer, and the same with chain B reduced to its alpha carbons."""
+        import dodo
+
+        dimer = dodo.read_structure(_STRUCTURES / "dnmt3a_dimer.pdb")
+        in_chain_b = dimer.chain_index[dimer.residue_index] == 1
+        return dimer, dimer.select_atoms(~in_chain_b | (dimer.atom_name == "CA"))
+
+    def test_a_ca_only_chain_beside_an_all_atom_chain_is_scored_by_contact(self) -> None:
+        """It used to be scored against the all-atom threshold and come out fully disordered.
+
+        A CA-only chain peaks at 185 on a scale thresholded at 480, so its two folded domains
+        -- 589 residues -- were handed to the rebuilder as one IDR.
+        """
+        _, mixed = self.mixed()
+        all_atom, ca_only = assign_regions(mixed)
+
+        assert all_atom.strategy is Strategy.DENSITY
+        assert ca_only.strategy is Strategy.CONTACT
+        assert ca_only.threshold == CA_CONTACT_SCORE_THRESHOLD
+        assert ca_only.n_folded >= 2
+        assert not ca_only.fully_disordered
+        assert any("for this chain" in note for note in ca_only.notes)
+        assert not any("auto-selected" in note for note in all_atom.notes)
+
+    def test_each_chain_matches_an_explicit_request_for_its_own_strategy(self) -> None:
+        _, mixed = self.mixed()
+        auto = assign_regions(mixed)
+        by_density = assign_regions(mixed.copy(), strategy=Strategy.DENSITY)
+        by_contact = assign_regions(mixed.copy(), strategy=Strategy.CONTACT)
+
+        assert auto[0].describe() == by_density[0].describe()
+        assert np.array_equal(auto[0].score, by_density[0].score)
+        assert auto[1].describe() == by_contact[1].describe()
+        assert np.array_equal(auto[1].score, by_contact[1].score)
+
+    def test_an_all_atom_structure_is_still_all_density(self) -> None:
+        dimer, _ = self.mixed()
+        assert [a.strategy for a in assign_regions(dimer)] == [Strategy.DENSITY, Strategy.DENSITY]
+
+    def test_hydrogens_alone_do_not_make_a_chain_all_atom(self) -> None:
+        """A backbone-free CA trace with a hydrogen on each carbon has no side chains."""
+        base = make_two_domain_structure()
+        n = base.n_residues
+        structure = Structure.from_atom_records(
+            xyz=np.repeat(base.xyz, 2, axis=0)
+            + np.tile([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], (n, 1)),
+            atom_name=["CA", "HA"] * n,
+            element=["C", "H"] * n,
+            residue_name=["ALA"] * (2 * n),
+            residue_number=[i for i in range(1, n + 1) for _ in range(2)],
+            chain_id=["A"] * (2 * n),
+        )
+        assert assign_regions(structure)[0].strategy is Strategy.CONTACT
+
+    def test_the_side_chain_test_runs_once_not_once_per_chain(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One scan of the structure's atoms, however many chains it has.
+
+        It was ``np.isin`` over every atom, inside the per-chain loop: 66% of the call at 696
+        chains. Counted here on 6kn7's 29 chains.
+        """
+        import dodo
+        from dodo.regions import identify
+
+        structure = dodo.read_structure(_STRUCTURES / "6kn7.pdb")
+        whole_structure_scans = [0]
+        real_isin = np.isin
+
+        def counting_isin(element, test_elements, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if element is structure.atom_name:
+                whole_structure_scans[0] += 1
+            return real_isin(element, test_elements, *args, **kwargs)
+
+        monkeypatch.setattr(identify.np, "isin", counting_isin)
+        identify.assign_regions(structure)
+
+        assert len(structure.chains) == 29
+        assert whole_structure_scans[0] == 1
+
+
+class TestHydrogensAreNotDensity:
+    """The 480 threshold was tuned on heavy atoms; hydrogens must not move a residue across it."""
+
+    @staticmethod
+    def with_hydrogens(structure: Structure) -> Structure:
+        """One hydrogen 1 A from every heavy atom, interleaved so residues stay contiguous."""
+        rng = np.random.default_rng(0)
+        direction = rng.normal(size=(structure.n_atoms, 3))
+        direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+        n = structure.n_atoms
+        order = np.argsort(np.concatenate([np.arange(n), np.arange(n) + 0.5]), kind="stable")
+        residue = np.concatenate([structure.residue_index, structure.residue_index])[order]
+        return Structure.from_atom_records(
+            xyz=np.vstack([structure.xyz, structure.xyz + direction])[order],
+            atom_name=np.concatenate([structure.atom_name, np.full(n, "H")])[order],
+            element=np.concatenate([structure.element, np.full(n, "H")])[order],
+            residue_name=structure.residue_name[residue],
+            residue_number=structure.residue_number[residue],
+            chain_id=["A"] * (2 * n),
+        )
+
+    def test_counts_are_the_same_with_and_without_hydrogens(self) -> None:
+        from dodo.regions.contact import atom_pair_counts
+
+        heavy = make_two_domain_structure(all_atom=True)
+        protonated = self.with_hydrogens(heavy)
+        assert protonated.n_atoms == 2 * heavy.n_atoms
+        assert np.array_equal(atom_pair_counts(protonated), atom_pair_counts(heavy))
+
+    def test_the_region_call_is_the_same_with_and_without_hydrogens(self) -> None:
+        heavy = make_two_domain_structure(all_atom=True)
+        protonated = self.with_hydrogens(heavy)
+        expected = assign_regions(heavy)[0]
+        got = assign_regions(protonated)[0]
+        assert got.strategy is Strategy.DENSITY
+        assert got.describe() == expected.describe()
+        assert np.array_equal(got.score, expected.score)
+
+    def test_the_counting_path_ignores_hydrogens_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Both implementations of the count leave hydrogens out, not just the default one."""
+        from dodo.regions import contact
+
+        heavy = make_two_domain_structure(all_atom=True)
+        protonated = self.with_hydrogens(heavy)
+        expected = contact.atom_pair_counts(heavy)
+        monkeypatch.setattr(contact, "PAIR_LIST_MAX_ATOMS", 0)
+        assert np.array_equal(contact.atom_pair_counts(protonated), expected)
+
+    def test_deuterium_is_hydrogen(self) -> None:
+        from dodo.regions.contact import atom_pair_counts
+
+        heavy = make_two_domain_structure(all_atom=True)
+        deuterated = self.with_hydrogens(heavy)
+        deuterated.element[deuterated.element == "H"] = "D"
+        assert np.array_equal(atom_pair_counts(deuterated), atom_pair_counts(heavy))
+
+    def test_a_structure_of_only_hydrogens_scores_zero(self) -> None:
+        from dodo.regions.contact import atom_pair_counts
+
+        structure = Structure.from_atom_records(
+            xyz=np.zeros((3, 3)),
+            atom_name=["H"] * 3,
+            element=["H"] * 3,
+            residue_name=["ALA"] * 3,
+            residue_number=[1, 2, 3],
+            chain_id=["A"] * 3,
+        )
+        assert atom_pair_counts(structure).tolist() == [0, 0, 0]
+
+
+class TestPairCountsWithoutThePairList:
+    """Above a size limit the density score is counted without materialising the pairs.
+
+    Both forms must give the same integers, so the limit is lowered here to send ordinary
+    fixtures down the large-structure path and the two are compared directly.
+    """
+
+    @pytest.mark.parametrize("name", ["dnmt3a.pdb", "dnmt3a_dimer.pdb", "testing_translation.pdb"])
+    def test_both_paths_count_the_same_on_a_fixture(
+        self, name: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dodo
+        from dodo.regions import contact
+
+        structure = dodo.read_structure(_STRUCTURES / name)
+        by_pair_list = contact.atom_pair_counts(structure)
+        monkeypatch.setattr(contact, "PAIR_LIST_MAX_ATOMS", 0)
+        by_counting = contact.atom_pair_counts(structure)
+
+        assert by_counting.dtype == by_pair_list.dtype == np.int64
+        assert np.array_equal(by_counting, by_pair_list)
+
+    def test_both_paths_agree_with_a_brute_force_count(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dodo.regions import contact
+
+        structure = make_two_domain_structure(all_atom=True)
+        xyz, residue = structure.xyz, structure.residue_index
+        distance = np.linalg.norm(xyz[:, None, :] - xyz[None, :, :], axis=-1)
+        close = (distance <= 8.0) & (residue[:, None] != residue[None, :])
+        expected = np.bincount(residue, weights=close.sum(axis=1), minlength=structure.n_residues)
+
+        assert np.array_equal(contact.atom_pair_counts(structure), expected.astype(np.int64))
+        monkeypatch.setattr(contact, "PAIR_LIST_MAX_ATOMS", 0)
+        assert np.array_equal(contact.atom_pair_counts(structure), expected.astype(np.int64))
+
+    def test_a_same_residue_pair_exactly_at_the_radius_is_counted_by_the_tree(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The one comparison the counting path makes itself is handed back when it is a tie.
+
+        Two atoms of one residue exactly 8.0 A apart, a third residue's atom in range of both.
+        Whichever way the tree rounds that tie, the two paths must agree, because the counting
+        path re-counts a residue with a tie from the tree's own neighbour lists.
+        """
+        from dodo.regions import contact
+
+        structure = Structure.from_atom_records(
+            xyz=np.array([[0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [4.0, 1.0, 0.0], [4.0, -1.0, 0.0]]),
+            atom_name=["CA", "CB", "CA", "CA"],
+            element=["C"] * 4,
+            residue_name=["ALA"] * 4,
+            residue_number=[1, 1, 2, 3],
+            chain_id=["A"] * 4,
+        )
+        by_pair_list = contact.atom_pair_counts(structure)
+        monkeypatch.setattr(contact, "PAIR_LIST_MAX_ATOMS", 0)
+        assert np.array_equal(contact.atom_pair_counts(structure), by_pair_list)
+        assert by_pair_list.tolist() == [4, 3, 3]
+
+    def test_the_limit_keeps_every_single_chain_fixture_on_the_pair_list(self) -> None:
+        """The pair list is the faster form on one core, so ordinary inputs must stay on it."""
+        import dodo
+        from dodo.regions.contact import PAIR_LIST_MAX_ATOMS
+
+        for name in ("dnmt3a.pdb", "arf19.pdb", "p300.pdb", "6kn7.pdb"):
+            assert dodo.read_structure(_STRUCTURES / name).n_atoms <= PAIR_LIST_MAX_ATOMS, name
+
+
+class TestSpecCannotBeAmbiguous:
+    def test_a_chain_id_carried_by_two_chains_is_rejected(self) -> None:
+        """A spec keyed on chain id cannot say which of two same-named chains it means.
+
+        It used to take the last and leave the first unassigned, reporting success.
+        """
+        n = 20
+        xyz = np.zeros((2 * n, 3))
+        xyz[:, 0] = 3.8 * np.arange(2 * n)
+        structure = Structure.from_atom_records(
+            xyz=xyz,
+            atom_name=["CA"] * (2 * n),
+            element=["C"] * (2 * n),
+            residue_name=["ALA"] * (2 * n),
+            residue_number=list(range(1, n + 1)) * 2,
+            chain_id=["A"] * n + ["B"] * n,
+        )
+        structure.chains[1].chain_id = "A"  # as a TER-separated second run of 'A' is read
+
+        with pytest.raises(InvalidRegionError, match="carried by 2 chains"):
+            assign_regions_from_spec(structure, {"A": [("idr", 1, n)]})
+
+        assert all(not chain.domains for chain in structure.chains), "nothing was half-assigned"
+
+    def test_distinct_ids_are_still_addressed_normally(self) -> None:
+        n = 20
+        xyz = np.zeros((2 * n, 3))
+        xyz[:, 0] = 3.8 * np.arange(2 * n)
+        structure = Structure.from_atom_records(
+            xyz=xyz,
+            atom_name=["CA"] * (2 * n),
+            element=["C"] * (2 * n),
+            residue_name=["ALA"] * (2 * n),
+            residue_number=list(range(1, n + 1)) * 2,
+            chain_id=["A"] * n + ["B"] * n,
+        )
+        assignments = assign_regions_from_spec(
+            structure, {"A": [("idr", 1, n)], "B": [("folded", 1, n)]}
+        )
+        assert [a.describe() for a in assignments] == ["chain A: IDR 1-20", "chain B: FD 1-20"]
+
+    def test_adjacent_idr_entries_are_rejected(self) -> None:
+        """Two IDRs side by side leave no fixed residue between them to build against.
+
+        Measured before this was rejected: dnmt3a split at 150/151 came back with the alpha
+        carbons 3.81 A apart and the peptide bond across the split at 2.225 A.
+        """
+        structure = make_structure(40, all_atom=False)
+        spec = {"A": [("idr", 1, 10), ("idr", 11, 20), ("folded", 21, 40)]}
+
+        with pytest.raises(InvalidRegionError, match="are adjacent") as raised:
+            assign_regions_from_spec(structure, spec)
+
+        message = str(raised.value)
+        assert "idr 1-10" in message
+        assert "idr 11-20" in message
+        assert "('idr', '1', '20')" in message, "it must say what to write instead"
+
+    def test_adjacent_idr_entries_are_rejected_whatever_order_they_are_given_in(self) -> None:
+        structure = make_structure(40, all_atom=False)
+        spec = {"A": [("folded", 21, 40), ("idr", 11, 20), ("idr", 1, 10)]}
+        with pytest.raises(InvalidRegionError, match="are adjacent"):
+            assign_regions_from_spec(structure, spec)
+
+    def test_idrs_separated_by_a_folded_domain_are_fine(self) -> None:
+        structure = make_structure(40, all_atom=False)
+        spec = {"A": [("idr", 1, 10), ("folded", 11, 30), ("idr", 31, 40)]}
+        assert assign_regions_from_spec(structure, spec)[0].describe() == (
+            "chain A: IDR 1-10; FD 11-30; IDR 31-40"
+        )
+
+    def test_adjacent_folded_entries_are_still_allowed(self) -> None:
+        """Two folded domains side by side move as rigid bodies; nothing is rebuilt between."""
+        structure = make_structure(40, all_atom=False)
+        spec = {"A": [("folded", 1, 20), ("folded", 21, 40)]}
+        assert assign_regions_from_spec(structure, spec)[0].describe() == (
+            "chain A: FD 1-20; FD 21-40"
+        )

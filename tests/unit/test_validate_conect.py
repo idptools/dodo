@@ -920,7 +920,9 @@ class TestParsing:
             )
 
     def test_a_missing_file_raises(self, tmp_path: Path) -> None:
-        with pytest.raises(StructureFileError, match="Cannot read"):
+        # The wording is the structure reader's ("Could not read"), because the file is now
+        # opened by dodo.io.read_file_lines rather than by a second reader in this module.
+        with pytest.raises(StructureFileError, match="Could not read"):
             validate_conect_file(tmp_path / "absent.pdb")
 
     @pytest.mark.parametrize(
@@ -1054,3 +1056,407 @@ class TestReport:
         report = validate_conect_lines(lines)
         assert isinstance(report, ConectReport)
         assert repr(report) == "ConectReport(1 records, 1 bonds, valid)"
+
+
+# ---------------------------------------------------------------------------
+# Regressions from the December 2026 review
+# ---------------------------------------------------------------------------
+
+
+def _two_cysteines(separation: float, *, chains: tuple[str, str] = ("H", "L")) -> list[str]:
+    """Two single-atom-backbone cysteines whose SG atoms are ``separation`` apart."""
+    return [
+        atom_record(1, "CA", "CYS", chains[0], 22, 0.0, 0.0, 0.0),
+        atom_record(2, "SG", "CYS", chains[0], 22, 1.8, 0.0, 0.0, element="S"),
+        "TER",
+        atom_record(3, "SG", "CYS", chains[1], 88, 1.8 + separation, 0.0, 0.0, element="S"),
+        atom_record(4, "CA", "CYS", chains[1], 88, 3.6 + separation, 0.0, 0.0),
+        "TER",
+    ]
+
+
+class TestInterChainDisulfides:
+    """A disulfide is the one bond that really does cross chains in a protein.
+
+    Depositions record it in CONECT -- the heavy and light chain of every antibody, the A and B
+    chain of insulin -- and the clash validator treats two SG atoms within
+    ``DISULFIDE_MAX_DISTANCE`` as bonded. This validator called the same pair a violation, so
+    the two checks contradicted each other about one bond and every such file was ``INVALID``.
+    """
+
+    def test_an_inter_chain_disulfide_is_accepted(self) -> None:
+        lines = [*_two_cysteines(2.04), conect_record(2, 3), conect_record(3, 2), "END"]
+
+        report = validate_conect_lines(lines)
+
+        assert report.ok, report.describe()
+        assert report.of_kind("interchain_bond") == ()
+        assert any("disulfide" in note for note in report.notes)
+
+    def test_the_rule_is_the_clash_validators_rule(self) -> None:
+        """Same atoms, same constant: bonded there if and only if accepted here."""
+        from dodo.io import parse_pdb_lines
+        from dodo.validate.clashes import DISULFIDE_MAX_DISTANCE, covalent_bond_pairs
+
+        for separation in (DISULFIDE_MAX_DISTANCE - 0.05, DISULFIDE_MAX_DISTANCE + 0.05):
+            lines = [*_two_cysteines(separation), conect_record(2, 3), "END"]
+            structure = parse_pdb_lines(lines)
+            sulfurs = np.flatnonzero(structure.atom_name == "SG").tolist()
+            bonded_for_clashes = sulfurs in covalent_bond_pairs(structure).tolist()
+            accepted_here = validate_conect_lines(lines).of_kind("interchain_bond") == ()
+            assert bonded_for_clashes == accepted_here == (separation < DISULFIDE_MAX_DISTANCE)
+
+    def test_an_inter_chain_bond_that_is_not_a_disulfide_is_still_reported(self) -> None:
+        lines = [*_two_cysteines(2.04), conect_record(1, 4), "END"]  # CA to CA, across chains
+        report = validate_conect_lines(lines)
+        assert len(report.of_kind("interchain_bond")) == 1
+        assert "accepted, and this is not one" in report.of_kind("interchain_bond")[0].message
+
+    def test_sulfurs_too_far_apart_are_still_reported(self) -> None:
+        lines = [*_two_cysteines(3.4), conect_record(2, 3), "END"]
+        assert len(validate_conect_lines(lines).of_kind("interchain_bond")) == 1
+
+    def test_it_must_be_a_disulfide_in_every_frame(self) -> None:
+        """One CONECT set describes all frames, so one frame with the bridge broken counts."""
+        lines = ["MODEL        1", *_two_cysteines(2.04), "ENDMDL"]
+        lines += ["MODEL        2", *_two_cysteines(3.4), "ENDMDL"]
+        lines += [conect_record(2, 3), "END"]
+        assert len(validate_conect_lines(lines).of_kind("interchain_bond")) == 1
+
+
+class TestFramesSeparatedByABareEndmdl:
+    """ENDMDL ends a frame whether or not a MODEL record opened it.
+
+    DODO's own reader counts such a file as several models. This parser poured them into one
+    frame, so every serial looked duplicated: the bonds were reported as ``ambiguous_serial``
+    and never measured, which hid a 93 A bond in the second frame behind the wrong finding.
+    """
+
+    def _lines(self, second_frame_x: float) -> list[str]:
+        return [
+            atom_record(1, "CA", "MET", "A", 1, 0.0, 0.0, 0.0),
+            atom_record(2, "CA", "PRO", "A", 2, 3.81, 0.0, 0.0),
+            "ENDMDL",
+            atom_record(1, "CA", "MET", "A", 1, 0.0, 0.0, 0.0),
+            atom_record(2, "CA", "PRO", "A", 2, second_frame_x, 0.0, 0.0),
+            "ENDMDL",
+            conect_record(1, 2),
+            "END",
+        ]
+
+    def test_the_frames_are_separate_and_agree_with_the_reader(self) -> None:
+        from dodo.io import parse_pdb_lines
+
+        lines = self._lines(3.81)
+        report = validate_conect_lines(lines)
+
+        assert report.n_models == 2
+        assert report.n_atoms == 2
+        assert report.ok, report.describe()
+        assert any("model 1 of 2" in note for note in parse_pdb_lines(lines).notes)
+
+    def test_a_long_bond_in_the_second_frame_is_measured_there(self) -> None:
+        report = validate_conect_lines(self._lines(93.81))
+
+        assert report.kinds == ("bond_too_long",)
+        violation = report.violations[0]
+        assert violation.distance == pytest.approx(93.81)
+        assert violation.model == "model 2"
+        assert "in model 2" in violation.message
+
+    def test_the_same_file_with_model_records_gives_the_same_answer(self) -> None:
+        bare = self._lines(93.81)
+        framed = ["MODEL        1", *bare[:3], "MODEL        2", *bare[3:]]
+        a, b = validate_conect_lines(bare), validate_conect_lines(framed)
+        assert a.kinds == b.kinds == ("bond_too_long",)
+        assert a.n_models == b.n_models == 2
+        assert a.violations[0].distance == pytest.approx(b.violations[0].distance)
+
+    def test_a_single_frame_closed_by_endmdl_is_still_the_file(self) -> None:
+        """One frame is one frame: nothing about its label or its count changes."""
+        lines = [
+            atom_record(1, "CA", "MET", "A", 1, 0.0, 0.0, 0.0),
+            atom_record(2, "CA", "PRO", "A", 2, 93.81, 0.0, 0.0),
+            "ENDMDL",
+            conect_record(1, 2),
+            "END",
+        ]
+        report = validate_conect_lines(lines)
+        assert report.n_models == 1
+        assert report.violations[0].model == "the file"
+
+    def test_a_serial_repeated_inside_one_frame_is_still_ambiguous(self) -> None:
+        lines = [
+            atom_record(1, "CA", "MET", "A", 1, 0.0, 0.0, 0.0),
+            atom_record(1, "CA", "PRO", "A", 2, 3.81, 0.0, 0.0),
+            atom_record(2, "CA", "ALA", "A", 3, 7.62, 0.0, 0.0),
+            conect_record(1, 2),
+            "END",
+        ]
+        assert "ambiguous_serial" in validate_conect_lines(lines).kinds
+
+
+class TestConectDescribeLimit:
+    def test_the_remainder_is_what_was_not_listed(self) -> None:
+        lines = structure_to_pdb_lines(make_structure(6), conect=False)
+        report = validate_conect_lines(lines, require_backbone_conect=True)
+        total = len(report.violations)
+        assert total > 3
+        for shown in (0, 1, total, total + 1):
+            described = report.describe(max_violations=shown)
+            listed = sum(1 for line in described.splitlines() if line.startswith("  - "))
+            hidden = total - min(shown, total)
+            assert listed == min(shown, total) + (1 if hidden else 0)
+            assert (f"and {hidden} more violation(s)" in described) == (hidden > 0)
+
+    def test_none_lists_everything_and_negative_is_rejected(self) -> None:
+        from dodo.exceptions import InvalidParameterError
+
+        lines = structure_to_pdb_lines(make_structure(6), conect=False)
+        report = validate_conect_lines(lines, require_backbone_conect=True)
+        assert "more violation(s)" not in report.describe(max_violations=None)
+        with pytest.raises(InvalidParameterError, match="max_violations"):
+            report.describe(max_violations=-1)
+
+
+def _file_shapes(tmp_path: Path) -> dict[str, Path]:
+    """One valid DODO-written PDB, saved in every shape ``read_structure`` accepts."""
+    import gzip
+
+    plain = tmp_path / "plain.pdb"
+    write_pdb(make_structure(8), plain)
+    raw = plain.read_bytes()
+    shapes = {
+        "plain": (plain.name, raw),
+        "gzipped, named .pdb.gz": ("a.pdb.gz", gzip.compress(raw)),
+        "gzipped, named .pdb": ("b.pdb", gzip.compress(raw)),
+        "plain, named .pdb.gz": ("c.pdb.gz", raw),
+        "assembly, named .pdb1": ("d.pdb1", raw),
+        "byte-order mark": ("e.pdb", b"\xef\xbb\xbf" + raw),
+        "no extension": ("f", raw),
+        "CRLF line endings": ("g.pdb", raw.replace(b"\n", b"\r\n")),
+    }
+    paths = {}
+    for label, (name, data) in shapes.items():
+        paths[label] = tmp_path / name
+        paths[label].write_bytes(data)
+    return paths
+
+
+class TestFilesAreOpenedTheWayTheReaderOpensThem:
+    """The CONECT check reads a file itself, so it must read it as the structure reader does.
+
+    It used to decode the raw bytes and nothing else. A gzipped file was reported as holding
+    no atoms; a byte-order mark hid the first ATOM record, which lost an atom and produced a
+    violation in a valid file; an mmCIF was parsed as PDB columns.
+    """
+
+    SHAPES = (
+        "plain",
+        "gzipped, named .pdb.gz",
+        "gzipped, named .pdb",
+        "plain, named .pdb.gz",
+        "assembly, named .pdb1",
+        "byte-order mark",
+        "no extension",
+        "CRLF line endings",
+    )
+
+    @pytest.mark.parametrize("shape", SHAPES)
+    def test_every_shape_the_reader_accepts_validates_the_same(
+        self, tmp_path: Path, shape: str
+    ) -> None:
+        paths = _file_shapes(tmp_path)
+        expected = validate_conect_file(paths["plain"])
+        assert expected.ok and expected.n_bonds > 0, "the premise: the plain file is valid"
+
+        # The premise for "the way the reader opens them": the reader does open this one.
+        structure = dodo.read_structure(paths[shape])
+        report = validate_conect_file(paths[shape])
+
+        assert report.ok, report.describe()
+        assert report.n_atoms == expected.n_atoms == structure.n_atoms
+        assert report.n_bonds == expected.n_bonds
+        assert report.n_records == expected.n_records
+
+    @pytest.mark.parametrize("shape", SHAPES)
+    def test_the_combined_entry_point_accepts_them_too(self, tmp_path: Path, shape: str) -> None:
+        """``validate_structure(path=...)`` failed from Python on a gzipped file."""
+        from dodo.validate import validate_structure
+
+        path = _file_shapes(tmp_path)[shape]
+        result = validate_structure(dodo.read_structure(path), path=path)
+
+        assert result.conect is not None
+        assert result.conect.ok, result.describe()
+        assert "0 CONECT" in result.summary()
+
+    @pytest.mark.parametrize("name", ["model.cif", "model.cif.gz", "misnamed.pdb", "bare"])
+    def test_mmcif_is_recognised_whatever_it_is_called(self, tmp_path: Path, name: str) -> None:
+        """Recognised by extension or, under any other name, by content -- as the reader does."""
+        import gzip
+
+        from dodo.exceptions import UnsupportedFormatError
+        from dodo.io import structure_to_cif_text
+        from dodo.validate import validate_structure
+        from dodo.validate.conect import read_pdb_lines
+
+        structure = make_structure(8)
+        text = structure_to_cif_text(structure).encode()
+        path = tmp_path / name
+        path.write_bytes(gzip.compress(text) if name.endswith(".gz") else text)
+        assert dodo.read_structure(path).n_atoms == structure.n_atoms, "the reader reads it"
+
+        assert read_pdb_lines(path) is None
+        with pytest.raises(UnsupportedFormatError, match="is mmCIF"):
+            validate_conect_file(path)
+        # Not an error and not a finding for the combined check: skipped, and said so. The
+        # geometric checks are switched off so that ``ok`` here is about the CONECT step alone
+        # (this fixture's bond lengths are schematic).
+        result = validate_structure(structure, path=path, check_bonds=False, check_clashes=False)
+        assert result.conect is None
+        assert result.ok
+        assert any("mmCIF" in note and "no CONECT" in note for note in result.notes)
+        assert "CONECT" not in result.summary()
+
+    def test_a_pdb_is_not_mistaken_for_mmcif(self, tmp_path: Path) -> None:
+        from dodo.validate.conect import read_pdb_lines
+
+        path = tmp_path / "x.pdb"
+        write_pdb(make_structure(3), path)
+        lines = read_pdb_lines(path)
+        assert lines is not None
+        assert lines == path.read_text().splitlines()
+
+    def test_only_real_line_endings_split_a_record(self, tmp_path: Path) -> None:
+        r"""A ``\x85`` inside a REMARK is text, not the end of a line.
+
+        ``str.splitlines`` breaks there, which turned the rest of the remark into a record of
+        its own -- here one that reads as a CONECT bonding atom 1 to itself.
+        """
+        path = tmp_path / "remark.pdb"
+        lines = [
+            "REMARK   1 see below\x85CONECT    1    1",
+            atom_record(1, "CA", "MET", "A", 1, 0.0, 0.0, 0.0),
+            atom_record(2, "CA", "PRO", "A", 2, 3.81, 0.0, 0.0),
+            conect_record(1, 2),
+            "END",
+        ]
+        path.write_bytes("\n".join(lines).encode("latin-1") + b"\n")
+
+        report = validate_conect_file(path)
+
+        assert report.n_records == 1, "the remark's tail is not a CONECT record"
+        assert report.ok, report.describe()
+        assert dodo.read_structure(path).n_atoms == report.n_atoms == 2
+
+    def test_a_corrupt_gzip_is_an_unreadable_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "broken.pdb.gz"
+        path.write_bytes(b"\x1f\x8b" + b"this is not a gzip stream")
+        with pytest.raises(StructureFileError, match="could not be decompressed"):
+            validate_conect_file(path)
+
+    def test_a_missing_file_fails_exactly_as_the_reader_fails(self, tmp_path: Path) -> None:
+        missing = tmp_path / "nowhere.pdb"
+        with pytest.raises(StructureFileError) as from_reader:
+            dodo.read_structure(missing)
+        with pytest.raises(StructureFileError) as from_check:
+            validate_conect_file(missing)
+        assert str(from_check.value) == str(from_reader.value)
+
+    def test_the_file_is_opened_by_the_readers_own_helper(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Agreement by construction: there is no second reader here to disagree with.
+
+        ``dodo.io.read_file_lines`` is replaced with one that ignores the path and hands back
+        known records. If this module opened files itself, the path -- which does not exist --
+        would be an error; instead the check runs on exactly what the helper returned.
+        """
+        import dodo.io
+
+        asked_for: list[object] = []
+        records = [
+            atom_record(1, "CA", "MET", "A", 1, 0.0, 0.0, 0.0),
+            atom_record(2, "CA", "PRO", "A", 2, 3.81, 0.0, 0.0),
+            conect_record(1, 2),
+            "END",
+        ]
+
+        def fake_read_file_lines(path: object, **kwargs: object) -> list[str]:
+            asked_for.append(path)
+            return records
+
+        monkeypatch.setattr(dodo.io, "read_file_lines", fake_read_file_lines)
+
+        report = validate_conect_file("/no/such/file.pdb")
+
+        assert asked_for == [Path("/no/such/file.pdb")]
+        assert (report.n_atoms, report.n_bonds, report.ok) == (2, 1, True)
+
+    def test_the_format_is_decided_by_the_readers_own_helper(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Whatever ``dodo.io.looks_like_mmcif`` says about the lines is what happens here."""
+        import dodo.io
+        from dodo.exceptions import UnsupportedFormatError
+        from dodo.validate.conect import read_pdb_lines
+
+        path = tmp_path / "x.pdb"
+        write_pdb(make_structure(3), path)
+        seen: list[list[str]] = []
+
+        def says_mmcif(lines: list[str]) -> bool:
+            seen.append(list(lines))
+            return True
+
+        assert read_pdb_lines(path) is not None
+        monkeypatch.setattr(dodo.io, "looks_like_mmcif", says_mmcif)
+
+        assert read_pdb_lines(path) is None
+        with pytest.raises(UnsupportedFormatError, match="is mmCIF"):
+            validate_conect_file(path)
+        assert seen[0] == dodo.io.read_file_lines(path), "it was asked about the file's lines"
+
+
+class TestNotesAreTrueForCommandLineUsers:
+    """Notes are printed by ``dodo validate``, where there are no Python keyword arguments.
+
+    Two of them told the reader to "pass require_reciprocal=True" and "Pass
+    require_backbone_conect=True", which is an instruction nobody at a shell can follow.
+    """
+
+    def test_the_reciprocity_note_names_the_python_call(self) -> None:
+        lines = structure_to_pdb_lines(make_structure(4))
+        note = next(n for n in validate_conect_lines(lines).notes if "only one of their two" in n)
+        assert "validate_conect_file(path, require_reciprocal=True) from Python" in note
+        assert "; pass require_reciprocal" not in note
+
+    def test_the_missing_backbone_note_names_the_flag_and_the_python_call(self) -> None:
+        lines = structure_to_pdb_lines(make_structure(4), conect=False)
+        notes = validate_conect_lines(lines).notes
+        missing = next(n for n in notes if "have no CONECT record" in n)
+        assert "--no-conect, or conect=False from Python" in missing
+        assert "validate_conect_file(path, require_backbone_conect=True) from Python" in missing
+        assert "Pass require_backbone_conect" not in missing
+        absent = next(n for n in notes if "has no CONECT records" in n)
+        assert "--no-conect, or conect=False from Python" in absent
+
+    def test_the_arguments_the_notes_name_do_what_the_notes_say(self) -> None:
+        """A note that names a call has to name one that works."""
+        lines = structure_to_pdb_lines(make_structure(4))
+        assert validate_conect_lines(lines).ok
+        assert validate_conect_lines(lines, require_reciprocal=True).of_kind("non_reciprocal")
+        bare = structure_to_pdb_lines(make_structure(4), conect=False)
+        assert validate_conect_lines(bare).ok
+        assert validate_conect_lines(bare, require_backbone_conect=True).of_kind("missing_bond")
+
+    def test_the_cli_really_has_the_flag_the_notes_name(self) -> None:
+        """Read from the parser, so the note cannot outlive the flag."""
+        from dodo.cli import _build_parser
+
+        assert "--no-conect" in _build_parser().format_help() or any(
+            "--no-conect" in sub.format_help()
+            for action in _build_parser()._subparsers._group_actions  # type: ignore[union-attr]
+            for sub in action.choices.values()  # type: ignore[union-attr]
+        )

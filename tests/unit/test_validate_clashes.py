@@ -16,7 +16,7 @@ assertion message so a future reader can tell drift from breakage.
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -122,11 +122,10 @@ SPACERS_PER_GAP = 3
 def spaced(*residues: ResidueSpec) -> list[ResidueSpec]:
     """Interleave far-away spectator residues between the ones given.
 
-    Residue *indices*, not residue numbers, are what the sequence exclusions work on, and
-    two residues built one after another are indices 0 and 1 however they are numbered. A
-    test that means "these two residues are far apart in sequence" has to say so by putting
-    something between them, or the pair is excluded as a neighbour and the test passes for
-    the wrong reason.
+    A test that means "these two residues are far apart in sequence" says so by putting
+    something between them. The positional exemption around a lone alpha carbon counts
+    residues along the chain, so with nothing in between the pair could be excused as a
+    neighbour and the test would pass for the wrong reason.
 
     The spacers are spread out rather than stacked, because three residues at the same
     point would themselves be the loudest clash in the structure.
@@ -173,6 +172,66 @@ def sulfur_pair(separation: float) -> Structure:
             ("CYS", {"SG": [separation, 0.0, 0.0]}, "A", 3),
         )
     )
+
+
+def pairs_within_three_bonds(
+    structure: Structure, bonds: np.ndarray | Sequence[Sequence[int]]
+) -> dict[tuple[int, int], int]:
+    """Every atom pair joined by one, two or three bonds, mapped to that number.
+
+    A plain breadth-first search from each atom. Deliberately the slow, obvious way: the
+    validator builds the same relation from closed forms over an adjacency table, and a test
+    of that needs an answer worked out some other way.
+    """
+    neighbours: dict[int, set[int]] = {atom: set() for atom in range(structure.n_atoms)}
+    for a, b in np.asarray(bonds).tolist():
+        neighbours[a].add(b)
+        neighbours[b].add(a)
+    found: dict[tuple[int, int], int] = {}
+    for start in range(structure.n_atoms):
+        reached = {start}
+        frontier = {start}
+        for n_bonds in (1, 2, 3):
+            frontier = {n for atom in frontier for n in neighbours[atom]} - reached
+            reached |= frontier
+            for other in frontier:
+                if other > start:
+                    found[(start, other)] = n_bonds
+    return found
+
+
+def residues_from(
+    structure: Structure,
+    first: int,
+    count: int,
+    *,
+    chains: Sequence[str] | None = None,
+    numbers: Sequence[int] | None = None,
+) -> list[ResidueSpec]:
+    """Lift ``count`` consecutive residues out of a real structure, as specs for :func:`build`.
+
+    Real geometry matters for the junction tests: whether a 1-3 pair across a peptide bond
+    is legitimately close is a fact about real backbones, and a hand-placed dipeptide would
+    only be asserting its own arithmetic.
+    """
+    out: list[ResidueSpec] = []
+    for k in range(count):
+        index = first + k
+        atoms = structure.atom_slice_for_residues(index, index + 1)
+        out.append(
+            (
+                str(structure.residue_name[index]),
+                {
+                    str(name): xyz.tolist()
+                    for name, xyz in zip(
+                        structure.atom_name[atoms], structure.xyz[atoms], strict=True
+                    )
+                },
+                chains[k] if chains is not None else "A",
+                numbers[k] if numbers is not None else int(structure.residue_number[index]),
+            )
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -462,11 +521,13 @@ class TestExclusions:
         report = validate_clashes(isolated_pair("N", "O", 2.00))
         assert not report.ok
 
-    def test_consecutive_residues_are_not_checked_against_each_other(self) -> None:
-        """Sequence neighbours are exempt from the all-atom rule.
+    def test_consecutive_residues_are_checked_against_each_other(self) -> None:
+        """Being next to each other in sequence excuses nothing.
 
-        Neighbours are held close by the backbone whether or not the specific pair is
-        within three bonds. Measured, the closest such contact in the fixtures is 2.484 A.
+        Two beta carbons of consecutive residues are five bonds apart, and 2.0 A between them
+        is a collision. This test used to assert the opposite -- "sequence neighbours are
+        exempt from the all-atom rule" -- and that exemption is what was removed: it hid 39,
+        12 and 77 real contacts on rebuilt arf19, dnmt3a and p300.
         """
         structure = build(
             [
@@ -474,10 +535,12 @@ class TestExclusions:
                 ("ALA", {"CB": [2.0, 0.0, 0.0]}, "A", 2),
             ]
         )
-        assert validate_clashes(structure).ok
+        report = validate_clashes(structure)
+        assert [(v.atom_name_a, v.atom_name_b) for v in report.violations] == [("CB", "CB")]
+        assert report.violations[0].separation == pytest.approx(2.0)
 
     def test_residues_two_apart_are_checked(self) -> None:
-        """Two apart is where genuine packing errors start, so the exclusion stops at one."""
+        """Two apart was always checked; now it is no different from one apart."""
         structure = build(
             [
                 ("ALA", {"CB": [0.0, 0.0, 0.0]}, "A", 1),
@@ -490,10 +553,11 @@ class TestExclusions:
         assert {report.violations[0].residue_a, report.violations[0].residue_b} == {0, 2}
 
     def test_sequence_exclusion_does_not_cross_chains(self) -> None:
-        """The sequence exclusion must not leak across a chain boundary.
+        """Nothing is excused across a chain boundary, even when asked for by position.
 
         Index adjacency between two different chains means nothing; a collision there is
-        a collision.
+        a collision. ``atom_exclude_within=1`` is the old reading of "adjacent", and it does
+        not reach across the boundary either.
         """
         structure = build(
             [
@@ -502,6 +566,7 @@ class TestExclusions:
             ]
         )
         assert not validate_clashes(structure).ok
+        assert not validate_clashes(structure, atom_exclude_within=1).ok
 
     def test_hydrogens_are_skipped(self) -> None:
         """Hydrogens take no part in the check.
@@ -932,7 +997,7 @@ class TestFixtureCalibration:
         6kn7 is a 6.60 A electron microscopy model: its side chains are not resolved by the
         data at all, and the deposited coordinates contain real overlaps.
 
-        Measured, 131 violations over 61,511 atoms -- one per 470 atoms -- at 77 distinct
+        Measured, 143 violations over 61,511 atoms -- one per 430 atoms -- at 83 distinct
         sequence positions, each repeated across up to 9 of the 29 NCS copies. That
         repetition is the evidence they are features of the model rather than artefacts of
         this check: a validator bug would not land on the same residue pair in nine
@@ -948,22 +1013,19 @@ class TestFixtureCalibration:
         }
         assert len(positions) < len(report.violations), "findings recur across the NCS copies"
 
-    @pytest.mark.parametrize(
-        ("pdb", "cif"),
-        [("arf19.pdb", "arf19.cif"), ("p300.pdb", "p300.cif"), ("6kn7.pdb", "6kn7.cif")],
-    )
+    @pytest.mark.parametrize("stem", ["arf19", "p300", "6kn7"])
     def test_the_same_structure_read_two_ways_gives_the_same_answer(
-        self, pdb: str, cif: str
+        self, stem: str, cif_from_pdb: Callable[[str], Path]
     ) -> None:
         """The findings must be properties of the coordinates, not of the reader.
 
-        Three fixtures ship in both formats. Measured, the counts agree exactly (0, 15 and
-        131), which is worth asserting: an exclusion that depended on atom ordering, on
+        The temporary mmCIF comes from the raw PDB records. Measured, the counts agree exactly
+        (0, 15 and 143), which is worth asserting: an exclusion that depended on atom ordering, on
         chain-id spelling or on how altLocs were resolved would diverge here and nowhere
         else in this file.
         """
-        from_pdb = validate_clashes(fixture_structure(pdb))
-        from_cif = validate_clashes(fixture_structure(cif))
+        from_pdb = validate_clashes(fixture_structure(f"{stem}.pdb"))
+        from_cif = validate_clashes(read_structure(cif_from_pdb(stem)))
         assert len(from_pdb.violations) == len(from_cif.violations)
         assert {round(v.separation, 3) for v in from_pdb.violations} == {
             round(v.separation, 3) for v in from_cif.violations
@@ -977,7 +1039,7 @@ class TestFixtureCalibration:
     def test_pre_rewrite_output_with_orphaned_atoms_is_caught(self) -> None:
         """The v1 output fixture with orphaned atoms is caught.
 
-        Measured: 1,301 violations, including atoms at 0.000 A. This fixture is v1
+        Measured: 1,302 violations, including atoms at 0.000 A. This fixture is v1
         output from before the orphaned-atom fix, so it contains both regimes at once and
         exercises the CA rule and the all-atom rule in the same structure.
         """
@@ -1009,20 +1071,52 @@ class TestFixtureCalibration:
             assert violation.message.endswith(".")
             assert violation.separation < violation.limit
 
-    def test_no_finding_is_between_bonded_or_neighbouring_residues(self) -> None:
-        """The exclusions have to hold on real structures, not only on synthetic ones."""
+    def test_no_finding_is_within_three_bonds(self) -> None:
+        """The exclusions have to hold on real structures, not only on synthetic ones.
+
+        This used to assert that no finding lay between adjacent residues of one chain, which
+        was the positional exemption's signature rather than a property worth having. What
+        must hold is narrower and exact: no finding is a pair within three bonds, counted by
+        a breadth-first search that shares nothing with the validator's own bookkeeping.
+        """
         structure = fixture_structure("6kn7.pdb")
-        bonds = {tuple(pair) for pair in covalent_bond_pairs(structure)}
-        for violation in validate_clashes(structure).violations:
+        report = validate_clashes(structure)
+        within = pairs_within_three_bonds(structure, covalent_bond_pairs(structure))
+        for violation in report.violations:
             assert violation.atom_b is not None
-            assert (violation.atom_a, violation.atom_b) not in bonds
+            assert (violation.atom_a, violation.atom_b) not in within, violation.message
+
+    def test_the_em_assembly_has_twelve_contacts_between_adjacent_residues(self) -> None:
+        """What dropping the positional exemption surfaced on unmodified input, in full.
+
+        Measured: 12 on 6kn7 and none on any other all-atom fixture. Nine are a carbonyl
+        oxygen against the next residue's carbonyl carbon (2.524-2.602 A, limit 2.62), two a
+        beta carbon against the next proline's CD (2.675 and 2.680 A, limit 2.80) and one a
+        CG2 against the next nitrogen (2.640 A, limit 2.65). All four bonds apart or more, all
+        in a 6.60 A EM model, and each sequence position repeated across NCS copies -- which
+        is the evidence that they are the model's and not this check's.
+        """
+        structure = fixture_structure("6kn7.pdb")
+        report = validate_clashes(structure)
+        adjacent = [
+            v
+            for v in report.violations
+            if v.residue_b is not None
+            and v.chain_a == v.chain_b
+            and abs(v.residue_a - v.residue_b) == 1
+        ]
+        names = sorted(f"{v.atom_name_a}-{v.atom_name_b}" for v in adjacent)
+        assert names == ["CB-CD"] * 2 + ["CG2-N"] + ["O-C"] * 9, names
+        assert min(v.separation for v in adjacent) == pytest.approx(2.524, abs=5e-4)
+        assert len(report.violations) == 143, "131 under the positional rule, and these 12"
+
+    @pytest.mark.parametrize("name", ["dnmt3a.pdb", "arf19.pdb", "p300.pdb"])
+    def test_alphafold_models_have_no_contact_between_adjacent_residues(self, name: str) -> None:
+        """Measured: 0 over 4,409 junctions. The rule costs nothing on good input."""
+        structure = fixture_structure(name)
+        for violation in validate_clashes(structure).violations:
             assert violation.residue_b is not None
-            same_chain = (
-                structure.chain_index[violation.residue_a]
-                == structure.chain_index[violation.residue_b]
-            )
-            if same_chain:
-                assert abs(violation.residue_a - violation.residue_b) > 1
+            assert abs(violation.residue_a - violation.residue_b) > 1, violation.message
 
 
 class TestMeasuredClaims:
@@ -1159,3 +1253,954 @@ class TestRebuiltOutput:
         report = validate_clashes(model)
         assert report.n_pairs_checked > 0
         assert not report.of_kind("non_finite"), "a rebuild must never emit NaN coordinates"
+
+
+# ---------------------------------------------------------------------------
+# Regressions from the December 2026 review
+# ---------------------------------------------------------------------------
+
+
+def _neighbour_table_by_loop(bonds: np.ndarray, n_atoms: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build the adjacency table one bond at a time: the definition the fast one must match."""
+    degree = np.zeros(n_atoms, dtype=np.int64)
+    for atom_a, atom_b in bonds.tolist():
+        degree[atom_a] += 1
+        degree[atom_b] += 1
+    table = np.full((n_atoms, max(int(degree.max()) if n_atoms else 0, 1)), -1, dtype=np.int64)
+    cursor = np.zeros(n_atoms, dtype=np.int64)
+    for atom_a, atom_b in bonds.tolist():
+        table[atom_a, cursor[atom_a]] = atom_b
+        cursor[atom_a] += 1
+        table[atom_b, cursor[atom_b]] = atom_a
+        cursor[atom_b] += 1
+    return table, degree
+
+
+def _inter_residue_bonds_by_loop(structure: Structure) -> set[tuple[int, int]]:
+    """Peptide and disulfide bonds found residue by residue, with no vectorisation."""
+    from dodo.validate.reference import BOND_CUTOFF
+
+    bonds: set[tuple[int, int]] = set()
+    names = structure.atom_name.tolist()
+    offsets = structure.residue_atom_offsets.tolist()
+
+    def first(residue: int, name: str) -> int | None:
+        for atom in range(offsets[residue], offsets[residue + 1]):
+            if names[atom] == name:
+                return atom
+        return None
+
+    for residue in range(structure.n_residues - 1):
+        if structure.chain_index[residue] != structure.chain_index[residue + 1]:
+            continue
+        carbon, nitrogen = first(residue, "C"), first(residue + 1, "N")
+        if carbon is None or nitrogen is None:
+            continue
+        if np.linalg.norm(structure.xyz[carbon] - structure.xyz[nitrogen]) <= BOND_CUTOFF:
+            bonds.add((min(carbon, nitrogen), max(carbon, nitrogen)))
+    sulfurs = [atom for atom, name in enumerate(names) if name == "SG"]
+    for i, atom_a in enumerate(sulfurs):
+        for atom_b in sulfurs[i + 1 :]:
+            if (
+                np.linalg.norm(structure.xyz[atom_a] - structure.xyz[atom_b])
+                <= DISULFIDE_MAX_DISTANCE
+            ):
+                bonds.add((atom_a, atom_b))
+    return bonds
+
+
+def _intra_residue_bonds_by_loop(structure: Structure) -> set[tuple[int, int]]:
+    """Return the intra-residue bonds worked out one residue at a time: the definition.
+
+    This is the loop ``_intra_residue_bonds`` used to be, kept verbatim as the thing the
+    table-driven version has to agree with.
+    """
+    from dodo.validate.clashes import HEAVY_BOND_CUTOFF, LARGE_ATOM_BOND_CUTOFF
+
+    bonds: set[tuple[int, int]] = set()
+    names = structure.atom_name
+    offsets = structure.residue_atom_offsets
+    elements = structure.element
+    for residue in range(structure.n_residues):
+        start = int(offsets[residue])
+        stop = int(offsets[residue + 1])
+        if stop - start < 2:
+            continue
+        table = RESIDUE_BONDS.get(str(structure.residue_name[residue]))
+        local: dict[str, int] = {}
+        for atom in range(start, stop):
+            local.setdefault(str(names[atom]), atom)
+        bonded = np.zeros(stop - start, dtype=bool)
+        if table is not None:
+            for atom_a, atom_b in table:
+                index_a = local.get(atom_a)
+                index_b = local.get(atom_b)
+                if index_a is not None and index_b is not None:
+                    bonds.add((min(index_a, index_b), max(index_a, index_b)))
+                    bonded[index_a - start] = True
+                    bonded[index_b - start] = True
+        unbonded = np.flatnonzero(~bonded) + start
+        if unbonded.size:
+            coords = structure.xyz[start:stop]
+            distances = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=-1)
+            large = np.array(
+                [str(e).upper() in {"S", "SE", "P"} for e in elements[start:stop]], dtype=bool
+            )
+            cutoff = np.where(
+                large[:, None] | large[None, :], LARGE_ATOM_BOND_CUTOFF, HEAVY_BOND_CUTOFF
+            )
+            candidate = (distances < cutoff) & (distances > 0.0)
+            for orphan in unbonded:
+                for other in np.flatnonzero(candidate[orphan - start]) + start:
+                    bonds.add((int(min(orphan, other)), int(max(orphan, other))))
+    return bonds
+
+
+class TestBondGraphHelpersMatchTheirDefinitions:
+    """Two per-item Python loops were replaced by array operations; the results must not move."""
+
+    @pytest.mark.parametrize("name", ["dnmt3a.pdb", "testing_translation.pdb", "6kn7.pdb"])
+    def test_neighbour_table_is_identical_to_the_loop(self, name: str) -> None:
+        from dodo.validate.clashes import _neighbour_table
+
+        structure = fixture_structure(name)
+        bonds = covalent_bond_pairs(structure)
+        expected_table, expected_degree = _neighbour_table_by_loop(bonds, structure.n_atoms)
+
+        table, degree = _neighbour_table(bonds, structure.n_atoms)
+
+        assert table.dtype == expected_table.dtype == np.int64
+        assert np.array_equal(table, expected_table)
+        assert np.array_equal(degree, expected_degree)
+
+    @pytest.mark.parametrize(
+        "name",
+        ["dnmt3a.pdb", "arf19.pdb", "p300.pdb", "6kn7.pdb", "testing_translation.pdb", "test.pdb"],
+    )
+    def test_intra_residue_bonds_are_identical_to_the_loop(self, name: str) -> None:
+        from dodo.validate.clashes import _intra_residue_bonds
+
+        structure = fixture_structure(name)
+        found_ = _intra_residue_bonds(structure)
+        assert found_.dtype == np.int64 and found_.ndim == 2 and found_.shape[1] == 2
+        assert (found_[:, 0] < found_[:, 1]).all()
+        assert {(int(a), int(b)) for a, b in found_} == _intra_residue_bonds_by_loop(structure)
+
+    def test_intra_residue_bonds_agree_on_the_awkward_residues(self) -> None:
+        """The cases the fixtures do not have, each of which takes a different path.
+
+        A repeated atom name (two conformers kept), a residue type with no table, a
+        selenomethionine deposited as MET, a residue missing atoms its table bonds, a
+        one-atom residue, and atom names the tables have never heard of.
+        """
+        from dodo.validate.clashes import _intra_residue_bonds
+
+        twice = alanine([0.0, 0.0, 0.0])
+        structure = build(
+            [
+                ("ALA", twice, "A", 1),
+                (
+                    "XYZ",
+                    {"C1": [20.0, 0.0, 0.0], "C2": [21.5, 0.0, 0.0], "O1": [20.0, 1.2, 0.0]},
+                    "A",
+                    2,
+                ),
+                (
+                    "MET",
+                    {
+                        "N": [41.46, 0.0, 0.0],
+                        "CA": [40.0, 0.0, 0.0],
+                        "C": [38.5, 0.0, 0.0],
+                        "CB": [40.0, 1.53, 0.0],
+                        "CG": [40.0, 3.05, 0.0],
+                        "SE": [40.0, 5.0, 0.0],
+                        "CE": [41.9, 5.3, 0.0],
+                    },
+                    "A",
+                    3,
+                ),
+                ("LEU", {"CA": [60.0, 0.0, 0.0], "CD1": [61.2, 0.0, 0.0]}, "A", 4),
+                ("ALA", ca_only([80.0, 0.0, 0.0]), "A", 5),
+            ]
+        )
+        # A second CB in the first alanine, 0.4 A from the first: an alternate conformer.
+        extra = Structure.from_atom_records(
+            xyz=np.vstack([structure.xyz[:5], [[0.4, 1.5337, 0.0]], structure.xyz[5:]]),
+            atom_name=[*structure.atom_name[:5], "CB", *structure.atom_name[5:]],
+            element=[*structure.element[:5], "C", *structure.element[5:]],
+            residue_name=[
+                str(structure.residue_name[i]) for i in [0] * 6 + list(structure.residue_index[5:])
+            ],
+            residue_number=[
+                int(structure.residue_number[i])
+                for i in [0] * 6 + list(structure.residue_index[5:])
+            ],
+            chain_id=["A"] * (structure.n_atoms + 1),
+        )
+        for case in (structure, extra):
+            found_ = _intra_residue_bonds(case)
+            expected = _intra_residue_bonds_by_loop(case)
+            assert {(int(a), int(b)) for a, b in found_} == expected
+            assert expected, "the loop must find bonds here, or the comparison is empty"
+        # The duplicate CB is bonded by distance to its real neighbours, not left out.
+        assert any(5 in pair for pair in _intra_residue_bonds_by_loop(extra))
+
+    @pytest.mark.parametrize("name", ["arf19.pdb", "6kn7.pdb", "testing_translation.pdb"])
+    def test_covalent_bonds_are_sorted_and_unique_exactly_as_by_rows(self, name: str) -> None:
+        """Deduplicating through one key per bond gives the rows ``np.unique(axis=0)`` gives."""
+        from dodo.validate.clashes import _inter_residue_bonds, _intra_residue_bonds
+
+        structure = fixture_structure(name)
+        raw = np.concatenate([_intra_residue_bonds(structure), _inter_residue_bonds(structure)])
+        by_rows = np.unique(raw, axis=0) if raw.size else np.zeros((0, 2), dtype=np.int64)
+        bonds = covalent_bond_pairs(structure)
+        assert bonds.dtype == np.int64
+        assert np.array_equal(bonds, by_rows)
+
+    def test_element_symbols_are_read_as_before(self) -> None:
+        """Lower case, mixed case and unknown symbols get the limits their upper case gets."""
+        base = isolated_pair("C", "O", 2.0)
+        for spelling in (("c", "o"), ("C", "o"), ("c", "O")):
+            other = Structure.from_atom_records(
+                xyz=base.xyz.copy(),
+                atom_name=list(base.atom_name),
+                element=[spelling[0], *base.element[1:-1], spelling[1]],
+                residue_name=[str(base.residue_name[i]) for i in base.residue_index],
+                residue_number=[int(base.residue_number[i]) for i in base.residue_index],
+                chain_id=["A"] * base.n_atoms,
+            )
+            report = validate_clashes(other)
+            assert [(v.separation, v.limit) for v in report.violations] == [
+                (v.separation, v.limit) for v in validate_clashes(base).violations
+            ]
+            assert "non-bonded C-O contact" in report.violations[0].message
+        selenium = build(
+            spaced(
+                ("UNK", {"SE": [0.0, 0.0, 0.0]}, "A", 1), ("UNK", {"C": [2.9, 0.0, 0.0]}, "A", 3)
+            )
+        )
+        report = validate_clashes(selenium)
+        assert report.violations[0].limit == pytest.approx(VDW_RADII["SE"] + VDW_RADII["C"] - 0.60)
+
+    def test_neighbour_table_keeps_bond_order_within_a_row(self) -> None:
+        """Hand-checked: atom 1 is bonded to 0, then 3, then 2, in the order the bonds list them."""
+        from dodo.validate.clashes import _neighbour_table
+
+        bonds = np.array([[0, 1], [1, 3], [1, 2], [2, 3]], dtype=np.int64)
+        table, degree = _neighbour_table(bonds, 5)
+        assert degree.tolist() == [1, 3, 2, 2, 0]
+        assert table.tolist() == [[1, -1, -1], [0, 3, 2], [1, 3, -1], [1, 2, -1], [-1, -1, -1]]
+
+    @pytest.mark.parametrize("name", ["dnmt3a.pdb", "testing_translation.pdb", "6kn7.pdb"])
+    def test_inter_residue_bonds_are_identical_to_the_loop(self, name: str) -> None:
+        from dodo.validate.clashes import _inter_residue_bonds
+
+        structure = fixture_structure(name)
+        found = _inter_residue_bonds(structure)
+
+        assert found.dtype == np.int64 and found.shape[1] == 2
+        assert np.all(found[:, 0] < found[:, 1])
+        assert {(int(a), int(b)) for a, b in found} == _inter_residue_bonds_by_loop(structure)
+
+    def test_first_of_two_same_named_atoms_is_the_one_bonded(self) -> None:
+        """A residue that kept two alternate conformers has two C atoms; the first is used."""
+        from dodo.validate.clashes import _inter_residue_bonds
+
+        structure = Structure.from_atom_records(
+            xyz=np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [1.5, 0.4, 0.0], [2.8, 0.0, 0.0]]),
+            atom_name=["CA", "C", "C", "N"],
+            element=["C", "C", "C", "N"],
+            residue_name=["ALA"] * 4,
+            residue_number=[1, 1, 1, 2],
+            chain_id=["A"] * 4,
+        )
+        assert _inter_residue_bonds(structure).tolist() == [[1, 3]]
+
+    def test_no_bond_across_a_chain_boundary_or_a_gap(self) -> None:
+        from dodo.validate.clashes import _inter_residue_bonds
+
+        structure = Structure.from_atom_records(
+            xyz=np.array([[0.0, 0.0, 0.0], [1.3, 0.0, 0.0], [10.0, 0.0, 0.0], [40.0, 0.0, 0.0]]),
+            atom_name=["C", "N", "C", "N"],
+            element=["C", "N", "C", "N"],
+            residue_name=["ALA"] * 4,
+            residue_number=[1, 1, 1, 2],
+            chain_id=["A", "B", "B", "B"],
+        )
+        # A:1 C to B:1 N is 1.3 A apart but across chains; B:1 C to B:2 N is 30 A apart.
+        assert _inter_residue_bonds(structure).shape == (0, 2)
+
+    def test_a_structure_with_no_bonds_at_all(self) -> None:
+        structure = build([("UNK", {"C": [0.0, 0.0, 0.0]}, "A", 1)])
+        assert covalent_bond_pairs(structure).shape == (0, 2)
+
+
+def _pile(n_coincident: int) -> Structure:
+    """Single-atom residues, ``n_coincident`` of them on one point, 5 indices apart each.
+
+    Spread out in residue index so no two are sequence neighbours: every pair in the pile is a
+    checked pair, and so a finding.
+    """
+    n = n_coincident * 5
+    xyz = np.zeros((n, 3))
+    xyz[:, 0] = 100.0 + 10.0 * np.arange(n)
+    xyz[::5] = [0.0, 0.0, 0.0]
+    return Structure.from_atom_records(
+        xyz=xyz,
+        atom_name=["C"] * n,
+        element=["C"] * n,
+        residue_name=["UNK"] * n,
+        residue_number=list(range(1, n + 1)),
+        chain_id=["A"] * n,
+    )
+
+
+class TestDescribedFindingsAreBounded:
+    """The count is exact; only the list of described findings is capped."""
+
+    def test_below_the_cap_everything_is_listed(self) -> None:
+        report = validate_clashes(_pile(30))
+        assert report.n_violations == len(report.violations) == 30 * 29 // 2
+
+    def test_above_the_cap_the_count_stays_exact(self) -> None:
+        from dodo.validate.clashes import DEFAULT_MAX_VIOLATIONS
+
+        k = 160
+        assert k * (k - 1) // 2 > DEFAULT_MAX_VIOLATIONS
+
+        report = validate_clashes(_pile(k))
+
+        assert report.n_violations == k * (k - 1) // 2 == 12_720
+        assert len(report.violations) == DEFAULT_MAX_VIOLATIONS
+        assert not report.ok
+        assert "12720 clashes" in report.summary()
+        assert f"and {12_720 - 3} more clash(es)" in report.describe(3)
+
+    def test_an_explicit_cap_keeps_the_deepest_overlaps(self) -> None:
+        """Three pairs at 0.5, 1.0 and 2.0 A; a cap of two keeps the two closest."""
+        structure = build(
+            spaced(
+                ("UNK", {"C": [0.0, 0.0, 0.0]}, "A", 1),
+                ("UNK", {"C": [0.5, 0.0, 0.0]}, "A", 2),
+                ("UNK", {"C": [50.0, 0.0, 0.0]}, "A", 3),
+                ("UNK", {"C": [51.0, 0.0, 0.0]}, "A", 4),
+                ("UNK", {"C": [90.0, 0.0, 0.0]}, "A", 5),
+                ("UNK", {"C": [92.0, 0.0, 0.0]}, "A", 6),
+            )
+        )
+        everything = validate_clashes(structure)
+        capped = validate_clashes(structure, max_violations=2)
+
+        assert sorted(v.separation for v in everything.violations) == pytest.approx([0.5, 1.0, 2.0])
+        assert capped.n_violations == 3
+        assert sorted(v.separation for v in capped.violations) == pytest.approx([0.5, 1.0])
+
+    def test_no_limit_lists_everything(self) -> None:
+        report = validate_clashes(_pile(160), max_violations=None)
+        assert len(report.violations) == report.n_violations == 12_720
+
+    def test_a_cap_of_zero_still_fails_the_structure(self) -> None:
+        report = validate_clashes(_pile(10), max_violations=0)
+        assert report.violations == ()
+        assert report.n_violations == 45
+        assert not report.ok
+        assert "45 clashes" in repr(report)
+
+    def test_a_negative_cap_is_rejected(self) -> None:
+        from dodo.exceptions import InvalidParameterError
+
+        with pytest.raises(InvalidParameterError, match="max_violations"):
+            validate_clashes(_pile(4), max_violations=-1)
+
+    def test_a_report_built_without_a_count_counts_its_list(self) -> None:
+        from dataclasses import replace
+
+        report = validate_clashes(_pile(6))
+        rebuilt = replace(report, n_violations=-1)
+        assert rebuilt.n_violations == len(report.violations) == 15
+
+
+class TestClashDescribeLimit:
+    def test_the_remainder_is_what_was_not_listed(self) -> None:
+        report = validate_clashes(_pile(5))
+        total = report.n_violations
+        assert total == 10
+        for shown in (0, 1, 9, 10, 11):
+            described = report.describe(max_violations=shown)
+            listed = sum(1 for line in described.splitlines() if line.startswith("  - A:"))
+            assert listed == min(shown, total)
+            assert (f"and {total - listed} more clash(es)" in described) == (listed < total)
+
+    def test_none_lists_everything_and_negative_is_rejected(self) -> None:
+        from dodo.exceptions import InvalidParameterError
+
+        report = validate_clashes(_pile(5))
+        assert "more clash(es)" not in report.describe(max_violations=None)
+        with pytest.raises(InvalidParameterError, match="max_violations"):
+            report.describe(max_violations=-1)
+
+
+# ---------------------------------------------------------------------------
+# The bond graph, not sequence position, decides what is a neighbour
+# ---------------------------------------------------------------------------
+
+#: A:ILE317 and A:SER318 of arf19: an ordinary trans peptide in a folded domain, with a side
+#: chain on both sides. Measured there: C-N 1.333, CA-N 2.445, O-N 2.241, C-CA 2.479 A -- all
+#: four inside their van der Waals limits, which is why the exclusion has to exist -- and
+#: O-C 4.285, O-CB 3.210 A, which are not.
+JUNCTION = 316
+
+
+def dipeptide(**kwargs: object) -> list[ResidueSpec]:
+    """Return the two residues either side of :data:`JUNCTION`, untouched."""
+    specs = residues_from(fixture_structure("arf19.pdb"), JUNCTION, 2, **kwargs)  # type: ignore[arg-type]
+    assert [spec[0] for spec in specs] == ["ILE", "SER"], "the junction this file documents"
+    return specs
+
+
+def moved(
+    specs: list[ResidueSpec], residue: int, atom: str, position: Sequence[float]
+) -> list[ResidueSpec]:
+    """Copy ``specs`` with one atom of one residue put somewhere else."""
+    out = [(name, dict(atoms), chain, number) for name, atoms, chain, number in specs]
+    out[residue][1][atom] = [float(x) for x in position]
+    return out
+
+
+def towards(origin: Sequence[float], target: Sequence[float], distance: float) -> list[float]:
+    """Return the point ``distance`` from ``target`` on the line back towards ``origin``."""
+    start = np.asarray(origin, dtype=float)
+    end = np.asarray(target, dtype=float)
+    point: list[float] = (end + distance * (start - end) / np.linalg.norm(start - end)).tolist()
+    return point
+
+
+def found(report: object) -> set[tuple[str, str, str, str]]:
+    """Return the findings of a report as (label, atom, label, atom)."""
+    return {
+        (v.label_a, v.atom_name_a, v.label_b, v.atom_name_b)
+        for v in report.violations  # type: ignore[attr-defined]
+    }
+
+
+class TestAdjacentResiduesAreJudgedByTheBondGraph:
+    """Pairs across a peptide bond: exempt within three bonds, checked beyond.
+
+    Every test here that asserts a finding fails on the code before this change, which
+    exempted every atom pair between residues ``i`` and ``i + 1`` and so reported nothing.
+    """
+
+    def test_a_real_peptide_is_clean(self) -> None:
+        """The control: four cross-peptide pairs are inside their limits, and none is a finding."""
+        structure = build(dipeptide())
+        first, second = dipeptide()
+        close = {
+            (a, b): float(np.linalg.norm(np.subtract(first[1][a], second[1][b])))
+            for a, b in (("C", "N"), ("CA", "N"), ("O", "N"), ("C", "CA"))
+        }
+        assert close[("C", "N")] < contact_limit("C", "N")
+        assert close[("CA", "N")] < contact_limit("C", "N")
+        assert close[("C", "CA")] < contact_limit("C", "C")
+        assert close[("O", "N")] > contact_limit("O", "N"), "polar, and clear of its own limit"
+        assert validate_clashes(structure).violations == ()
+
+    def test_a_carbonyl_oxygen_pressed_into_the_next_carbonyl_carbon_is_flagged(self) -> None:
+        """O(i) to C(i+1) is four bonds -- O, C, N, CA, C -- and 2.2 A is a collision.
+
+        This is the contact the positional exemption hid most often: 9 of the 12 it hid on
+        the 6kn7 assembly are this pair.
+        """
+        first, second = dipeptide()
+        specs = moved(dipeptide(), 0, "O", towards(first[1]["O"], second[1]["C"], 2.2))
+        report = validate_clashes(build(specs))
+
+        hits = [v for v in report.violations if (v.atom_name_a, v.atom_name_b) == ("O", "C")]
+        assert len(hits) == 1, report.describe()
+        assert (hits[0].label_a, hits[0].label_b) == ("A:ILE317", "A:SER318")
+        assert hits[0].separation == pytest.approx(2.2)
+        assert hits[0].limit == pytest.approx(contact_limit("O", "C"))
+
+    def test_a_carbonyl_oxygen_inside_the_next_beta_carbon_is_flagged(self) -> None:
+        """O(i) to CB(i+1) is four bonds as well, and 1.5 A is deep inside it."""
+        first, second = dipeptide()
+        specs = moved(dipeptide(), 0, "O", towards(first[1]["O"], second[1]["CB"], 1.5))
+        report = validate_clashes(build(specs))
+
+        hits = [v for v in report.violations if (v.atom_name_a, v.atom_name_b) == ("O", "CB")]
+        assert len(hits) == 1, report.describe()
+        assert hits[0].separation == pytest.approx(1.5)
+        assert hits[0].kind == "atom_contact"
+
+    @pytest.mark.parametrize(
+        "pair", [("ALA", "ALA"), ("LEU", "PRO"), ("GLY", "GLY"), ("PHE", "THR")]
+    )
+    def test_exactly_the_pairs_beyond_three_bonds_are_flagged(self, pair: tuple[str, str]) -> None:
+        """Crush two bonded residues into one small blob and compare against the definition.
+
+        Every atom pair is then far inside its limit, so what the validator reports is purely
+        a statement about which pairs it exempts. The expected answer is worked out here from
+        the bond graph -- a breadth-first search over the bonds -- and not from a list of
+        atom names, so nothing about which pairs straddle a peptide bond is assumed: the
+        C-N bond, the 1-3 pairs either side of it, the 1-4 pairs, and for a proline the extra
+        ones through the ring's CD all come out of the search.
+
+        The coordinates are drawn rather than written out, unlike the rest of this file,
+        because there are up to 153 pairs and the point is that none is special. They are
+        drawn from a fixed seed, and the peptide bond is then set by hand.
+        """
+        rng = np.random.default_rng(20261222)
+        residues: list[ResidueSpec] = []
+        for number, name in enumerate(pair, start=1):
+            atoms = sorted({atom for bond in RESIDUE_BONDS[name] for atom in bond} - {"OXT"})
+            residues.append(
+                (name, {atom: rng.uniform(0.0, 1.5, 3).tolist() for atom in atoms}, "A", number)
+            )
+        carbon = np.asarray(residues[0][1]["C"])
+        residues[1][1]["N"] = (carbon + np.array([1.33, 0.0, 0.0])).tolist()  # type: ignore[index]
+        structure = build(residues)
+
+        bonds = covalent_bond_pairs(structure)
+        within = pairs_within_three_bonds(structure, bonds)
+        crossing = {
+            pair_: n
+            for pair_, n in within.items()
+            if structure.residue_index[pair_[0]] != structure.residue_index[pair_[1]]
+        }
+        assert sorted(set(crossing.values())) == [1, 2, 3], "1-2, 1-3 and 1-4 all straddle it"
+
+        elements = [str(e) for e in structure.element]
+        expected = set()
+        for a in range(structure.n_atoms):
+            for b in range(a + 1, structure.n_atoms):
+                separation = float(np.linalg.norm(structure.xyz[a] - structure.xyz[b]))
+                if separation < contact_limit(elements[a], elements[b]) and (a, b) not in within:
+                    expected.add((a, b))
+        report = validate_clashes(structure, max_violations=None)
+        reported = {(v.atom_a, v.atom_b) for v in report.violations}
+
+        assert reported == expected
+        between = {
+            p for p in expected if structure.residue_index[p[0]] != structure.residue_index[p[1]]
+        }
+        assert between, (
+            "there must be cross-residue pairs beyond three bonds, or this shows nothing"
+        )
+        assert not reported & set(crossing), "nothing within three bonds across the peptide"
+
+    def test_the_old_reading_can_still_be_asked_for(self) -> None:
+        """``atom_exclude_within=1`` is the exemption that used to be the default."""
+        first, second = dipeptide()
+        specs = moved(dipeptide(), 0, "O", towards(first[1]["O"], second[1]["C"], 2.2))
+        structure = build(specs)
+
+        assert not validate_clashes(structure).ok
+        assert validate_clashes(structure, atom_exclude_within=1).ok
+
+    def test_the_default_is_the_bond_graph_alone(self) -> None:
+        import inspect
+
+        parameters = inspect.signature(validate_clashes).parameters
+        assert parameters["atom_exclude_within"].default == 0
+        assert parameters["ca_exclude_within"].default == CLASH_EXCLUDE_WITHIN_RESIDUES
+
+
+class TestANumberingGapIsNotAdjacency:
+    """Two residues next to each other in the arrays are not thereby neighbours.
+
+    Index adjacency is what the exemptions used to test, and it holds across a stretch of
+    unmodelled residues exactly as it holds across a peptide bond.
+    """
+
+    @staticmethod
+    def interpenetrating(chains: Sequence[str], numbers: Sequence[int]) -> Structure:
+        """Two complete alanines, the second dropped 0.9 A off the first in every direction."""
+        return build(
+            [
+                ("ALA", alanine([0.0, 0.0, 0.0]), chains[0], numbers[0]),
+                ("ALA", alanine([0.9, 0.9, 0.9]), chains[1], numbers[1]),
+            ]
+        )
+
+    def test_the_geometry_is_what_the_test_says(self) -> None:
+        structure = self.interpenetrating("AB", (100, 150))
+        first = structure.xyz[structure.residue_index == 0]
+        second = structure.xyz[structure.residue_index == 1]
+        distances = np.linalg.norm(first[:, None, :] - second[None, :, :], axis=-1)
+        assert distances.min() > 1.0, "interpenetrating, not coincident"
+        assert np.count_nonzero(distances < 2.0) >= 5
+        carbon = structure.xyz[(structure.residue_index == 0) & (structure.atom_name == "C")][0]
+        nitrogen = structure.xyz[(structure.residue_index == 1) & (structure.atom_name == "N")][0]
+        assert np.linalg.norm(carbon - nitrogen) > 1.90, "and not accidentally a peptide bond"
+
+    def test_residues_100_and_150_of_one_chain_clash_like_two_chains_do(self) -> None:
+        """The acceptance case. It validated as clean in one chain and INVALID in two."""
+        one_chain = validate_clashes(self.interpenetrating("AA", (100, 150)))
+        two_chains = validate_clashes(self.interpenetrating("AB", (100, 150)))
+
+        assert two_chains.n_violations >= 5
+        assert [(v.atom_a, v.atom_b, v.separation) for v in one_chain.violations] == [
+            (v.atom_a, v.atom_b, v.separation) for v in two_chains.violations
+        ]
+
+    def test_asking_for_the_positional_exemption_does_not_bridge_the_gap(self) -> None:
+        """``atom_exclude_within`` counts joined residues, so the gap stops it too."""
+        structure = self.interpenetrating("AA", (100, 150))
+        asked = validate_clashes(structure, atom_exclude_within=1)
+        assert asked.n_violations >= 5
+        assert asked.n_violations == validate_clashes(structure).n_violations
+
+    def test_two_lone_alpha_carbons_either_side_of_a_gap_are_checked(self) -> None:
+        """The CA rule's exemption is the one that still goes by position, and it must not.
+
+        2.5 A between two alpha carbons is a collision unless they are neighbours, and
+        residues 10 and 30 are not.
+        """
+        structure = build(
+            [("ALA", ca_only([0.0, 0.0, 0.0]), "A", 10), ("ALA", ca_only([2.5, 0.0, 0.0]), "A", 30)]
+        )
+        report = validate_clashes(structure)
+        assert [v.kind for v in report.violations] == ["ca_contact"]
+        assert report.violations[0].separation == pytest.approx(2.5)
+
+    def test_the_same_two_numbered_consecutively_are_neighbours(self) -> None:
+        """The control for the test above: only the numbering differs."""
+        structure = build(
+            [("ALA", ca_only([0.0, 0.0, 0.0]), "A", 10), ("ALA", ca_only([2.5, 0.0, 0.0]), "A", 11)]
+        )
+        assert validate_clashes(structure).ok
+
+    def test_the_pre_rewrite_fixture_has_exactly_this_defect(self) -> None:
+        """Real data: v1 grafted a region onto the wrong anchor, 0.000 A from it.
+
+        A:GLU392 and A:TYR432 of ``testing_translation.pdb`` are adjacent in the file, forty
+        residues apart in numbering, and on the same point. The positional exemption excused
+        them as neighbours; it is the one finding this change adds to that fixture
+        (1,301 to 1,302).
+        """
+        report = validate_clashes(fixture_structure("testing_translation.pdb"))
+        hits = [v for v in report.violations if (v.label_a, v.label_b) == ("A:GLU392", "A:TYR432")]
+        assert [(v.atom_name_a, v.atom_name_b, v.kind) for v in hits] == [
+            ("CA", "CA", "ca_contact")
+        ]
+        assert hits[0].separation == pytest.approx(0.0, abs=1e-9)
+
+
+class TestWhichResiduesAreJoined:
+    """``_bonded_junctions``: the positional exemption's idea of "next to"."""
+
+    @staticmethod
+    def trace(
+        positions: Sequence[Sequence[float]], numbers: Sequence[int], chains: str | None = None
+    ) -> Structure:
+        chains = chains or "A" * len(numbers)
+        return build(
+            [
+                ("ALA", ca_only(position), chain, number)
+                for position, number, chain in zip(positions, numbers, chains, strict=True)
+            ]
+        )
+
+    def test_consecutive_numbers_are_joined_whatever_the_distance(self) -> None:
+        from dodo.validate.clashes import _bonded_junctions
+
+        structure = self.trace([[0, 0, 0], [3.81, 0, 0], [50, 0, 0]], (1, 2, 3))
+        assert _bonded_junctions(structure).tolist() == [True, True]
+
+    def test_a_chain_end_is_never_joined(self) -> None:
+        from dodo.validate.clashes import _bonded_junctions
+
+        structure = self.trace([[0, 0, 0], [3.81, 0, 0]], (1, 2), "AB")
+        assert _bonded_junctions(structure).tolist() == [False]
+
+    @pytest.mark.parametrize(
+        ("separation", "joined"),
+        [
+            (3.81, True),  # a trans virtual bond
+            (3.62, True),  # 3.81 less the bond validator's 0.20 tolerance, just inside
+            (3.60, False),
+            (4.02, True),  # 3.8317 plus 0.20, just inside
+            (4.04, False),
+            (3.10, False),  # a cis bond or a collision: indistinguishable, so not assumed
+            (2.50, False),
+            (40.0, False),
+        ],
+    )
+    def test_across_a_numbering_gap_only_a_trans_virtual_bond_joins(
+        self, separation: float, joined: bool
+    ) -> None:
+        from dodo.validate.clashes import _bonded_junctions
+
+        structure = self.trace([[0, 0, 0], [separation, 0, 0]], (10, 30))
+        assert _bonded_junctions(structure).tolist() == [joined]
+
+    def test_the_window_is_the_bond_validators_own(self) -> None:
+        from dodo.constants import CA_CA_BOND_LENGTH
+        from dodo.validate.bonds import DEFAULT_CA_CA_TOLERANCE
+        from dodo.validate.clashes import _bonded_junctions
+        from dodo.validate.reference import CA_CA_TRANS_LENGTH
+
+        low = CA_CA_BOND_LENGTH - DEFAULT_CA_CA_TOLERANCE
+        high = CA_CA_TRANS_LENGTH + DEFAULT_CA_CA_TOLERANCE
+        assert low > CA_CLASH_DISTANCE, "so a pair that close can never vouch for itself"
+        for separation, joined in (
+            (low, True),
+            (low - 1e-6, False),
+            (high, True),
+            (high + 1e-6, False),
+        ):
+            structure = self.trace([[0, 0, 0], [separation, 0, 0]], (10, 30))
+            assert _bonded_junctions(structure).tolist() == [joined], separation
+
+    def test_an_insertion_code_is_a_consecutive_number(self) -> None:
+        from dodo.validate.clashes import _bonded_junctions
+
+        structure = Structure.from_atom_records(
+            xyz=np.array([[0.0, 0, 0], [30.0, 0, 0]]),
+            atom_name=["CA", "CA"],
+            element=["C", "C"],
+            residue_name=["ALA", "ALA"],
+            residue_number=[10, 10],
+            insertion_code=["", "A"],
+            chain_id=["A", "A"],
+        )
+        assert _bonded_junctions(structure).tolist() == [True]
+
+    def test_numbering_that_skips_without_a_break_keeps_the_exemption(self) -> None:
+        """Antibody and protease numbering skip numbers along an unbroken chain.
+
+        Residues 10, 30 and 31 with every alpha carbon one virtual bond from the next: the
+        first and the last are two joined residues apart, and 3.0 A between them is a tight
+        turn, not a collision.
+        """
+        bend = [3.0 - 3.81 * 0.3937, 3.81 * 0.9192, 0.0]  # 3.81 A from both ends
+        structure = self.trace([[0, 0, 0], bend, [3.0, 0, 0]], (10, 30, 31))
+        assert np.linalg.norm(np.subtract(bend, [0, 0, 0])) == pytest.approx(3.81, abs=1e-3)
+        assert np.linalg.norm(np.subtract(bend, [3.0, 0, 0])) == pytest.approx(3.81, abs=1e-3)
+        assert validate_clashes(structure).ok
+
+    def test_a_real_break_between_them_removes_it(self) -> None:
+        """The same two alpha carbons 3.0 A apart, with the residue between them elsewhere.
+
+        Residue 10 is then not joined to residue 30, so 10 and 31 are not two residues apart
+        along anything, and the pair is a collision. Under the index rule it was excused.
+        """
+        structure = self.trace([[0, 0, 0], [50.0, 0, 0], [3.0, 0, 0]], (10, 30, 31))
+        report = validate_clashes(structure)
+        assert [(v.residue_a, v.residue_b) for v in report.violations] == [(0, 2)]
+
+    def test_a_lone_alpha_carbon_beside_a_folded_residue_across_a_real_gap_is_checked(self) -> None:
+        """The boundary exemption is for the residue a rebuilt region is joined to.
+
+        ``test_rebuilt_to_folded_boundary_is_not_a_false_positive`` excuses 2.43 A between a
+        lone CA and the nitrogen of the folded residue numbered after it. Here the folded
+        residue is numbered 90 instead of 42 and its alpha carbon is 4.5 A away, outside the
+        virtual-bond window, so the two are not joined and the same 2.43 A is a collision.
+        """
+        folded = alanine([4.5, 0.0, 0.0])
+        folded["N"] = [2.43, 0.0, 0.0]
+        structure = build([("ALA", ca_only([0.0, 0.0, 0.0]), "A", 41), ("ALA", folded, "A", 90)])
+        report = validate_clashes(structure)
+        assert ("A:ALA41", "CA", "A:ALA90", "N") in found(report)
+
+        folded = alanine([4.5, 0.0, 0.0])
+        folded["N"] = [2.43, 0.0, 0.0]
+        joined = build([("ALA", ca_only([0.0, 0.0, 0.0]), "A", 41), ("ALA", folded, "A", 42)])
+        assert validate_clashes(joined).ok, "numbered consecutively, the same atoms are neighbours"
+
+
+class TestAStrainedJunctionIsStillABond:
+    """``_chain_bonds``: a seam that did not quite close does not turn its neighbours into clashes.
+
+    Where a rebuilt region meets a folded domain the alpha carbons are one virtual bond apart
+    whether or not the peptide bond between them closed, so the atoms either side of it are as
+    close as they are across any peptide. Dropping the positional exemption must not start
+    reporting them: the junction is the bond validator's finding, made once.
+    """
+
+    @staticmethod
+    def strained(c_n: float, **kwargs: object) -> list[ResidueSpec]:
+        """Return the real dipeptide with C(i) and O(i) pulled back until C-N is ``c_n``.
+
+        Only those two atoms move, together, along the bond. Both alpha carbons and the whole
+        of the second residue stay where they were, so CA(i)-N(i+1) is unchanged -- which is
+        the point.
+        """
+        first, second = dipeptide(**kwargs)
+        carbon = np.asarray(first[1]["C"])
+        nitrogen = np.asarray(second[1]["N"])
+        direction = (carbon - nitrogen) / np.linalg.norm(carbon - nitrogen)
+        shift = (c_n - np.linalg.norm(carbon - nitrogen)) * direction
+        specs = moved([first, second], 0, "C", carbon + shift)
+        return moved(specs, 0, "O", np.asarray(first[1]["O"]) + shift)
+
+    @pytest.mark.parametrize("c_n", [1.95, 2.3, 2.6])
+    def test_the_pairs_across_a_strained_junction_are_not_collisions(self, c_n: float) -> None:
+        """CA(i)-N(i+1) is 2.445 A before and after; it must not become a clash at 1.95.
+
+        Passes on the code before this change too, which excused everything between
+        neighbours. What it pins is the new rule: with only real bonds in the graph (C-N up
+        to 1.90 A), this reports CA-N at 2.445 A and C-N itself as "non-bonded" contacts.
+        """
+        specs = self.strained(c_n)
+        structure = build(specs)
+        gap = np.linalg.norm(np.subtract(specs[0][1]["C"], specs[1][1]["N"]))
+        unchanged = np.linalg.norm(np.subtract(specs[0][1]["CA"], specs[1][1]["N"]))
+        assert gap == pytest.approx(c_n)
+        assert unchanged == pytest.approx(2.445, abs=1e-3)
+        assert unchanged < contact_limit("C", "N"), "it would be a finding if it were checked"
+
+        assert validate_clashes(structure).violations == ()
+
+    def test_the_strained_bond_is_not_called_a_covalent_bond(self) -> None:
+        """``covalent_bond_pairs`` lists bonds that exist; the exclusion graph is wider."""
+        from dodo.validate.clashes import _chain_bonds
+
+        structure = build(self.strained(2.3))
+        carbon = int(
+            np.flatnonzero((structure.residue_index == 0) & (structure.atom_name == "C"))[0]
+        )
+        nitrogen = int(
+            np.flatnonzero((structure.residue_index == 1) & (structure.atom_name == "N"))[0]
+        )
+
+        assert [carbon, nitrogen] not in covalent_bond_pairs(structure).tolist()
+        assert [carbon, nitrogen] in _chain_bonds(structure).tolist()
+
+    def test_a_contact_beyond_three_bonds_across_it_is_still_flagged(self) -> None:
+        """The strained junction excuses what a bond excuses and nothing more."""
+        specs = self.strained(2.3)
+        specs = moved(specs, 0, "O", towards(specs[0][1]["O"], specs[1][1]["C"], 2.2))
+        report = validate_clashes(build(specs))
+        assert ("A:ILE317", "O", "A:SER318", "C") in found(report)
+
+    def test_past_the_seam_bound_it_is_a_break_and_nothing_is_excused(self) -> None:
+        """Beyond ``SEAM_MAX_LENGTH`` the bond validator calls it a break, and so does this.
+
+        The two residues are pulled 5.2 A apart at the bond and then one beta carbon is put
+        2.0 A from the other residue's nitrogen. Through a bond that would be a 1-4 pair --
+        CB, CA, C, N -- and exempt; with no bond it is a collision.
+        """
+        from dodo.validate.bonds import SEAM_MAX_LENGTH
+        from dodo.validate.clashes import _chain_bonds
+
+        specs = self.strained(SEAM_MAX_LENGTH + 0.25)
+        specs = moved(specs, 0, "CB", towards(specs[0][1]["CB"], specs[1][1]["N"], 2.0))
+        structure = build(specs)
+
+        assert _chain_bonds(structure).tolist() == covalent_bond_pairs(structure).tolist()
+        assert ("A:ILE317", "CB", "A:SER318", "N") in found(validate_clashes(structure))
+
+        inside = self.strained(SEAM_MAX_LENGTH - 0.25)
+        inside = moved(inside, 0, "CB", towards(inside[0][1]["CB"], inside[1][1]["N"], 2.0))
+        assert ("A:ILE317", "CB", "A:SER318", "N") not in found(validate_clashes(build(inside)))
+
+    def test_a_numbering_gap_is_never_a_strained_junction(self) -> None:
+        """Nothing expects a bond between residues 317 and 400, so 2.3 A there is a contact."""
+        structure = build(self.strained(2.3, numbers=(317, 400)))
+        assert ("A:ILE317", "C", "A:SER400", "N") in found(validate_clashes(structure))
+
+
+class TestClashProvenance:
+    """Whose geometry a clash is: the input's, DODO's, or not known."""
+
+    @staticmethod
+    def three_residues() -> Structure:
+        """Residues 0 and 1 clash (2.0 A), and so do residues 1 and 2; all far apart in sequence."""
+        return build(
+            spaced(
+                ("UNK", {"C": [0.0, 0.0, 0.0]}, "A", 1),
+                ("UNK", {"C": [2.0, 0.0, 0.0]}, "A", 5),
+                ("UNK", {"C": [4.0, 0.0, 0.0]}, "A", 9),
+            )
+        )
+
+    @staticmethod
+    def annotate(structure: Structure, domains: Sequence[tuple[int, int, str, bool]]) -> Structure:
+        from dodo.structure import Domain, DomainKind, Span
+
+        structure.chains[0].domains = [
+            Domain(
+                structure,
+                Span(start, stop),
+                DomainKind.IDR if kind == "idr" else DomainKind.FOLDED,
+                rebuilt=rebuilt,
+                placed=True,
+            )
+            for start, stop, kind, rebuilt in domains
+        ]
+        return structure
+
+    def test_without_regions_nothing_is_attributed(self) -> None:
+        report = validate_clashes(self.three_residues())
+        assert report.n_violations == 2
+        assert {v.provenance for v in report.violations} == {"unknown"}
+        assert not report.provenance_known
+        assert report.n_inherited == 0
+        assert "inherited" not in report.summary()
+
+    def test_a_clash_inside_one_folded_domain_is_the_inputs(self) -> None:
+        """Residues 0-4 are one folded domain: it moved as a body, so the contact is inherited."""
+        structure = self.annotate(
+            self.three_residues(), [(0, 5, "folded", False), (5, 9, "idr", True)]
+        )
+        report = validate_clashes(structure)
+
+        by_pair = {(v.residue_a, v.residue_b): v.provenance for v in report.violations}
+        assert by_pair == {(0, 4): "input", (4, 8): "rebuilt"}
+        assert report.provenance_known
+        assert report.n_inherited == 1
+        assert [v.residue_a for v in report.of_provenance("input")] == [0]
+        assert "2 clashes (1 inherited from the input)" in report.summary()
+
+    def test_a_clash_between_two_folded_domains_is_not_called_inherited(self) -> None:
+        """Neither residue was rebuilt, and it still may be DODO's doing.
+
+        Folded domains are repositioned relative to each other. Two of them in contact is
+        exactly what a bad placement looks like, so it is not attributed to the input.
+        """
+        structure = self.annotate(
+            self.three_residues(), [(0, 4, "folded", False), (4, 9, "folded", False)]
+        )
+        report = validate_clashes(structure)
+
+        by_pair = {(v.residue_a, v.residue_b): v.provenance for v in report.violations}
+        assert by_pair == {(0, 4): "unknown", (4, 8): "input"}
+        assert report.n_inherited == 1
+
+    def test_a_region_whose_build_failed_is_input_geometry(self) -> None:
+        """An IDR that was not regenerated kept its input coordinates."""
+        structure = self.annotate(self.three_residues(), [(0, 9, "idr", False)])
+        report = validate_clashes(structure)
+        assert {v.provenance for v in report.violations} == {"input"}
+        assert report.n_inherited == 2
+
+    def test_the_inherited_count_is_exact_when_the_list_is_capped(self) -> None:
+        structure = self.annotate(self.three_residues(), [(0, 9, "folded", False)])
+        report = validate_clashes(structure, max_violations=1)
+        assert len(report.violations) == 1
+        assert report.n_violations == 2
+        assert report.n_inherited == 2
+
+    def test_a_finding_says_which_chains_it_is_between(self) -> None:
+        within = validate_clashes(isolated_pair("C", "C", 2.0)).violations[0]
+        across = validate_clashes(isolated_pair("C", "C", 2.0, chain_b="B")).violations[0]
+        assert (within.chain_a, within.chain_b) == (0, 0)
+        assert (across.chain_a, across.chain_b) == (0, 1)
+
+    def test_a_non_finite_atom_is_attributed_too(self) -> None:
+        structure = self.annotate(self.three_residues(), [(0, 9, "folded", False)])
+        structure.xyz[0] = np.nan
+        report = validate_clashes(structure)
+        broken = report.of_kind("non_finite")
+        assert len(broken) == 1
+        assert broken[0].provenance == "input"
+        assert (broken[0].chain_a, broken[0].chain_b) == (0, None)
+        assert report.n_inherited == 2, "the NaN atom and the one measurable clash"
+
+    def test_a_report_built_without_the_count_counts_its_list(self) -> None:
+        from dataclasses import replace
+
+        structure = self.annotate(self.three_residues(), [(0, 9, "folded", False)])
+        report = validate_clashes(structure)
+        rebuilt = replace(report, n_inherited=-1)
+        assert rebuilt.n_inherited == 2

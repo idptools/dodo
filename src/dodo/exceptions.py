@@ -114,15 +114,24 @@ class GeometryError(BuildError):
 class UnsatisfiableTargetError(BuildError):
     """The requested dimension cannot be achieved by any conformation.
 
-    Typically a target end-to-end distance exceeding the contour length of the
-    sequence. Carries both numbers so the caller can report or clamp.
+    Either a target end-to-end distance exceeding the contour length of the sequence, or one
+    below the closest the two ends can come. Carries both numbers so the caller can report or
+    clamp.
+
+    ``achievable`` is the limit that was hit, and which limit that is follows from the two
+    numbers: a target above it was too extended, so it is the maximum; a target below it was
+    too compact, so it is the minimum. The message used to call it the "maximum achievable"
+    either way, which for a too-compact request printed a minimum under the wrong name --
+    "requested 1.0 A, maximum achievable 5.0 A" for a distance that is not achievable precisely
+    because it is *below* 5.0.
     """
 
     def __init__(self, message: str, target: float | None = None, achievable: float | None = None):
         self.target = target
         self.achievable = achievable
         if target is not None and achievable is not None:
-            message = f"{message} (requested {target:.1f} A, maximum achievable {achievable:.1f} A)"
+            limit = "minimum" if target < achievable else "maximum"
+            message = f"{message} (requested {target:.1f} A, {limit} achievable {achievable:.1f} A)"
         super().__init__(message)
 
 
@@ -155,11 +164,28 @@ class MissingDependencyError(DodoError):
 
     def __init__(self, package: str, purpose: str, extra: str | None = None):
         self.package = package
+        self.purpose = purpose
         self.extra = extra
         install = f"pip install 'idptools-dodo[{extra}]'" if extra else f"pip install {package}"
         super().__init__(
             f"{purpose} requires {package}, which is not installed.\n  Install it with: {install}"
         )
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[MissingDependencyError], tuple[str, str, str | None], dict[str, object]]:
+        """Rebuild from the constructor's own arguments when unpickled.
+
+        An exception is unpickled by calling its class with ``args``, and ``args`` here is the
+        one formatted message -- which is not what ``__init__`` takes, so unpickling raised
+        ``TypeError: missing 1 required positional argument: 'purpose'``. That matters because
+        an exception raised in a worker process travels to the parent by pickle: the
+        ``add-backbone`` pool would have reported a broken pool instead of the missing package.
+
+        The instance dictionary goes along as state, as it does for any exception, so notes
+        added with ``add_note`` survive the trip too.
+        """
+        return type(self), (self.package, self.purpose, self.extra), dict(self.__dict__)
 
 
 class EngineError(DodoError):
@@ -172,6 +198,6 @@ class EngineUnavailableError(EngineError):
     Separate from :class:`MissingDependencyError` because an engine can be installed
     and still unavailable -- STARLING with no model weights downloaded, for instance.
 
-    NOTE: STARLING at the time of the initial V2 launch is not implemented. This is 
+    NOTE: STARLING at the time of the initial V2 launch is not implemented. This is
     a placeholder until we implement STARLING.
     """

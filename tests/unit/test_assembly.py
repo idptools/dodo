@@ -24,6 +24,7 @@ from dodo.construct.assembly import (
     REASON_ADJACENT,
     REASON_UNBUILT_LINK,
     RigidUnit,
+    _contacts_between_domains,
     find_rigid_units,
     units_from_spec,
     verify_units_rigid,
@@ -119,9 +120,7 @@ class TestComplexes:
         import dodo.construct.assembly as assembly_module
 
         structure = Structure.from_atom_records(
-            xyz=np.array(
-                [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [40.0, 0.0, 0.0], [43.81, 0.0, 0.0]]
-            ),
+            xyz=np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [40.0, 0.0, 0.0], [43.81, 0.0, 0.0]]),
             atom_name=["CA"] * 4,
             element=["C"] * 4,
             residue_name=["ALA"] * 4,
@@ -194,8 +193,7 @@ class TestCovalentRules:
         flanking = [
             d
             for d in structure.domains
-            if (d.kind is DomainKind.FOLDED
-            and d.span.stop == linker.span.start)
+            if (d.kind is DomainKind.FOLDED and d.span.stop == linker.span.start)
             or d.span.start == linker.span.stop
         ]
         assert len(flanking) == 2
@@ -339,3 +337,161 @@ class TestEdges:
         assembly = find_rigid_units(structure)
         text = assembly.summary()
         assert all(f"unit {unit.index}" in text for unit in assembly.units)
+
+
+def _number_of(structure: Structure, index: int) -> int:
+    return int(structure.residue_number[index])
+
+
+class TestKeptRegionsTravelWithTheirUnit:
+    """A region that keeps its input coordinates has to move when the domain it is bonded to does.
+
+    Rigid units used to hold folded domains and nothing else. A region skipped for length was
+    therefore left where the input had it while its neighbour was repositioned: measured on
+    arf19 under ``min_length=50``, residues 1041 and 1042 ended 165.2 A apart; on p300 under
+    ``min_length=51``, both ends of the skipped linker were 125-132 A from the domains it joins.
+    """
+
+    def test_a_skipped_tail_is_a_passenger_of_its_only_folded_neighbour(self) -> None:
+        structure = _assigned("arf19.pdb")
+        assembly = find_rigid_units(structure, min_length=50)
+        folded = structure.folded_domains()
+        owner = {
+            (_number_of(structure, p.span.start), _number_of(structure, p.span.stop - 1)): unit
+            for unit in assembly.units
+            for p in unit.passengers
+        }
+        # arf19: IDR 1-20, FD 21-355, IDR 356-959 (rebuilt), FD 960-1041, IDR 1042-1086.
+        assert set(owner) == {(1, 20), (1042, 1086)}
+        assert owner[(1, 20)] is assembly.unit_of(folded[0])
+        assert owner[(1042, 1086)] is assembly.unit_of(folded[-1])
+        assert owner[(1, 20)] is not owner[(1042, 1086)], "the long linker between is rebuilt"
+
+    def test_a_skipped_link_is_a_passenger_of_the_unit_it_merged(self) -> None:
+        structure = _assigned("p300.pdb")
+        assembly = find_rigid_units(structure, min_length=51)
+        link = next(d for d in structure.idrs() if len(d.span) == 50)
+        owners = [unit for unit in assembly.units if link in unit.passengers]
+        assert len(owners) == 1
+        flanking = [
+            d
+            for d in owners[0].domains
+            if d.span.stop == link.span.start or d.span.start == link.span.stop
+        ]
+        assert len(flanking) == 2, "the link must ride with BOTH domains it joins"
+
+    def test_an_ordinary_run_carries_nothing(self) -> None:
+        for name in ("dnmt3a.pdb", "arf19.pdb", "p300.pdb", "dnmt3a_dimer.pdb"):
+            assembly = find_rigid_units(_assigned(name))
+            assert all(not unit.passengers for unit in assembly.units), name
+
+    def test_moving_a_unit_moves_its_passengers_rigidly(self) -> None:
+        structure = _assigned("arf19.pdb")
+        assembly = find_rigid_units(structure, min_length=50)
+        unit = next(u for u in assembly.units if any(len(p.span) == 45 for p in u.passengers))
+        tail = unit.passengers[0]
+        junction = (tail.span.start - 1, tail.span.start)  # last folded residue, first of the tail
+        before_bond = float(np.linalg.norm(np.diff(structure.ca_xyz[list(junction)], axis=0)))
+        before_unit, before_tail = unit.xyz.copy(), tail.xyz.copy()
+
+        rotation = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        unit.rotate(rotation, about=unit.centroid())
+        unit.translate([40.0, -15.0, 7.0])
+
+        assert float(np.abs(tail.xyz - before_tail).max()) > 10.0, "the passenger did not move"
+        after_bond = float(np.linalg.norm(np.diff(structure.ca_xyz[list(junction)], axis=0)))
+        assert after_bond == pytest.approx(before_bond, abs=1e-9)
+        verify_units_rigid({unit.index: before_unit}, assembly)
+
+    def test_unit_coordinates_and_mask_include_passengers(self) -> None:
+        structure = _assigned("arf19.pdb")
+        assembly = find_rigid_units(structure, min_length=50)
+        unit = next(u for u in assembly.units if u.passengers)
+        expected = sum(len(d.xyz) for d in unit.domains) + sum(len(p.xyz) for p in unit.passengers)
+        assert unit.n_atoms == expected
+        assert unit.xyz.shape == (expected, 3)
+        assert int(unit.atom_mask.sum()) == expected
+        assert len(unit) == len(unit.domains), "passengers are carried, not counted as members"
+
+    def test_snapshot_and_restore_cover_passengers(self) -> None:
+        structure = _assigned("arf19.pdb")
+        assembly = find_rigid_units(structure, min_length=50)
+        unit = next(u for u in assembly.units if u.passengers)
+        original = structure.xyz.copy()
+        saved = unit.snapshot()
+        unit.translate([5.0, 5.0, 5.0])
+        assert not np.array_equal(structure.xyz, original)
+        unit.restore(saved)
+        np.testing.assert_array_equal(structure.xyz, original)
+
+    def test_a_caller_specification_carries_them_too(self) -> None:
+        structure = _assigned("arf19.pdb")
+        assembly = units_from_spec(structure, [[("A", 100)]], min_length=50)
+        assert sum(len(unit.passengers) for unit in assembly.units) == 2
+
+    def test_a_region_with_residues_missing_inside_it_is_a_rigid_link(self) -> None:
+        """Kept for a break in the chain rather than for length: the same consequences."""
+        full = read_structure(FIXTURES / "arf19.pdb")
+        gapped = full.select_residues((full.residue_number < 500) | (full.residue_number > 520))
+        assign_regions(gapped)
+        assembly = find_rigid_units(gapped)
+        linker = next(
+            d
+            for d in gapped.idrs()
+            if _number_of(gapped, d.span.start) < 500 < _number_of(gapped, d.span.stop - 1)
+        )
+        before = next(d for d in gapped.folded_domains() if d.span.stop == linker.span.start)
+        after = next(d for d in gapped.folded_domains() if d.span.start == linker.span.stop)
+        assert assembly.same_unit(before, after)
+        assert any(REASON_UNBUILT_LINK in r for r in assembly.unit_of(before).reasons)
+        assert linker in assembly.unit_of(before).passengers
+
+
+class TestDomainPairPrefilter:
+    """The bounding-sphere prefilter must never lose a pair, whatever it runs on."""
+
+    @pytest.mark.parametrize("name", ["dnmt3a_dimer.pdb", "6kn7.pdb"])
+    def test_it_finds_exactly_the_contacts_an_unfiltered_count_does(self, name: str) -> None:
+        from scipy.spatial import cKDTree
+
+        structure = _assigned(name)
+        domains = sorted(structure.folded_domains(), key=lambda d: d.span.start)
+        radius = 5.0
+        found = _contacts_between_domains(structure, domains, radius=radius)
+
+        expected: dict[tuple[int, int], tuple[int, int]] = {}
+        trees = [cKDTree(d.xyz) for d in domains]
+        for i in range(len(domains)):
+            for j in range(i + 1, len(domains)):
+                hits = trees[i].sparse_distance_matrix(trees[j], radius, output_type="ndarray")
+                if hits.size == 0:
+                    continue
+                first = structure.residue_index[domains[i].atom_slice][hits["i"]]
+                second = structure.residue_index[domains[j].atom_slice][hits["j"]]
+                pairs = np.unique(np.stack([first, second], axis=1), axis=0).shape[0]
+                expected[(i, j)] = (int(pairs), int(hits.size))
+        assert expected, "fixture must have contacts for this to mean anything"
+        assert found == expected
+        assert list(found) == sorted(found), "pairs are reported in row-major order"
+
+    def test_progress_counts_only_pairs_that_could_touch(self) -> None:
+        structure = _assigned("6kn7.pdb")
+        domains = sorted(structure.folded_domains(), key=lambda d: d.span.start)
+        ticks: list[int] = []
+        found = _contacts_between_domains(structure, domains, radius=5.0, on_progress=ticks.append)
+        n_pairs = len(domains) * (len(domains) - 1) // 2
+        assert len(found) <= sum(ticks) < n_pairs
+
+
+class TestNotesUnderWholeChainLocking:
+    def test_a_chain_held_whole_is_not_said_to_be_unlocked(self) -> None:
+        structure = _assigned("dnmt3a.pdb")
+        held = find_rigid_units(structure, lock_chains=True)
+        assert len(held.units) == 1
+        assert not [note for note in held.notes if "were not locked" in note]
+
+    def test_the_note_still_appears_when_the_domains_really_are_free(self) -> None:
+        structure = _assigned("dnmt3a.pdb")
+        free = find_rigid_units(structure)
+        assert len(free.units) == 2
+        assert [note for note in free.notes if "were not locked" in note]

@@ -109,17 +109,36 @@ class IDRRequest:
         CA coordinate of the fixed residue one further C-terminal, the mirror image of
         :attr:`n_anchor_prev_xyz`. Constrains and exposes the pseudo-angle centred on the
         C-anchor.
-    n_anchor_c_xyz
-        Carbonyl-carbon coordinate of the fixed residue immediately N-terminal to the region.
-        When supplied, the first generated alpha carbon must remain within the geometric reach
-        of an exact ``C-N-CA`` peptide junction. This turns seam closure into a generation
-        constraint instead of discovering an unreachable bond after the CA trace is frozen.
-    n_anchor_o_xyz
-        Carbonyl-oxygen coordinate paired with :attr:`n_anchor_c_xyz`. It lets the generator
-        reject a boundary CA when every exact seam-nitrogen position would overlap that oxygen.
-    c_anchor_n_xyz
-        Backbone-nitrogen coordinate of the fixed residue immediately C-terminal to the region.
-        The mirror constraint for the last generated alpha carbon.
+    n_anchor_bonded_xyz, n_anchor_bonded_window
+        A fixed atom bonded to the N-anchor's alpha carbon, and the window ``(low, high)`` in
+        degrees that the angle ``atom - n_anchor - first generated residue`` must lie in. Both
+        or neither. This is for an anchor that is not a finished residue: one whose alpha
+        carbon is fixed and one of whose own backbone atoms is already placed, so that where
+        the next alpha carbon goes decides whether the rest of that residue can be built at
+        all. The engine does not know what the atom is -- it takes a point and a window, and
+        draws the neighbouring residue only from the part of its cone that satisfies both.
+
+        Where the numbers come from, for the pipeline's use of it. A trans peptide unit is
+        rigid, so the carbonyl carbon of residue ``i`` sits at a fixed polar angle off the
+        ``CA(i) -> CA(i+1)`` direction (20.41 degrees) and the nitrogen of residue ``i + 1`` at
+        a fixed polar angle off ``CA(i+1) -> CA(i)`` (14.89): see ``_POLAR_C`` and ``_POLAR_N``
+        in :mod:`dodo.construct.backbone_refine`. When the N of a residue is already placed,
+        its C lies on a cone of half-angle 20.41 about the direction to the next alpha carbon,
+        and ``N-CA-C`` can take its ideal 111 degrees only if ``N - CA - CA(next)`` is within
+        20.41 of 111: the window 90.6 to 131.4. Mirrored, with the C placed, ``CA(prev) - CA -
+        C`` must be within 14.89 of 111: 96.1 to 125.9.
+    c_anchor_bonded_xyz, c_anchor_bonded_window
+        The same for the C-anchor: the angle ``atom - c_anchor - last generated residue``.
+    end_to_end_from_anchor
+        Measure a terminal region's end-to-end distance from its anchor instead of from its
+        first generated residue. Default False. With it, :attr:`target_end_to_end` is the
+        distance from the one fixed anchor (:attr:`n_anchor_xyz` of a C-terminal region,
+        :attr:`c_anchor_xyz` of an N-terminal one) to the region's free end -- one bond more
+        than the default spans -- and that is the distance the engine steers, the one it
+        audits, and the one :attr:`IDRResult.held_to_end_to_end` reports. It is for a caller
+        whose anchor is itself part of the chain being dimensioned: the pipeline's anchor is
+        the first rebuilt residue, pinned, so the distance its prediction describes starts
+        there. Only a region with exactly one anchor has such a distance.
     ensemble_mean_end_to_end
         The end-to-end distance the *region* was asked for, in Angstroms, when
         :attr:`target_end_to_end` is one draw from an ensemble spread around it rather than
@@ -161,9 +180,11 @@ class IDRRequest:
     c_anchor_xyz: np.ndarray | None = None
     n_anchor_prev_xyz: np.ndarray | None = None
     c_anchor_next_xyz: np.ndarray | None = None
-    n_anchor_c_xyz: np.ndarray | None = None
-    n_anchor_o_xyz: np.ndarray | None = None
-    c_anchor_n_xyz: np.ndarray | None = None
+    n_anchor_bonded_xyz: np.ndarray | None = None
+    n_anchor_bonded_window: tuple[float, float] | None = None
+    c_anchor_bonded_xyz: np.ndarray | None = None
+    c_anchor_bonded_window: tuple[float, float] | None = None
+    end_to_end_from_anchor: bool = False
     ensemble_mean_end_to_end: float | None = None
     n_conformations: int = 1
 
@@ -188,6 +209,20 @@ class IDRRequest:
         # frozen dataclass: normalize through object.__setattr__ so that every engine sees
         # float64 (3,) arrays and none of them has to re-validate.
         object.__setattr__(self, "target_end_to_end", target)
+        if self.ensemble_mean_end_to_end is not None:
+            # Held to the same standard as target_end_to_end, which it stands in for. A NaN
+            # here does not fail loudly on its own: it turns the walk's steering width into
+            # NaN, every candidate weight with it, and the region then dies somewhere mid-chain
+            # with an error about clashes and reachability that names nothing the caller did.
+            mean = float(self.ensemble_mean_end_to_end)
+            if not np.isfinite(mean) or mean <= 0.0:
+                raise EngineError(
+                    f"ensemble_mean_end_to_end must be positive and finite, got "
+                    f"{self.ensemble_mean_end_to_end!r}. It is the end-to-end distance the "
+                    f"region was asked for, of which target_end_to_end is one draw; leave it "
+                    f"unset when the two are the same number."
+                )
+            object.__setattr__(self, "ensemble_mean_end_to_end", mean)
         object.__setattr__(self, "n_anchor_xyz", _as_anchor(self.n_anchor_xyz, "n_anchor_xyz"))
         object.__setattr__(self, "c_anchor_xyz", _as_anchor(self.c_anchor_xyz, "c_anchor_xyz"))
         object.__setattr__(
@@ -196,19 +231,20 @@ class IDRRequest:
         object.__setattr__(
             self, "c_anchor_next_xyz", _as_anchor(self.c_anchor_next_xyz, "c_anchor_next_xyz")
         )
-        object.__setattr__(
-            self, "n_anchor_c_xyz", _as_anchor(self.n_anchor_c_xyz, "n_anchor_c_xyz")
-        )
-        object.__setattr__(
-            self, "n_anchor_o_xyz", _as_anchor(self.n_anchor_o_xyz, "n_anchor_o_xyz")
-        )
-        object.__setattr__(
-            self, "c_anchor_n_xyz", _as_anchor(self.c_anchor_n_xyz, "c_anchor_n_xyz")
-        )
         # An outer neighbour with no anchor is not a partially specified junction, it is a
         # contradiction: the only thing the coordinate is for is the pseudo-angle centred
         # on the anchor, and without the anchor there is no such angle. Accepting it
         # silently would leave the junction unconstrained while looking constrained.
+        for side in ("n_anchor", "c_anchor"):
+            self._check_bonded_atom(side)
+        if self.end_to_end_from_anchor and (self.n_anchor_xyz is None) == (
+            self.c_anchor_xyz is None
+        ):
+            raise EngineError(
+                "end_to_end_from_anchor needs exactly one anchor: it measures from the fixed "
+                "end of a terminal region to its free end. A region with no anchor has no fixed "
+                "end, and one with two has its span set by them."
+            )
         for outer, anchor in (
             ("n_anchor_prev_xyz", "n_anchor_xyz"),
             ("c_anchor_next_xyz", "c_anchor_xyz"),
@@ -219,22 +255,58 @@ class IDRRequest:
                     f"anchor, and its only use is the pseudo-angle centred on that anchor, "
                     f"so there is nothing for it to constrain when the anchor is absent."
                 )
-        for atom, anchor in (
-            ("n_anchor_c_xyz", "n_anchor_xyz"),
-            ("n_anchor_o_xyz", "n_anchor_xyz"),
-            ("c_anchor_n_xyz", "c_anchor_xyz"),
-        ):
-            if getattr(self, atom) is not None and getattr(self, anchor) is None:
-                raise EngineError(
-                    f"{atom} was given without {anchor}. A seam atom belongs to its fixed "
-                    f"anchor residue, so it cannot constrain a boundary when that anchor is "
-                    f"absent."
-                )
-        if self.n_anchor_o_xyz is not None and self.n_anchor_c_xyz is None:
+
+    def _check_bonded_atom(self, side: str) -> None:
+        """Normalize and validate one anchor's bonded atom and angle window.
+
+        Parameters
+        ----------
+        side
+            ``"n_anchor"`` or ``"c_anchor"``.
+
+        Raises
+        ------
+        EngineError
+            If only one of the atom and its window was given, if the anchor itself is
+            absent, or if the window is not ``0 <= low < high <= 180``.
+        GeometryError
+            If the atom is not a finite 3-vector or coincides with the anchor, in which case
+            there is no direction to measure an angle from.
+        """
+        atom_name, window_name = f"{side}_bonded_xyz", f"{side}_bonded_window"
+        atom = _as_anchor(getattr(self, atom_name), atom_name)
+        window = getattr(self, window_name)
+        object.__setattr__(self, atom_name, atom)
+        if atom is None and window is None:
+            return
+        if atom is None or window is None:
             raise EngineError(
-                "n_anchor_o_xyz was given without n_anchor_c_xyz. The oxygen is only used to "
-                "check candidate nitrogens on the exact seam circle around that carbon."
+                f"{atom_name} and {window_name} go together: a point with no window "
+                f"constrains nothing, and a window with no point has nothing to measure from."
             )
+        anchor = getattr(self, f"{side}_xyz")
+        if anchor is None:
+            raise EngineError(
+                f"{atom_name} was given without {side}_xyz. It is an atom bonded to that "
+                f"anchor, so there is nothing for it to constrain when the anchor is absent."
+            )
+        try:
+            low, high = (float(bound) for bound in window)
+        except (TypeError, ValueError) as error:
+            raise EngineError(
+                f"{window_name} must be a pair (low, high) of angles in degrees, got {window!r}."
+            ) from error
+        if not 0.0 <= low < high <= 180.0:
+            raise EngineError(
+                f"{window_name} must satisfy 0 <= low < high <= 180 degrees, got "
+                f"({low:g}, {high:g})."
+            )
+        if float(np.linalg.norm(atom - anchor)) < 1e-6:
+            raise GeometryError(
+                f"{atom_name} coincides with {side}_xyz, so the angle it is meant to "
+                f"constrain has no first arm."
+            )
+        object.__setattr__(self, window_name, (low, high))
 
     def __repr__(self) -> str:
         anchors = {
@@ -304,12 +376,6 @@ class IDRResult:
         Total attempt rounds spent, including successful ones. A number close to the
         engine's attempt budget is a warning that the request is near-infeasible even
         when everything succeeded.
-    relaxed_to
-        The clash threshold actually used, in Angstroms, if it had to be relaxed below
-        :data:`dodo.constants.CA_CLASH_DISTANCE` at any point; ``None`` if the strict
-        threshold held throughout. Reported rather than hidden: a caller that cares about
-        contacts needs to know a rung of
-        :data:`dodo.constants.CLASH_RELAXATION_LADDER` was used.
     unconstrained_junctions
         Names of the anchors (``"n_anchor"``, ``"c_anchor"``) whose CA-CA-CA pseudo-angle
         was neither steered nor measured, because
@@ -319,14 +385,28 @@ class IDRResult:
         without those coordinates, 41% of the junction angles fell below
         :data:`dodo.constants.BACKBONE_ANGLE_MIN` and 3% above
         :data:`~dodo.constants.BACKBONE_ANGLE_MAX`, with every conformer marked successful.
+    held_to_end_to_end
+        ``(n_conformations,)`` end-to-end distance each conformer was held to, in Angstroms,
+        or ``None`` if the engine did not record one.
+
+        This is what :attr:`success` was judged against for a free or terminal region: a
+        successful conformer finished within the engine's tolerance of its own entry. For a
+        single conformer the entry is :attr:`IDRRequest.target_end_to_end`. For a batch the
+        entries are the engine's per-conformer draws around that value -- an ensemble is
+        spread, not copied -- and their mean is the requested value, so they are what a
+        report should print beside each model's achieved distance. An entry is defined for a
+        conformer that failed as well: it is what that conformer was asked for.
+
+        NaN where no conformer was held to a distance at all: an interior region, whose span
+        is fixed by its two anchors, and a one-residue region, which has no span.
     """
 
     ca_coords: np.ndarray
     success: np.ndarray
     engine: str
     attempts: int
-    relaxed_to: float | None = None
     unconstrained_junctions: tuple[str, ...] = ()
+    held_to_end_to_end: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         """Validate shapes and enforce the failed-rows-are-not-coordinates rule."""
@@ -360,11 +440,18 @@ class IDRResult:
             )
         if self.attempts < 0:
             raise EngineError(f"attempts must be non-negative, got {self.attempts}.")
+        if self.held_to_end_to_end is not None:
+            held = np.array(self.held_to_end_to_end, dtype=np.float64, copy=True)
+            if held.shape != (coords.shape[0],):
+                raise EngineError(
+                    f"held_to_end_to_end must have one entry per conformation: expected shape "
+                    f"({coords.shape[0]},), got {held.shape}."
+                )
+            object.__setattr__(self, "held_to_end_to_end", held)
         object.__setattr__(self, "ca_coords", coords)
         object.__setattr__(self, "success", flags)
 
     def __repr__(self) -> str:
-        relaxed = f", relaxed to {self.relaxed_to:.2f} A" if self.relaxed_to is not None else ""
         loose = (
             f", unchecked junctions: {'+'.join(self.unconstrained_junctions)}"
             if self.unconstrained_junctions
@@ -373,7 +460,7 @@ class IDRResult:
         return (
             f"IDRResult({self.n_successful}/{self.n_conformations} built, "
             f"{self.n_residues} residues, engine={self.engine!r}, "
-            f"attempts={self.attempts}{relaxed}{loose})"
+            f"attempts={self.attempts}{loose})"
         )
 
     @classmethod
@@ -383,8 +470,8 @@ class IDRResult:
         success: np.ndarray,
         engine: str,
         attempts: int,
-        relaxed_to: float | None = None,
         unconstrained_junctions: tuple[str, ...] = (),
+        held_to_end_to_end: np.ndarray | None = None,
     ) -> IDRResult:
         """Build a result, NaN-filling the rows of conformers that failed.
 
@@ -405,10 +492,11 @@ class IDRResult:
             Engine name.
         attempts
             Attempt rounds spent.
-        relaxed_to
-            Clash threshold actually used, if relaxed.
         unconstrained_junctions
             Anchors whose junction pseudo-angle could not be checked.
+        held_to_end_to_end
+            ``(n_conformations,)`` end-to-end distance each conformer was held to, or ``None``.
+            Kept for failed conformers too; see :attr:`held_to_end_to_end`.
 
         Returns
         -------
@@ -419,9 +507,9 @@ class IDRResult:
         flags = np.asarray(success, dtype=bool)
         if coords.ndim != 3 or flags.shape != (coords.shape[0],):
             # Defer to __post_init__ for the full message rather than duplicating it.
-            return cls(coords, flags, engine, attempts, relaxed_to, unconstrained_junctions)
+            return cls(coords, flags, engine, attempts, unconstrained_junctions, held_to_end_to_end)
         coords[~flags] = np.nan
-        return cls(coords, flags, engine, attempts, relaxed_to, unconstrained_junctions)
+        return cls(coords, flags, engine, attempts, unconstrained_junctions, held_to_end_to_end)
 
     @property
     def n_conformations(self) -> int:

@@ -70,6 +70,7 @@ from ..engines.walk import max_reach, min_reach
 from ..exceptions import BuildError, GeometryError
 from ..geometry.transforms import rotation_between_vectors, superpose
 from ..structure import Chain, Domain, DomainKind, Structure
+from . import seams
 from .assembly import Assembly, Interface, RigidUnit, _rigid_drift, find_rigid_units
 from .dimensions import DimensionTarget, target_dimensions
 
@@ -91,6 +92,10 @@ __all__ = [
 PERTURBATION_DEGREES = 60.0
 
 
+#: What a line of the report says of a linker that was lengthened: by how much, and why.
+_LENGTHENED = "lengthened by {by:.0f} A to place a rigid unit clear of its neighbours"
+
+
 @dataclass(frozen=True, slots=True)
 class DomainPlacement:
     """Where one folded domain ended up, and against what target."""
@@ -109,6 +114,10 @@ class DomainPlacement:
     reason: str | None = None
     #: Index of the rigid unit this domain belongs to.
     unit: int = 0
+    #: How far, in Angstroms, the linker behind :attr:`target_separation` was lengthened past
+    #: that target so that a rigid unit it holds could be placed clear of its neighbours (see
+    #: :attr:`LinkerOutcome.lengthened`). Zero when it was not, which is the ordinary case.
+    lengthened: float = 0.0
 
     def __str__(self) -> str:
         where = f"chain {self.chain_id} FD {self.residues[0]}-{self.residues[1]}"
@@ -120,6 +129,8 @@ class DomainPlacement:
                 f", anchor separation {self.achieved_separation:.1f} A "
                 f"against a {self.target_separation:.1f} A target"
             )
+            if self.lengthened:
+                detail += f" (its linker was {_LENGTHENED.format(by=self.lengthened)})"
         elif self.reason:
             detail = f", {self.reason}"
         flag = " [CLASHING]" if self.clashing else ""
@@ -138,10 +149,18 @@ class UnitPlacement:
     reason: str | None = None
     attempts: int = 0
     clashing: bool = False
+    #: Atoms of this unit within the clash distance of another unit's -- plus one for each site
+    #: where a residue is about to be pinned against this unit that another unit's atoms have
+    #: blocked, which is a residue with nowhere to go (see ``_PinSites``).
     clashing_atoms: int = 0
     #: Worst ``|achieved - target|`` over the linkers that positioned this unit, in Angstroms.
     worst_residual: float | None = None
     n_constraints: int = 0
+    #: How far, in Angstroms, the linkers holding this unit were lengthened past their targets
+    #: to place it clear of its neighbours (:func:`_ease_off`). Zero when they were not. The
+    #: same thing is said in words in :attr:`reason`; each linker's own share is
+    #: :attr:`LinkerOutcome.lengthened`.
+    lengthened: float = 0.0
 
     def __str__(self) -> str:
         what = (
@@ -153,6 +172,11 @@ class UnitPlacement:
         detail = f" against {self.n_constraints} linker constraint(s)"
         if self.worst_residual is not None:
             detail += f", worst error {self.worst_residual:.2f} A"
+        if self.lengthened:
+            detail += (
+                f"; its linkers were lengthened by {self.lengthened:.0f} A, because it could "
+                f"not be placed clear of its neighbours with them at their target lengths"
+            )
         flag = f" [CLASHING: {self.clashing_atoms} atoms]" if self.clashing else ""
         return f"{what}: moved in {self.attempts} attempt(s){detail}{flag}"
 
@@ -175,6 +199,12 @@ class LinkerOutcome:
     #: cannot be built at all.
     unbridgeable: bool
     ceiling: float
+    #: How far, in Angstroms, this linker's target was lengthened so that a rigid unit it holds
+    #: could be placed clear of its neighbours -- a unit held by two or more linkers that no
+    #: arrangement at their target lengths kept out of contact (:func:`_ease_off`). Zero when
+    #: it was not. :attr:`target` stays the PREDICTED span, so ``achieved - target`` is what
+    #: the lengthening cost.
+    lengthened: float = 0.0
 
     def __str__(self) -> str:
         where = f"chain {self.chain_id} linker {self.residues[0]}-{self.residues[1]}"
@@ -188,7 +218,8 @@ class LinkerOutcome:
                 f"{where}: span {self.achieved:.1f} A, dictated by the complex "
                 f"(both flanking domains are in one rigid unit); predicted {self.target:.1f} A"
             )
-        return f"{where}: span {self.achieved:.1f} A against a {self.target:.1f} A target"
+        said = f"{where}: span {self.achieved:.1f} A against a {self.target:.1f} A target"
+        return f"{said} ({_LENGTHENED.format(by=self.lengthened)})" if self.lengthened else said
 
 
 @dataclass(slots=True)
@@ -284,18 +315,6 @@ def verify_rigid(before: np.ndarray, after: np.ndarray, *, tolerance: float = 1e
         )
 
 
-def _exit_ca(structure: Structure, domain: Domain) -> np.ndarray:
-    """CA of the domain's last residue: where a C-terminal linker departs from."""
-    coords: np.ndarray = structure.ca_xyz[domain.span.stop - 1]
-    return coords
-
-
-def _entry_ca(structure: Structure, domain: Domain) -> np.ndarray:
-    """CA of the domain's first residue: where an N-terminal linker arrives at."""
-    coords: np.ndarray = structure.ca_xyz[domain.span.start]
-    return coords
-
-
 def _linker_between(chain: Chain, first: Domain, second: Domain) -> Domain | None:
     """Return the IDR between two folded domains, if they are consecutive with one between."""
     ordered = sorted(chain.domains, key=lambda d: d.span.start)
@@ -334,16 +353,27 @@ class _Constraint:
     target: float
     ceiling: float
     floor: float
+    #: Atom indices of the two attachment alpha carbons -- ``lo``'s exit and ``hi``'s entry.
+    #:
+    #: Looked up once, when the constraint is made, because the placement loop reads these two
+    #: atoms thousands of times and :attr:`Structure.ca_xyz` rebuilds the alpha-carbon index of
+    #: the WHOLE structure on every access. MEASURED on a three-chain complex: 4,473 such reads
+    #: were 5.6% of the rebuild, and placement ran 2.2x faster reading the atom directly, with
+    #: bit-identical coordinates. Atom order never changes while units are being placed.
+    lo_atom: int
+    hi_atom: int
 
     @property
     def inter_unit(self) -> bool:
         return self.lo_unit != self.hi_unit
 
     def point_lo(self, structure: Structure) -> np.ndarray:
-        return _exit_ca(structure, self.lo)
+        point: np.ndarray = structure.xyz[self.lo_atom].copy()
+        return point
 
     def point_hi(self, structure: Structure) -> np.ndarray:
-        return _entry_ca(structure, self.hi)
+        point: np.ndarray = structure.xyz[self.hi_atom].copy()
+        return point
 
     def separation(self, structure: Structure) -> float:
         return float(np.linalg.norm(self.point_hi(structure) - self.point_lo(structure)))
@@ -353,15 +383,11 @@ class _Constraint:
 
     def attachment(self, structure: Structure, unit_index: int) -> np.ndarray:
         """Where the linker attaches to the unit being moved."""
-        return (
-            self.point_lo(structure) if unit_index == self.lo_unit else self.point_hi(structure)
-        )
+        return self.point_lo(structure) if unit_index == self.lo_unit else self.point_hi(structure)
 
     def anchor(self, structure: Structure, unit_index: int) -> np.ndarray:
         """Where the linker attaches to the *other* unit, which is not being moved."""
-        return (
-            self.point_hi(structure) if unit_index == self.lo_unit else self.point_lo(structure)
-        )
+        return self.point_hi(structure) if unit_index == self.lo_unit else self.point_lo(structure)
 
     def attached_domain(self, unit_index: int) -> Domain:
         return self.lo if unit_index == self.lo_unit else self.hi
@@ -382,6 +408,7 @@ def _constraints(
     there, which is the frozen line a progress indicator exists to prevent.
     """
     constraints: list[_Constraint] = []
+    ca_atom: np.ndarray | None = None
     for chain in structure.chains:
         folded = [
             d
@@ -398,6 +425,9 @@ def _constraints(
             n = len(linker.span)
             target: DimensionTarget = target_dimensions(linker.sequence, mode=mode)
             ceiling = max_reach(n + 1)
+            floor = min_reach(n + 1)
+            if ca_atom is None:
+                ca_atom = structure.ca_indices
             constraints.append(
                 _Constraint(
                     chain_id=chain.chain_id,
@@ -414,9 +444,18 @@ def _constraints(
                     # conformation, so aiming at it would place the domains where the linker
                     # cannot follow. dimensions clamps to 0.95 * contour_length, which is a
                     # slightly different (and looser) bound than the pseudo-angle reach.
-                    target=min(target.end_to_end, ceiling),
+                    #
+                    # And a target below what they can contract to puts the two attachment
+                    # carbons on top of each other. The target is the linker's OWN end-to-end
+                    # distance, which spans two bonds fewer than the anchors do, so for a one-
+                    # or two-residue linker it is legitimately under the anchors' floor --
+                    # measured before this bound was applied: a 2-residue linker placed its
+                    # flanking domains 1.50 A apart, both units clashing.
+                    target=max(min(target.end_to_end, ceiling), floor),
                     ceiling=ceiling,
-                    floor=min_reach(n + 1),
+                    floor=floor,
+                    lo_atom=int(ca_atom[previous.span.stop - 1]),
+                    hi_atom=int(ca_atom[current.span.start]),
                 )
             )
             if on_linker_done is not None:
@@ -430,12 +469,11 @@ def _constraints(
 
 
 def _snapshot(unit: RigidUnit) -> list[np.ndarray]:
-    return [domain.xyz.copy() for domain in unit.domains]
+    return unit.snapshot()
 
 
 def _restore(unit: RigidUnit, snapshot: list[np.ndarray]) -> None:
-    for domain, coords in zip(unit.domains, snapshot, strict=True):
-        domain.xyz[:] = coords
+    unit.restore(snapshot)
 
 
 def _apply_transform(unit: RigidUnit, rotation: np.ndarray, translation: np.ndarray) -> None:
@@ -526,6 +564,314 @@ def _clash_count(unit: RigidUnit, obstacles: cKDTree | None, cutoff: float) -> i
     return int(np.count_nonzero(lengths))
 
 
+# ----------------------------------------------------------------------------------
+# Pin sites: where residues are about to be placed against each unit
+# ----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _PinSites:
+    """Where the residues bonded to one rigid unit are about to be pinned, carried with the unit.
+
+    The pipeline does not sample the end residue of a rebuilt region: it PLACES it from the
+    folded residue it is bonded to (:mod:`dodo.construct.seams`) -- exactly, after such a
+    residue; on the small circle its N and CA allow, before one. Those positions are rigidly
+    attached to the folded domain, so they are known while the domains are still being
+    arranged, and an arrangement that puts another unit on one of them leaves the region no
+    choice but to be pinned into that unit. MEASURED before placement knew about them, over 315
+    rebuilds of nine structures in seven modes: 12 of 3,115 regions had an end residue pinned
+    inside the clash distance of another unit's atoms, all in the two compact modes, six of
+    them under 2.5 A and the worst 0.81 A.
+
+    A *site* is one residue about to be pinned, and has one or more *options*: the single
+    dictated position, or each point of the circle that the unit's own atoms leave open. An
+    option is a handful of points -- the atoms that position dictates. An option is lost when a
+    foreign atom is within the clash distance of any of its points, and a site is BLOCKED when
+    it has no option left. A blocked site counts toward a unit's clashes exactly as an atom
+    does.
+
+    Only the seams of disordered regions are tracked. A loop's seams lie inside its own folded
+    domain, whose atoms -- the loop's input atoms among them -- already keep other units out.
+    """
+
+    unit: int
+    #: Three atoms of the unit that are not collinear: the frame its sites are stored in. The
+    #: unit only ever moves rigidly, so the sites are wherever these three atoms put them.
+    frame: tuple[int, int, int]
+    #: ``(k, 3)`` site points in that frame.
+    local: np.ndarray
+    #: ``(k,)`` which option each point belongs to.
+    option: np.ndarray
+    #: ``(n_options,)`` which site each option belongs to.
+    site: np.ndarray
+    n_sites: int
+
+    def points(self, xyz: np.ndarray) -> np.ndarray:
+        """Return the site points where the unit is now, ``(k, 3)``."""
+        origin, axes = _frame_of(xyz[list(self.frame)])
+        world: np.ndarray = origin + self.local @ axes
+        return world
+
+    def blocked(self, hit: np.ndarray) -> int:
+        """Count the sites left with no option, given which points have a foreign atom close."""
+        lost = np.bincount(self.option, weights=hit, minlength=self.site.size) > 0
+        left = np.bincount(self.site, weights=~lost, minlength=self.n_sites)
+        return int(np.count_nonzero(left == 0))
+
+
+def _frame_of(three: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return an origin and a right-handed orthonormal frame (rows) from three points."""
+    origin = three[0]
+    first = three[1] - origin
+    first = first / np.linalg.norm(first)
+    normal = np.cross(first, three[2] - origin)
+    normal = normal / np.linalg.norm(normal)
+    return origin, np.array([first, np.cross(normal, first), normal])
+
+
+def _frame_atoms(xyz: np.ndarray, atoms: np.ndarray) -> tuple[int, int, int] | None:
+    """Pick three well-separated, non-collinear atoms out of ``atoms``, or ``None``."""
+    if atoms.size < 3:
+        return None
+    coords = xyz[atoms]
+    second = int(np.linalg.norm(coords - coords[0], axis=1).argmax())
+    along = coords[second] - coords[0]
+    length = float(np.linalg.norm(along))
+    if length < 1e-6:
+        return None
+    offset = coords - coords[0]
+    away = np.linalg.norm(offset - np.outer(offset @ along, along) / length**2, axis=1)
+    third = int(away.argmax())
+    if float(away[third]) < 1e-3:
+        return None
+    return int(atoms[0]), int(atoms[second]), int(atoms[third])
+
+
+def _named_atoms(structure: Structure, residue: int) -> dict[str, np.ndarray]:
+    """Backbone atoms of one residue by name, as far as the input has them."""
+    atoms = structure.atom_slice_for_residues(residue, residue + 1)
+    found: dict[str, np.ndarray] = {}
+    for index in range(atoms.start, atoms.stop):
+        name = str(structure.atom_name[index])
+        if name in ("N", "CA", "C", "O") and name not in found:
+            found[name] = structure.xyz[index]
+    return found
+
+
+def _pin_sites(structure: Structure, assembly: Assembly, *, cutoff: float) -> dict[int, _PinSites]:
+    """Work out every unit's pin sites, at the coordinates the structure has now.
+
+    One site per end of a disordered region that is going to be rebuilt and is bonded to a
+    residue with the atoms to pin against: CA, C and O for the residue before the region, N and
+    CA for the one after -- the same conditions, and the same 72-point circle, as the pipeline's
+    own (:func:`dodo.construct.seams.enumerate_circle` at its default step). A region that
+    rides along with a unit as a passenger keeps its input coordinates and has no sites.
+
+    Points of a circle that the unit's OWN atoms already sit on are not options: the pipeline
+    will not draw them, so another unit covering the rest of the circle blocks it. If the unit
+    leaves none open the site is dropped -- that is the input's geometry, and nothing placement
+    does can change it.
+    """
+    owner = np.full(structure.n_atoms, -1, dtype=np.int64)
+    kept: set[int] = set()
+    for member in assembly.units:
+        owner[member.atom_mask] = member.index
+        kept.update(passenger.span.start for passenger in member.passengers)
+    ca_atom = structure.ca_indices
+    # Per unit: the points of each option, and which site each option belongs to.
+    options: dict[int, list[np.ndarray]] = {}
+    site_of: dict[int, list[int]] = {}
+    n_sites: dict[int, int] = {}
+    members: dict[int, np.ndarray] = {}
+
+    def add(unit: int, offered: list[np.ndarray]) -> None:
+        if not offered:
+            return
+        site = n_sites.get(unit, 0)
+        n_sites[unit] = site + 1
+        options.setdefault(unit, []).extend(offered)
+        site_of.setdefault(unit, []).extend([site] * len(offered))
+
+    for chain in structure.chains:
+        for domain in chain.domains:
+            if domain.kind is not DomainKind.IDR or domain.span.start in kept:
+                continue
+            before, after = domain.span.n_anchor, domain.span.c_anchor
+            if before is not None and owner[ca_atom[before]] >= 0:
+                atoms = _named_atoms(structure, before)
+                if {"CA", "C", "O"} <= atoms.keys():
+                    try:
+                        dictated = seams.after_anchor(atoms["CA"], atoms["C"], atoms["O"])
+                    except GeometryError:
+                        dictated = None
+                    if dictated is not None:
+                        add(int(owner[ca_atom[before]]), [np.array([dictated.n, dictated.ca])])
+            if after is not None and owner[ca_atom[after]] >= 0:
+                atoms = _named_atoms(structure, after)
+                if {"N", "CA"} <= atoms.keys():
+                    try:
+                        circle = seams.enumerate_circle(atoms["N"], atoms["CA"], atoms.get("C"))
+                    except GeometryError:
+                        continue
+                    unit = int(owner[ca_atom[after]])
+                    # Each point of the circle with the C and O it dictates: (72, 3 atoms, 3).
+                    alternatives = np.stack([circle.ca, circle.c, circle.o], axis=1)
+                    # The unit's own atoms that could reach any of them, less the residue the
+                    # circle is drawn about. Every point is about a virtual bond from that
+                    # residue's alpha carbon, so only atoms within that plus the cutoff
+                    # matter -- a few dozen, not the unit.
+                    if unit not in members:
+                        members[unit] = np.flatnonzero(owner == unit)
+                    theirs = members[unit]
+                    residue = structure.atom_slice_for_residues(after, after + 1)
+                    theirs = theirs[(theirs < residue.start) | (theirs >= residue.stop)]
+                    close = structure.xyz[theirs]
+                    spread = np.linalg.norm(alternatives.reshape(-1, 3) - atoms["CA"], axis=1)
+                    reach = float(spread.max()) + cutoff
+                    close = close[np.linalg.norm(close - atoms["CA"], axis=1) <= reach]
+                    if close.shape[0]:
+                        gaps = np.linalg.norm(
+                            alternatives.reshape(-1, 1, 3) - close[None, :, :], axis=2
+                        )
+                        covered = (gaps <= cutoff).any(axis=1).reshape(-1, 3).any(axis=1)
+                        alternatives = alternatives[~covered]
+                    add(unit, list(alternatives))
+
+    found: dict[int, _PinSites] = {}
+    for unit_index, offered in options.items():
+        if unit_index not in members:
+            members[unit_index] = np.flatnonzero(owner == unit_index)
+        frame = _frame_atoms(structure.xyz, members[unit_index])
+        if frame is None:
+            continue
+        origin, axes = _frame_of(structure.xyz[list(frame)])
+        points = np.concatenate(offered, axis=0)
+        found[unit_index] = _PinSites(
+            unit=unit_index,
+            frame=frame,
+            local=(points - origin) @ axes.T,
+            option=np.repeat(np.arange(len(offered)), [len(a) for a in offered]),
+            site=np.asarray(site_of[unit_index], dtype=np.int64),
+            n_sites=n_sites[unit_index],
+        )
+    return found
+
+
+class _PinWatch:
+    """Counts the pin sites an arrangement blocks, for one unit being placed at a time.
+
+    Two directions, because a site belongs to one unit and is blocked by another's atoms: the
+    unit being placed can have its own sites covered by what is already there, and it can cover
+    the sites of what is already there. Both are counted against the unit being placed, since
+    that is the one with somewhere else to go.
+
+    The units already in place do not move while another is being placed, so which of their
+    site points are already lost to each other is carried from one placement to the next
+    (:meth:`start`, :meth:`settle`) and each attempt costs two tree queries
+    (:meth:`conflicts`).
+    """
+
+    def __init__(self, structure: Structure, sites: dict[int, _PinSites], cutoff: float) -> None:
+        self._structure = structure
+        self._sites = sites
+        self._cutoff = cutoff
+        #: Per placed unit with sites: where its site points are, and which are already lost
+        #: to atoms of another placed unit.
+        self._cloud: dict[int, np.ndarray] = {}
+        self._lost: dict[int, np.ndarray] = {}
+        self._order: list[int] = []
+        self._offsets: np.ndarray = np.zeros(1, dtype=np.int64)
+        self._tree: cKDTree | None = None
+        #: The box the placed site points fit in, padded by the cutoff: an atom outside it is
+        #: within reach of none of them, which is nearly every atom on nearly every attempt.
+        self._low = np.zeros(3)
+        self._high = np.zeros(3)
+
+    def __bool__(self) -> bool:
+        return bool(self._sites)
+
+    def start(self, placed: list[RigidUnit], obstacles: cKDTree | None) -> None:
+        """Take stock of units that are in place from the outset; ``obstacles`` holds them all."""
+        self._cloud.clear()
+        self._lost.clear()
+        for unit in placed:
+            sites = self._sites.get(unit.index)
+            if sites is None:
+                continue
+            cloud = sites.points(self._structure.xyz)
+            self._cloud[unit.index] = cloud
+            if obstacles is None or len(placed) == 1:
+                # Nothing else is in place, so nothing foreign can be near.
+                self._lost[unit.index] = np.zeros(cloud.shape[0], dtype=bool)
+                continue
+            # Everything near, less the unit's own atoms: its own are not foreign, and the
+            # options they cover were never offered.
+            everything = obstacles.query_ball_point(cloud, self._cutoff, return_length=True)
+            own = cKDTree(unit.xyz).query_ball_point(cloud, self._cutoff, return_length=True)
+            self._lost[unit.index] = everything > own
+        self._index()
+
+    def _index(self) -> None:
+        self._order = sorted(self._cloud)
+        sizes = [self._cloud[k].shape[0] for k in self._order]
+        self._offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+        self._tree = None
+        if self._order:
+            cloud = np.concatenate([self._cloud[k] for k in self._order], axis=0)
+            self._tree = cKDTree(cloud)
+            self._low = cloud.min(axis=0) - self._cutoff
+            self._high = cloud.max(axis=0) + self._cutoff
+
+    def _covered(self, unit: RigidUnit) -> dict[int, np.ndarray]:
+        """Placed site points ``unit``'s atoms are within reach of, per unit they belong to."""
+        if self._tree is None:
+            return {}
+        atoms = unit.xyz
+        atoms = atoms[np.all((atoms >= self._low) & (atoms <= self._high), axis=1)]
+        if atoms.shape[0] == 0:
+            return {}
+        touching = self._tree.query_ball_point(atoms, self._cutoff, return_length=True) > 0
+        if not touching.any():
+            return {}
+        hit = np.zeros(int(self._offsets[-1]), dtype=bool)
+        for points in self._tree.query_ball_point(atoms[touching], self._cutoff):
+            hit[points] = True
+        return {
+            k: hit[self._offsets[row] : self._offsets[row + 1]]
+            for row, k in enumerate(self._order)
+            if hit[self._offsets[row] : self._offsets[row + 1]].any()
+        }
+
+    def conflicts(self, unit: RigidUnit, obstacles: cKDTree | None) -> int:
+        """Sites blocked because of where ``unit`` is now: its own, and those it covers."""
+        count = 0
+        own = self._sites.get(unit.index)
+        if own is not None and obstacles is not None:
+            near = obstacles.query_ball_point(
+                own.points(self._structure.xyz), self._cutoff, return_length=True
+            )
+            count += own.blocked(near > 0)
+        for k, hit in self._covered(unit).items():
+            sites = self._sites[k]
+            count += sites.blocked(self._lost[k] | hit) - sites.blocked(self._lost[k])
+        return count
+
+    def settle(self, unit: RigidUnit, obstacles: cKDTree | None) -> None:
+        """Record that ``unit`` is now in place, where it is; ``obstacles`` is what it joined."""
+        for k, hit in self._covered(unit).items():
+            self._lost[k] = self._lost[k] | hit
+        own = self._sites.get(unit.index)
+        if own is not None:
+            cloud = own.points(self._structure.xyz)
+            self._cloud[unit.index] = cloud
+            self._lost[unit.index] = (
+                obstacles.query_ball_point(cloud, self._cutoff, return_length=True) > 0
+                if obstacles is not None
+                else np.zeros(cloud.shape[0], dtype=bool)
+            )
+        self._index()
+
+
 def _place_one_constraint(
     structure: Structure,
     unit: RigidUnit,
@@ -536,8 +882,11 @@ def _place_one_constraint(
     obstacles: cKDTree | None,
     max_attempts: int,
     clash_distance: float,
+    pins: _PinWatch | None = None,
 ) -> tuple[int, int]:
     """Place a unit held by exactly one linker. Returns ``(attempts, clashing_atoms)``.
+
+    ``clashing_atoms`` counts a blocked pin site as an atom: see :class:`_PinSites`.
 
     This is DODO's original folded-domain placement, generalised from a domain to a unit, and it
     is kept in that exact shape on purpose: for a single chain every unit holds one domain, so
@@ -548,7 +897,7 @@ def _place_one_constraint(
     separation = constraint.target
     before = _snapshot(unit)
 
-    best_direction: np.ndarray | None = None
+    best_arrangement: list[np.ndarray] | None = None
     best_clash_count = np.inf
     attempts = 0
 
@@ -587,41 +936,25 @@ def _place_one_constraint(
         )
 
         clash_count = _clash_count(unit, obstacles, clash_distance)
+        if pins:
+            clash_count += pins.conflicts(unit, obstacles)
         if clash_count == 0:
             return attempts, 0
         if clash_count < best_clash_count:
             best_clash_count = clash_count
-            best_direction = direction
+            best_arrangement = _snapshot(unit)
 
-    # Exhausted attempts. Re-apply the least-bad arrangement rather than leaving whatever the
+    # Exhausted attempts. Put back the least-bad arrangement rather than leaving whatever the
     # final attempt happened to produce, and report the clash instead of hiding it.
-    if best_direction is not None:
-        _restore(unit, before)
-        attachment = constraint.attachment(structure, unit.index)
-        _place_at_separation(
-            unit,
-            attachment,
-            from_point=from_point,
-            separation=separation,
-            direction=best_direction,
-        )
-        _orient_away_from(
-            structure,
-            unit,
-            attachment=constraint.attachment(structure, unit.index),
-            from_point=from_point,
-            rng=rng,
-            perturb=False,
-        )
-        attachment = constraint.attachment(structure, unit.index)
-        _place_at_separation(
-            unit,
-            attachment,
-            from_point=from_point,
-            separation=separation,
-            direction=attachment - from_point,
-        )
-    return attempts, int(best_clash_count) if best_direction is not None else 0
+    #
+    # The arrangement itself, from a snapshot. This used to keep only the DIRECTION of the best
+    # attempt and rebuild from it without the random perturbation that attempt had been scored
+    # with -- so what was left was a different orientation from the one counted, and usually a
+    # worse one: measured on a crowded synthetic neighbourhood, 199 clashing atoms scored and
+    # 257 left, 251 scored and 353 left.
+    if best_arrangement is not None:
+        _restore(unit, best_arrangement)
+    return attempts, int(best_clash_count) if best_arrangement is not None else 0
 
 
 def _relax_unit(
@@ -693,8 +1026,14 @@ def _place_multi_constraint(
     max_attempts: int,
     clash_distance: float,
     tolerance: float,
-) -> tuple[int, int, float]:
-    """Place a unit held by two or more linkers. Returns ``(attempts, clashing_atoms, residual)``.
+    pins: _PinWatch | None = None,
+) -> tuple[int, int, float, float]:
+    """Place a unit held by two or more linkers.
+
+    Returns ``(attempts, clashing_atoms, residual, eased)``. ``clashing_atoms`` counts a blocked
+    pin site as an atom (see :class:`_PinSites`); ``eased`` is how far, in Angstroms, the
+    linkers had to be lengthened past their targets to get the unit clear (see
+    :func:`_ease_off`), and zero when they were not.
 
     Each attempt seeds the relaxation from a fresh single-constraint placement, so the restarts
     explore genuinely different basins rather than re-converging on the one the first draw found.
@@ -723,8 +1062,10 @@ def _place_multi_constraint(
         )
         residual = _relax_unit(structure, unit, constraints, tolerance=tolerance)
         clashes = _clash_count(unit, obstacles, clash_distance)
+        if pins:
+            clashes += pins.conflicts(unit, obstacles)
         if clashes == 0 and residual <= tolerance:
-            return attempts, 0, residual
+            return attempts, 0, residual, 0.0
         # Rank on clashes first: a placement that overlaps another chain is wrong in a way that
         # a linker half an Angstrom off its predicted mean is not.
         score = (float(clashes), residual)
@@ -733,8 +1074,117 @@ def _place_multi_constraint(
 
     if best is not None:
         _restore(unit, best[2])
-        return attempts, int(best[0]), best[1]
-    return attempts, 0, 0.0
+        if best[0] > 0:
+            eased = _ease_off(
+                structure,
+                unit,
+                constraints,
+                obstacles=obstacles,
+                clash_distance=clash_distance,
+                tolerance=tolerance,
+                pins=pins,
+                clashes=int(best[0]),
+            )
+            if eased is not None:
+                return attempts, eased[0], eased[1], eased[2]
+        return attempts, int(best[0]), best[1], 0.0
+    return attempts, 0, 0.0, 0.0
+
+
+#: Step, in Angstroms, by which :func:`_ease_off` lengthens a unit's linkers, and the most
+#: steps it takes.
+#:
+#: CHOICE. MEASURED on the 14 compact-mode rebuilds where a unit was left in contact (see
+#: :func:`_ease_off`): steps of 1, 2 and 4 A clear all of them, leaving the linkers a mean
+#: 27.9, 28.2 and 28.6 A from their targets in 13.9, 11.6 and 10.8 s. Two is where a finer step
+#: stops buying anything. The cap keeps a unit on a very long linker to as many relaxations as
+#: a unit on a short one: past 120 A of room the steps get longer instead of more numerous.
+_EASE_OFF_STEP = 2.0
+_EASE_OFF_MAX_STEPS = 60
+
+
+def _ease_off(
+    structure: Structure,
+    unit: RigidUnit,
+    constraints: list[_Constraint],
+    *,
+    obstacles: cKDTree | None,
+    clash_distance: float,
+    tolerance: float,
+    pins: _PinWatch | None,
+    clashes: int,
+) -> tuple[int, float, float] | None:
+    """Lengthen a unit's linkers, step by step, until it is clear of what is around it.
+
+    For a unit held by two or more linkers that every restart left in contact with something:
+    another unit's atoms, or a site where a residue is about to be pinned. Each step relaxes
+    the unit against targets a little longer than the last, from the arrangement the restarts
+    settled on, and the first step that is clear is kept -- so the linkers end no longer than
+    it took. No linker is lengthened past what it can still span.
+
+    This gives up a linker's predicted length to get an arrangement that can exist, which is
+    the order of priority the restarts already rank on: a unit inside another is wrong in a
+    way that a linker off its predicted mean is not. And a unit held this way that cannot be
+    placed clear at its targets is, in practice, one whose linkers were never both free to be
+    what was predicted: it closes a cycle of units, and the cycle decides.
+
+    MEASURED over the 90 compact and super_compact rebuilds of nine structures. Fourteen left a
+    unit in contact, or a residue pinned into one; in them, before and after:
+
+        ==========================================  =========  ========
+        .                                           before     after
+        ==========================================  =========  ========
+        units in contact (atoms in contact)         29 (3176)  0 (0)
+        end residues pinned into another unit       12         0
+        rebuilds that are ``ok``                    2          14
+        linkers more than 5 A from their target     5 of 62    29 of 62
+        mean / largest distance from target (A)     2.1 / 22   28 / 78
+        ==========================================  =========  ========
+
+    Unbuilt regions and unbridgeable linkers are 0 before and after. Two things that did NOT
+    do this were tried and removed: turning the unit about the line through its two
+    attachment points (which keeps both distances; cleared 1 of 11 pin contacts), and sampling
+    arrangements that meet both distances exactly (500 per unit; found no clear one).
+
+    Returns ``(clashes, residual, eased)`` for the arrangement it leaves the unit in -- what is
+    still in contact, the worst linker's distance from its ORIGINAL target, and how far the
+    targets were lengthened -- or ``None`` if nothing it tried was better and the unit was put
+    back.
+    """
+
+    def count() -> int:
+        found = _clash_count(unit, obstacles, clash_distance)
+        return found + (pins.conflicts(unit, obstacles) if pins else 0)
+
+    def residual() -> float:
+        return max(abs(c.separation(structure) - c.target) for c in constraints)
+
+    # No linker is lengthened past what it can still span, less one step of margin.
+    room = max(c.ceiling - _EASE_OFF_STEP - c.target for c in constraints)
+    if room < _EASE_OFF_STEP:
+        return None
+    n_steps = min(int(room // _EASE_OFF_STEP), _EASE_OFF_MAX_STEPS)
+    stride = room / n_steps if n_steps == _EASE_OFF_MAX_STEPS else _EASE_OFF_STEP
+    start = _snapshot(unit)
+    best: tuple[int, list[np.ndarray], float, float] = (clashes, start, residual(), 0.0)
+    for k in range(1, n_steps + 1):
+        longer = k * stride
+        eased = [
+            replace(c, target=max(c.target, min(c.target + longer, c.ceiling - _EASE_OFF_STEP)))
+            for c in constraints
+        ]
+        _restore(unit, start)
+        _relax_unit(structure, unit, eased, tolerance=tolerance)
+        found = count()
+        if found < best[0]:
+            best = (found, _snapshot(unit), residual(), longer)
+            if found == 0:
+                break
+    if best[0] >= clashes:
+        _restore(unit, start)
+        return None
+    _restore(unit, best[1])
+    return best[0], best[2], best[3]
 
 
 # ----------------------------------------------------------------------------------
@@ -792,6 +1242,91 @@ def _unit_clash_count(
     return _clash_count(unit, _obstacle_tree(unit.structure, obstacles), cutoff)
 
 
+def _final_clash_counts(
+    assembly: Assembly,
+    moved: set[int],
+    cutoff: float,
+    sites: dict[int, _PinSites] | None = None,
+) -> dict[int, int]:
+    """Atoms of each unit within ``cutoff`` of another unit, counting only contacts DODO made.
+
+    With ``sites``, a unit's pin sites that another unit's atoms have blocked are counted as
+    atoms of that unit (see :class:`_PinSites`), on the same terms: only where one of the two
+    units moved.
+
+    A contact between two units that were both left where the input had them is input
+    geometry, not a clash: chains of a deposited complex routinely approach closer than the
+    alpha-carbon clash distance, which is what an interface is. Counting those flagged every
+    unit of an untouched structure as clashing and turned ``ok`` False with nothing moved --
+    measured on 6kn7 with a raised locking threshold, 7 of 7 units at a displacement of 0.0 A.
+    So a pair of units is examined only when at least one of them moved, and when nothing moved
+    at all there is nothing to count.
+
+    One KD-tree per unit, built on first use and reused for every neighbour, with a bounding-box
+    test to skip the pairs that cannot touch. The count used to build a fresh tree over all
+    OTHER units' atoms for each unit in turn, which is quadratic in the number of units:
+    measured at 11.6 s for 80 units over 984,176 atoms, against 0.9 s here with the same counts.
+    For a handful of units it does the same queries the old count did and costs the same
+    (measured 0.99x at 5 units).
+    """
+    counts = {unit.index: 0 for unit in assembly.units}
+    if not moved or len(assembly.units) < 2:
+        return counts
+    order = [unit.index for unit in assembly.units]
+    coords = {unit.index: unit.xyz for unit in assembly.units}
+    low = np.array([coords[k].min(axis=0) for k in order]) - cutoff
+    high = np.array([coords[k].max(axis=0) for k in order]) + cutoff
+    hit = {k: np.zeros(coords[k].shape[0], dtype=bool) for k in order}
+    trees: dict[int, cKDTree] = {}
+    structure = assembly.units[0].structure
+    clouds = {k: site.points(structure.xyz) for k, site in (sites or {}).items() if k in coords}
+    lost = {k: np.zeros(cloud.shape[0], dtype=bool) for k, cloud in clouds.items()}
+
+    def tree_for(k: int) -> cKDTree:
+        if k not in trees:
+            trees[k] = cKDTree(coords[k])
+        return trees[k]
+
+    def mark(target: int, other: int, row_other: int) -> None:
+        """Flag atoms of ``target`` that have an atom of ``other`` within the cutoff."""
+        inside = np.all(
+            (coords[target] >= low[row_other]) & (coords[target] <= high[row_other]), axis=1
+        )
+        if not inside.any():
+            return
+        lengths = tree_for(other).query_ball_point(
+            coords[target][inside], cutoff, return_length=True
+        )
+        hit[target][np.flatnonzero(inside)[lengths > 0]] = True
+
+    def mark_sites(target: int, other: int, row_other: int) -> None:
+        """Flag site points of ``target`` that have an atom of ``other`` within the cutoff."""
+        cloud = clouds.get(target)
+        if cloud is None:
+            return
+        inside = np.all((cloud >= low[row_other]) & (cloud <= high[row_other]), axis=1)
+        if not inside.any():
+            return
+        lengths = tree_for(other).query_ball_point(cloud[inside], cutoff, return_length=True)
+        lost[target][np.flatnonzero(inside)[lengths > 0]] = True
+
+    for row, first in enumerate(order):
+        if first not in moved:
+            continue
+        # Units whose padded box reaches this one's unpadded box: the only ones in range.
+        touching = np.all((low <= high[row] - cutoff) & (high >= low[row] + cutoff), axis=1)
+        for other_row in np.flatnonzero(touching):
+            second = order[int(other_row)]
+            if second == first or (second in moved and second < first):
+                continue  # itself, or a moved pair already handled from the other side
+            mark(first, second, int(other_row))
+            mark(second, first, row)
+            mark_sites(first, second, int(other_row))
+            mark_sites(second, first, row)
+    blocked = {k: (sites or {})[k].blocked(lost[k]) for k in clouds}
+    return {k: int(np.count_nonzero(hit[k])) + blocked.get(k, 0) for k in order}
+
+
 def reposition_folded_domains(
     structure: Structure,
     *,
@@ -812,6 +1347,14 @@ def reposition_folded_domains(
 
     Mutates ``structure`` in place. Domains move only as members of a rigid unit, and only as
     rigid bodies; the transform is verified unchanged across the whole unit.
+
+    An arrangement is clear when no unit's atoms are within ``clash_distance`` of another's AND
+    none sits on a site where a residue is about to be pinned against another unit (see
+    ``_PinSites``): the end residue of a rebuilt region is placed from the folded residue it
+    is bonded to, so a unit put there leaves that region nowhere else to go. A unit held by two
+    or more linkers that cannot be placed clear at their target lengths has them lengthened
+    until it is (``_ease_off``), which its :class:`UnitPlacement` and the linkers' own
+    outcomes report.
 
     Parameters
     ----------
@@ -878,14 +1421,14 @@ def reposition_folded_domains(
     if not assembly.units:
         return report
 
-    constraints = _constraints(
-        structure, assembly, mode=mode, on_linker_done=on_linker_done
-    )
+    constraints = _constraints(structure, assembly, mode=mode, on_linker_done=on_linker_done)
     inter_unit = [c for c in constraints if c.inter_unit]
     components = _components(len(assembly.units), constraints)
 
     before_unit: dict[int, np.ndarray] = {u.index: u.xyz for u in assembly.units}
     outcome: dict[int, UnitPlacement] = {}
+    # How far each linker's target was lengthened to get a unit clear, by (chain, residues).
+    lengthened: dict[tuple[str, tuple[int, int]], float] = {}
 
     # Everything that will never move is an obstacle from the outset: each component's anchor
     # unit, and every unit that has no linker to anywhere. Waiting until a unit's turn to add it
@@ -905,6 +1448,18 @@ def reposition_folded_domains(
         outcome[anchor] = _unit_outcome(assembly.units[anchor], moved=False, reason=reason)
         if on_unit_done is not None:
             on_unit_done(1)
+
+    # Where residues are about to be pinned against each unit. Worked out only when something
+    # is going to move: an arrangement nothing changes cannot put a unit on a site.
+    sites: dict[int, _PinSites] = {}
+    if any(len(group) > 1 for group in components):
+        sites = _pin_sites(structure, assembly, cutoff=clash_distance)
+    pins = _PinWatch(structure, sites, clash_distance)
+    if pins:
+        pins.start(
+            [assembly.units[k] for k in anchors],
+            _obstacle_tree(structure, placed_mask) if len(anchors) > 1 else None,
+        )
 
     for group in components:
         if len(group) == 1:
@@ -937,10 +1492,12 @@ def reposition_folded_domains(
                         obstacles=obstacles,
                         max_attempts=max_attempts,
                         clash_distance=clash_distance,
+                        pins=pins,
                     )
                     residual = abs(held[0].separation(structure) - held[0].target)
+                    eased = 0.0
                 else:
-                    attempts, clashes, residual = _place_multi_constraint(
+                    attempts, clashes, residual, eased = _place_multi_constraint(
                         structure,
                         unit,
                         held,
@@ -950,7 +1507,17 @@ def reposition_folded_domains(
                         max_attempts=max_attempts,
                         clash_distance=clash_distance,
                         tolerance=tolerance,
+                        pins=pins,
                     )
+                if pins:
+                    pins.settle(unit, obstacles)
+                if eased:
+                    for constraint_held in held:
+                        # No linker is lengthened past what it can still span: see _ease_off.
+                        room = constraint_held.ceiling - _EASE_OFF_STEP - constraint_held.target
+                        lengthened[(constraint_held.chain_id, constraint_held.residues)] = max(
+                            0.0, min(eased, room)
+                        )
                 outcome[nxt] = _unit_outcome(
                     unit,
                     moved=True,
@@ -959,11 +1526,17 @@ def reposition_folded_domains(
                     clashing_atoms=clashes,
                     worst_residual=residual,
                     n_constraints=len(held),
-                    reason=(
+                    lengthened=eased,
+                    reason=_join(
                         f"no clash-free arrangement found in {attempts} attempt(s); kept the "
                         f"one with fewest clashing atoms ({clashes})"
                         if clashes
-                        else None
+                        else None,
+                        f"it could not be placed clear of its neighbours with its linkers at "
+                        f"their target lengths, so they were lengthened by {eased:.0f} A; the "
+                        f"spans that left are reported per linker"
+                        if eased
+                        else None,
                     ),
                 )
                 settled.add(nxt)
@@ -972,7 +1545,7 @@ def reposition_folded_domains(
                 if on_unit_done is not None:
                     on_unit_done(1)
 
-        _close_cycles(
+        swept = _close_cycles(
             structure,
             assembly,
             group=group,
@@ -982,28 +1555,38 @@ def reposition_folded_domains(
             clash_distance=clash_distance,
             obstacle_mask=placed_mask,
             report=report,
+            pins=pins,
         )
+        if swept and pins:
+            # Units moved, and the watch was pointed at one unit at a time while they did.
+            # Take stock again of everything that is in place before the next group.
+            pins.start(
+                [unit for unit in assembly.units if bool(placed_mask[unit.atom_mask].any())],
+                _obstacle_tree(structure, placed_mask),
+            )
 
     # Cycle relaxation runs after the tree-placement outcomes were created. Recompute from the
     # final coordinates so neither a cycle move nor a clash against a moved neighbour can leave
     # the report describing stale geometry.
-    folded_mask = np.zeros(structure.n_atoms, dtype=bool)
-    for unit in assembly.units:
-        folded_mask |= unit.atom_mask
+    final_counts = _final_clash_counts(
+        assembly,
+        {index for index, placed in outcome.items() if placed.moved},
+        clash_distance,
+        sites,
+    )
     for unit in assembly.units:
         if unit.index not in outcome:
             continue
-        clashes = _unit_clash_count(
-            unit, assembly, clash_distance, obstacle_mask=folded_mask
-        )
+        clashes = final_counts[unit.index]
         final_outcome = outcome[unit.index]
         final_reason: str | None = final_outcome.reason
         if clashes and not final_outcome.clashing:
-            final_reason = (
-                f"{final_reason}; final rigid-unit arrangement contains {clashes} clashing atom(s)"
-                if final_reason
-                else f"final rigid-unit arrangement contains {clashes} clashing atom(s)"
+            found = (
+                f"final rigid-unit arrangement contains {clashes} clashing atom(s)"
+                if final_outcome.moved
+                else f"{clashes} atom(s) sit within the clash distance of a unit that was moved"
             )
+            final_reason = f"{final_reason}; {found}" if final_reason else found
         outcome[unit.index] = replace(
             final_outcome,
             clashing=clashes > 0,
@@ -1016,8 +1599,14 @@ def reposition_folded_domains(
     for unit in assembly.units:
         verify_rigid(before_unit[unit.index], unit.xyz)
 
-    _fill_report(report, structure, assembly, constraints, outcome)
+    _fill_report(report, structure, assembly, constraints, outcome, lengthened)
     return report
+
+
+def _join(*parts: str | None) -> str | None:
+    """Join the reasons that apply with ``"; "``, or return ``None`` if none does."""
+    said = [part for part in parts if part]
+    return "; ".join(said) if said else None
 
 
 def _unit_outcome(
@@ -1030,6 +1619,7 @@ def _unit_outcome(
     clashing_atoms: int = 0,
     worst_residual: float | None = None,
     n_constraints: int = 0,
+    lengthened: float = 0.0,
 ) -> UnitPlacement:
     structure = unit.structure
     return UnitPlacement(
@@ -1049,6 +1639,7 @@ def _unit_outcome(
         clashing_atoms=clashing_atoms,
         worst_residual=worst_residual,
         n_constraints=n_constraints,
+        lengthened=lengthened,
     )
 
 
@@ -1063,8 +1654,11 @@ def _close_cycles(
     clash_distance: float,
     obstacle_mask: np.ndarray,
     report: PlacementReport,
-) -> None:
+    pins: _PinWatch | None = None,
+) -> bool:
     """Sweep a component until its cycle-closing constraints are satisfied, or stop trying.
+
+    Returns whether any sweep was run -- that is, whether a unit may have moved.
 
     A spanning tree can satisfy every edge it contains and nothing else, so a component with a
     cycle -- two units joined by two independent linker paths, which a homodimer of a two-domain
@@ -1083,25 +1677,36 @@ def _close_cycles(
 
     start = worst()
     if start <= tolerance:
-        return
+        return False
 
     movable = [k for k in group if k != anchor]
-    per_unit = {
-        k: [c for c in constraints if k in (c.lo_unit, c.hi_unit)] for k in movable
-    }
+    in_place = (
+        [other for other in assembly.units if bool(obstacle_mask[other.atom_mask].any())]
+        if pins
+        else []
+    )
+    per_unit = {k: [c for c in constraints if k in (c.lo_unit, c.hi_unit)] for k in movable}
     previous = start
     rejected = 0
     for sweep in range(MAX_UNIT_RELAX_SWEEPS):
         for k in movable:
             unit = assembly.units[k]
             before = _snapshot(unit)
-            clashes_before = _unit_clash_count(
-                unit, assembly, clash_distance, obstacle_mask=obstacle_mask
-            )
+            # Everything else that is in place. It does not move while this unit is relaxed,
+            # so one tree serves the count before and the count after.
+            others = obstacle_mask.copy()
+            others[unit.atom_mask] = False
+            elsewhere = _obstacle_tree(structure, others)
+            if pins:
+                pins.start([other for other in in_place if other.index != k], elsewhere)
+
+            def clashes(unit: RigidUnit = unit, elsewhere: cKDTree | None = elsewhere) -> int:
+                count = _clash_count(unit, elsewhere, clash_distance)
+                return count + (pins.conflicts(unit, elsewhere) if pins else 0)
+
+            clashes_before = clashes()
             _relax_unit(structure, unit, per_unit[k], tolerance=tolerance)
-            clashes_after = _unit_clash_count(
-                unit, assembly, clash_distance, obstacle_mask=obstacle_mask
-            )
+            clashes_after = clashes()
             if clashes_after > clashes_before:
                 _restore(unit, before)
                 rejected += 1
@@ -1116,7 +1721,7 @@ def _close_cycles(
                     f"cycle relaxation rejected {rejected} move(s) that would have introduced "
                     "additional inter-unit clashes"
                 )
-            return
+            return True
         # Converged short of the tolerance: the constraints are mutually unsatisfiable, and more
         # sweeps only burn time. Say so with the number rather than looping to the cap.
         if previous - current < 1e-3:
@@ -1130,7 +1735,7 @@ def _close_cycles(
                     f"cycle relaxation rejected {rejected} move(s) that would have introduced "
                     "additional inter-unit clashes"
                 )
-            return
+            return True
         previous = current
     report.notes.append(
         f"units {group} form a cycle that had not converged after {MAX_UNIT_RELAX_SWEEPS} "
@@ -1141,6 +1746,7 @@ def _close_cycles(
             f"cycle relaxation rejected {rejected} move(s) that would have introduced "
             "additional inter-unit clashes"
         )
+    return True
 
 
 def _fill_report(
@@ -1149,8 +1755,14 @@ def _fill_report(
     assembly: Assembly,
     constraints: list[_Constraint],
     outcome: dict[int, UnitPlacement],
+    lengthened: dict[tuple[str, tuple[int, int]], float] | None = None,
 ) -> None:
-    """Turn unit-level outcomes into the per-domain and per-linker reports users read."""
+    """Turn unit-level outcomes into the per-domain and per-linker reports users read.
+
+    ``lengthened`` is how far each linker's target was lengthened to get a unit clear, by
+    ``(chain_id, residues)``; it goes onto the linker and onto both domains it joins.
+    """
+    lengthened = lengthened or {}
     report.units = [outcome[u.index] for u in assembly.units if u.index in outcome]
 
     for constraint in constraints:
@@ -1165,6 +1777,7 @@ def _fill_report(
                 dictated=not constraint.inter_unit,
                 unbridgeable=achieved > constraint.ceiling,
                 ceiling=constraint.ceiling,
+                lengthened=lengthened.get((constraint.chain_id, constraint.residues), 0.0),
             )
         )
 
@@ -1205,6 +1818,11 @@ def _fill_report(
                         )
                     ),
                     unit=unit.index,
+                    lengthened=(
+                        lengthened.get((own.chain_id, own.residues), 0.0)
+                        if own is not None
+                        else 0.0
+                    ),
                 )
             )
     report.placements.sort(key=lambda p: (p.chain_id, p.residues))

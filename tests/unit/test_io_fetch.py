@@ -25,7 +25,7 @@ import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -269,6 +269,15 @@ def afdb_routes(entries: list[dict[str, Any]]) -> dict[str, Handler]:
     }
 
 
+def uniprot_has_entry(accession: str) -> dict[str, Handler]:
+    """Route UniProt's single-entry FASTA for ``accession``: there is such an entry."""
+    return {
+        f"rest.uniprot.org/uniprotkb/{accession}.fasta": body_route(
+            f">sp|{accession}|NAME_HUMAN A protein\nMTTQAPTF\n".encode()
+        )
+    }
+
+
 # ---------------------------------------------------------------------------
 # Cache directory
 # ---------------------------------------------------------------------------
@@ -432,8 +441,13 @@ class TestAlphaFoldFailures:
     def test_404_means_no_model_and_says_retrying_will_not_help(
         self, transport: InstallTransport, tmp_path: Path
     ) -> None:
-        """Verified live: titin (Q8WZ42) 404s, because AFDB has no model for it."""
-        transport({"api/prediction": status_route(404)})
+        """Verified live: titin (Q8WZ42) 404s, because AFDB has no model for it.
+
+        The UniProt route is new. A name AFDB does not know is now checked against UniProt
+        before the error is raised, because a gene symbol can have accession syntax; UniProt
+        has an entry for Q8WZ42, so it *is* an accession and the same error stands.
+        """
+        transport({"api/prediction": status_route(404), **uniprot_has_entry("Q8WZ42")})
         with pytest.raises(StructureNotFoundError) as excinfo:
             fetch.fetch_alphafold("Q8WZ42", cache_dir=tmp_path)
         message = str(excinfo.value)
@@ -443,7 +457,13 @@ class TestAlphaFoldFailures:
     def test_400_is_a_bad_accession_not_a_missing_structure(
         self, transport: InstallTransport, tmp_path: Path
     ) -> None:
-        transport({"api/prediction": status_route(400, b'{"error":"Invalid identifier"}')})
+        # The UniProt route is new: see test_404_means_no_model_and_says_retrying_will_not_help.
+        transport(
+            {
+                "api/prediction": status_route(400, b'{"error":"Invalid identifier"}'),
+                **uniprot_has_entry("P04637"),
+            }
+        )
         with pytest.raises(RetrievalError) as excinfo:
             fetch.fetch_alphafold("P04637", cache_dir=tmp_path)
         assert not isinstance(excinfo.value, StructureNotFoundError)
@@ -507,7 +527,8 @@ class TestAlphaFoldFailures:
     def test_empty_prediction_list_is_not_found(
         self, transport: InstallTransport, tmp_path: Path
     ) -> None:
-        transport({"api/prediction": json_route([])})
+        # The UniProt route is new: see test_404_means_no_model_and_says_retrying_will_not_help.
+        transport({"api/prediction": json_route([]), **uniprot_has_entry("P04637")})
         with pytest.raises(StructureNotFoundError, match="no predictions"):
             fetch.fetch_alphafold("P04637", cache_dir=tmp_path)
 
@@ -1013,6 +1034,109 @@ def fake_getsequence(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     yield seen
 
 
+class TestGeneSymbolWithAccessionSyntax:
+    """``P2RY12`` is a gene; it also satisfies the UniProt accession pattern.
+
+    So do B3GAT1, H2AC11 and R3HDM1. ``resolve_uniprot_accession`` cannot tell offline and hands
+    such a name back as an accession, and ``dodo fetch P2RY12`` then failed with "AlphaFold DB
+    has no model for P2RY12" without the name ever being looked up.
+    """
+
+    SYMBOL_ROUTES: ClassVar[dict[str, Handler]] = {
+        "rest.uniprot.org/uniprotkb/P2RY12.fasta": status_route(404),
+        "rest.uniprot.org/uniprotkb/search": json_route(
+            {"results": [{"primaryAccession": "Q9H244"}]}
+        ),
+        "api/prediction/Q9H244": json_route([afdb_entry("Q9H244")]),
+        "alphafold.ebi.ac.uk/files/": body_route(MODEL_BODY),
+    }
+
+    @pytest.mark.parametrize("status", [404, 400])
+    def test_it_is_resolved_as_a_name_when_afdb_does_not_know_it(
+        self, transport: InstallTransport, tmp_path: Path, status: int
+    ) -> None:
+        """AFDB answers 400 or 404 for a name it does not know; either starts the lookup."""
+        calls = transport({"api/prediction/P2RY12": status_route(status), **self.SYMBOL_ROUTES})
+        with pytest.warns(UserWarning, match="read as a protein name"):
+            model = fetch.fetch_alphafold_model("p2ry12", cache_dir=tmp_path)
+        assert model.accession == "Q9H244"
+        assert model.path.read_bytes() == MODEL_BODY
+        assert "P2RY12" in model.notes[0] and "Q9H244" in model.notes[0]
+        assert calls.urls[0].endswith("/api/prediction/P2RY12")
+        assert calls.urls[1].endswith("/uniprotkb/P2RY12.fasta")
+        assert "query=P2RY12" in calls.urls[2]
+
+    def test_an_empty_prediction_list_starts_the_lookup_too(
+        self, transport: InstallTransport, tmp_path: Path
+    ) -> None:
+        transport({"api/prediction/P2RY12": json_route([]), **self.SYMBOL_ROUTES})
+        with pytest.warns(UserWarning):
+            assert fetch.fetch_alphafold("P2RY12", cache_dir=tmp_path).name.startswith("AF-Q9H244")
+
+    def test_a_real_accession_with_no_model_is_not_searched_for(
+        self, transport: InstallTransport, tmp_path: Path
+    ) -> None:
+        """UniProt has the entry, so the name is an accession and AFDB's answer is final."""
+        calls = transport({"api/prediction": status_route(404), **uniprot_has_entry("Q8WZ42")})
+        with pytest.raises(StructureNotFoundError, match="has no model for Q8WZ42"):
+            fetch.fetch_alphafold("Q8WZ42", cache_dir=tmp_path)
+        assert len(calls.calls) == 2
+        assert not any("search" in url for url in calls.urls)
+
+    def test_a_name_that_resolves_to_nothing_keeps_afdbs_error(
+        self, transport: InstallTransport, tmp_path: Path
+    ) -> None:
+        transport(
+            {
+                "api/prediction": status_route(404),
+                "rest.uniprot.org/uniprotkb/P2RY12.fasta": status_route(404),
+                "rest.uniprot.org/uniprotkb/search": json_route({"results": []}),
+            }
+        )
+        with pytest.raises(StructureNotFoundError, match="has no model for P2RY12"):
+            fetch.fetch_alphafold("P2RY12", cache_dir=tmp_path)
+
+    def test_uniprot_being_unreachable_keeps_afdbs_error(
+        self, transport: InstallTransport, tmp_path: Path
+    ) -> None:
+        """The lookup is a second chance, never a new way to fail."""
+        transport(
+            {
+                "api/prediction": status_route(404),
+                "rest.uniprot.org": raising_route(urllib.error.URLError("no route to host")),
+            }
+        )
+        with pytest.raises(StructureNotFoundError, match="has no model for P2RY12"):
+            fetch.fetch_alphafold("P2RY12", cache_dir=tmp_path)
+
+    def test_a_resolved_name_with_no_model_says_what_was_tried(
+        self, transport: InstallTransport, tmp_path: Path
+    ) -> None:
+        transport(
+            {
+                "api/prediction": status_route(404),
+                "rest.uniprot.org/uniprotkb/P2RY12.fasta": status_route(404),
+                "rest.uniprot.org/uniprotkb/search": json_route(
+                    {"results": [{"primaryAccession": "Q9H244"}]}
+                ),
+                **uniprot_has_entry("Q9H244"),
+            }
+        )
+        with pytest.raises(StructureNotFoundError) as excinfo:
+            fetch.fetch_alphafold("P2RY12", cache_dir=tmp_path)
+        message = str(excinfo.value)
+        assert "P2RY12" in message and "resolves to Q9H244" in message
+
+    def test_nothing_is_cached_under_the_name_that_was_not_an_accession(
+        self, transport: InstallTransport, tmp_path: Path
+    ) -> None:
+        transport({"api/prediction/P2RY12": status_route(404), **self.SYMBOL_ROUTES})
+        with pytest.warns(UserWarning):
+            fetch.fetch_alphafold("P2RY12", cache_dir=tmp_path)
+        cached = sorted(path.name for path in (tmp_path / "alphafold").iterdir())
+        assert cached == ["AF-Q9H244-F1-model_v6.pdb", "Q9H244.prediction.json"]
+
+
 class TestResolveUniprotAccession:
     def test_accession_short_circuits_without_a_request(self, transport: InstallTransport) -> None:
         calls = transport({})
@@ -1370,5 +1494,11 @@ class TestLive:
         assert path.read_text(encoding="utf-8").startswith("data_1UBQ")
 
     def test_rcsb_missing_entry(self, tmp_path: Path) -> None:
+        """An id the PDB has never issued: its four-character ids begin with 1 to 9.
+
+        This asked for ``9ZZZ`` while that was unassigned. It no longer is -- the entry was
+        deposited in January 2026 as the four-character ids ran out -- so the request
+        succeeded and the test failed with the code unchanged. ``0ZZZ`` cannot be issued.
+        """
         with pytest.raises(StructureNotFoundError):
-            fetch.fetch_pdb("9ZZZ", cache_dir=tmp_path)
+            fetch.fetch_pdb("0ZZZ", cache_dir=tmp_path)

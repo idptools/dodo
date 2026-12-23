@@ -24,6 +24,7 @@ from dodo.constants import (
     CA_CA_BOND_LENGTH,
     CA_CLASH_DISTANCE,
     CANDIDATES_PER_ANGLE,
+    CLASH_EXCLUDE_WITHIN_RESIDUES,
     backbone_angle_grid,
     flory_end_to_end,
 )
@@ -44,11 +45,13 @@ from dodo.geometry.sampling import (
     random_unit_vectors,
 )
 from dodo.geometry.transforms import (
+    _rotation_from_z_batch,
     align_frame,
     apply,
     rotation_between_vectors,
     rotation_between_vectors_batch,
     rotation_from_axis_angle,
+    superpose,
 )
 from dodo.structure import Structure
 
@@ -258,6 +261,94 @@ class TestRotationBetweenVectorsBatch:
             rotation_between_vectors_batch([0.0, 0.0, 1.0], np.zeros((4, 2)))
 
 
+class TestRotationFromZBatch:
+    """Lock the ``+z`` specialisation to the general batched rotation, byte for byte.
+
+    It replaces the general function on the walk's hottest path, and the walk is chaotic: a
+    rotation that differed in the last bit would give a different chain for the same seed. So
+    "close" is not the bar here -- ``tobytes()`` equality is, signed zeros included.
+    """
+
+    Z = np.array([0.0, 0.0, 1.0])
+
+    def _targets(self) -> np.ndarray:
+        rng = np.random.default_rng(20261221)
+        generic = rng.normal(size=(3000, 3)) * rng.choice([1e-3, 1.0, 3.81, 1e4], size=(3000, 1))
+        # Rows chosen to reach every sign-of-zero combination np.cross can produce for a +z
+        # source, and to sit a hair off the (anti)parallel threshold without crossing it.
+        awkward = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [1.0, -0.0, 0.0],
+                [-0.0, 1.0, -0.0],
+                [3.81, 0.0, -0.0],
+                [1.0, 1.0, 0.0],
+                [-1.0, 1.0, -0.0],
+                [1.0, -1.0, 1.0],
+                [-1.0, -1.0, -1.0],
+                [1e-7, 0.0, 1.0],
+                [0.0, -1e-7, -1.0],
+                [2e-8, 2e-8, 1.0],
+                [-2e-8, 2e-8, -1.0],
+            ]
+        )
+        return np.vstack([awkward, generic])
+
+    def test_matches_the_general_function_byte_for_byte(self) -> None:
+        targets = self._targets()
+        expected = rotation_between_vectors_batch(self.Z, targets)
+        assert _rotation_from_z_batch(targets).tobytes() == expected.tobytes()
+
+    def test_matches_one_row_at_a_time(self) -> None:
+        # The pipeline grows one conformer at a time, so (1, 3) is the shape that matters most.
+        for target in self._targets()[:400]:
+            row = target[None, :]
+            expected = rotation_between_vectors_batch(self.Z, row)
+            assert _rotation_from_z_batch(row).tobytes() == expected.tobytes()
+
+    def test_parallel_and_antiparallel_rows_match_the_general_function(self) -> None:
+        # These take the general function's special branches; one such row must not change
+        # what the ordinary rows around it get either.
+        rng = np.random.default_rng(3)
+        targets = np.vstack(
+            [
+                rng.normal(size=(5, 3)),
+                [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1e-10, 0.0, 1.0], [1e-10, 0.0, -5.3]],
+                rng.normal(size=(5, 3)),
+            ]
+        )
+        expected = rotation_between_vectors_batch(self.Z, targets)
+        assert _rotation_from_z_batch(targets).tobytes() == expected.tobytes()
+
+    def test_an_empty_batch_matches_the_general_function(self) -> None:
+        empty = np.zeros((0, 3))
+        assert _rotation_from_z_batch(empty).shape == (0, 3, 3)
+        assert rotation_between_vectors_batch(self.Z, empty).shape == (0, 3, 3)
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+            np.array([[1.0, 0.0, 0.0], [np.nan, 0.0, 1.0]]),
+            np.array([[np.inf, 0.0, 0.0]]),
+            np.zeros((4, 2)),
+            np.zeros(3),
+        ],
+        ids=["zero-length", "nan", "inf", "wrong-width", "one-dimensional"],
+    )
+    def test_refuses_what_the_general_function_refuses_with_the_same_message(
+        self, bad: np.ndarray
+    ) -> None:
+        with pytest.raises(GeometryError) as general:
+            rotation_between_vectors_batch(self.Z, bad)
+        with pytest.raises(GeometryError) as fast:
+            _rotation_from_z_batch(bad)
+        assert str(fast.value) == str(general.value)
+
+
 # ---------------------------------------------------------------------------
 # transforms: align_frame
 # ---------------------------------------------------------------------------
@@ -421,6 +512,293 @@ class TestApply:
             assert np.allclose(
                 np.linalg.norm(apply(coords, matrix), axis=1), np.linalg.norm(coords, axis=1)
             )
+
+
+# ---------------------------------------------------------------------------
+# transforms: superpose
+# ---------------------------------------------------------------------------
+
+
+def rotation_angle_degrees(matrix: np.ndarray) -> float:
+    """Angle of a rotation matrix about its own axis, in degrees."""
+    return float(np.degrees(np.arccos(np.clip((np.trace(matrix) - 1.0) / 2.0, -1.0, 1.0))))
+
+
+def angle_between_degrees(a: np.ndarray, b: np.ndarray) -> float:
+    """Angle between two vectors in degrees: the least any rotation taking a onto b can turn."""
+    cross = np.linalg.norm(np.cross(a, b))
+    return float(np.degrees(np.arctan2(cross, float(a @ b))))
+
+
+def kabsch_reference(
+    moving: np.ndarray, target: np.ndarray, weights: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the textbook Kabsch solution, written out independently of ``superpose``.
+
+    This is, operation for operation, what ``superpose`` did for every input before the
+    rank-deficient case was given its own branch, so it is the oracle for "full-rank input is
+    untouched" -- compared with ``array_equal``, not ``allclose``.
+    """
+    weight = np.ones(moving.shape[0]) if weights is None else np.asarray(weights, dtype=np.float64)
+    total = float(weight.sum())
+    moving_centre = (weight[:, None] * moving).sum(axis=0) / total
+    target_centre = (weight[:, None] * target).sum(axis=0) / total
+    covariance = (weight[:, None] * (moving - moving_centre)).T @ (target - target_centre)
+    u, _, vt = np.linalg.svd(covariance)
+    correction = np.eye(3)
+    correction[2, 2] = np.sign(np.linalg.det(vt.T @ u.T)) or 1.0
+    rotation = vt.T @ correction @ u.T
+    return rotation, target_centre - rotation @ moving_centre
+
+
+def weighted_residual(
+    moving: np.ndarray,
+    target: np.ndarray,
+    rotation: np.ndarray,
+    translation: np.ndarray,
+    weights: np.ndarray | None = None,
+) -> float:
+    """Weighted sum of squared distances left after applying a fit, as ``superpose`` defines it."""
+    weight = np.ones(moving.shape[0]) if weights is None else weights
+    moved = moving @ rotation.T + translation
+    return float((weight * ((moved - target) ** 2).sum(axis=1)).sum())
+
+
+class TestSuperpose:
+    def test_recovers_a_known_rigid_motion(self) -> None:
+        rng = np.random.default_rng(1)
+        for _ in range(200):
+            moving = rng.normal(size=(int(rng.integers(3, 12)), 3)) * 10.0
+            true_rotation = Rotation.random(random_state=int(rng.integers(1 << 31))).as_matrix()
+            true_translation = rng.normal(size=3) * 50.0
+            target = moving @ true_rotation.T + true_translation
+            rotation, translation = superpose(moving, target)
+            assert is_proper_rotation(rotation)
+            assert np.allclose(rotation, true_rotation, atol=1e-9)
+            assert np.allclose(translation, true_translation, atol=1e-8)
+            # The documented convention: rows @ R.T + t.
+            assert np.allclose(moving @ rotation.T + translation, target, atol=1e-8)
+
+    def test_noisy_fit_is_the_least_squares_optimum(self) -> None:
+        # Against scipy's own Kabsch (align_vectors works on centred vectors).
+        rng = np.random.default_rng(2)
+        for trial in range(200):
+            n = int(rng.integers(3, 10))
+            moving = rng.normal(size=(n, 3)) * 8.0
+            target = moving @ Rotation.random(random_state=trial).as_matrix().T
+            target = target + rng.normal(size=(n, 3)) * 0.5 + rng.normal(size=3) * 20.0
+            weights = rng.uniform(0.1, 2.0, size=n) if trial % 2 else None
+            rotation, translation = superpose(moving, target, weights=weights)
+            weight = np.ones(n) if weights is None else weights
+            centred_moving = moving - (weight[:, None] * moving).sum(axis=0) / weight.sum()
+            centred_target = target - (weight[:, None] * target).sum(axis=0) / weight.sum()
+            reference, _ = Rotation.align_vectors(centred_target, centred_moving, weights=weight)
+            best = weighted_residual(
+                centred_moving, centred_target, reference.as_matrix(), np.zeros(3), weight
+            )
+            mine = weighted_residual(moving, target, rotation, translation, weights)
+            assert mine <= best * (1.0 + 1e-9) + 1e-9
+
+    def test_a_mirrored_target_still_gets_a_proper_rotation(self) -> None:
+        # The best *orthogonal* map onto a mirror image is a reflection; returning it would
+        # invert the chirality of whatever is moved.
+        rng = np.random.default_rng(3)
+        for _ in range(200):
+            moving = rng.normal(size=(6, 3)) * 5.0
+            target = moving * np.array([1.0, 1.0, -1.0])
+            rotation, _ = superpose(moving, target)
+            assert is_proper_rotation(rotation)
+
+    def test_coplanar_points_get_a_proper_rotation_that_fits(self) -> None:
+        rng = np.random.default_rng(4)
+        for trial in range(200):
+            moving = rng.normal(size=(3, 3)) * 5.0  # three points are always coplanar
+            true_rotation = Rotation.random(random_state=trial).as_matrix()
+            target = moving @ true_rotation.T + np.array([3.0, -2.0, 7.0])
+            rotation, translation = superpose(moving, target)
+            assert is_proper_rotation(rotation)
+            assert np.allclose(moving @ rotation.T + translation, target, atol=1e-8)
+
+    def test_a_zero_weight_point_does_not_steer_the_fit(self) -> None:
+        rng = np.random.default_rng(5)
+        moving = rng.normal(size=(5, 3)) * 5.0
+        target = moving @ Rotation.random(random_state=9).as_matrix().T + 4.0
+        spoiled = target.copy()
+        spoiled[0] += 25.0
+        weights = np.array([0.0, 1.0, 1.0, 1.0, 1.0])
+        rotation, translation = superpose(moving, spoiled, weights=weights)
+        assert np.allclose((moving @ rotation.T + translation)[1:], target[1:], atol=1e-8)
+
+    def test_one_point_is_a_pure_translation(self) -> None:
+        rotation, translation = superpose(np.array([[1.0, 2.0, 3.0]]), np.array([[4.0, 6.0, 8.0]]))
+        assert np.array_equal(rotation, np.eye(3))
+        assert np.allclose(translation, [3.0, 4.0, 5.0])
+        # A bare 3-vector is accepted as one point.
+        rotation, translation = superpose(np.array([1.0, 2.0, 3.0]), np.array([4.0, 6.0, 8.0]))
+        assert np.array_equal(rotation, np.eye(3))
+        assert np.allclose(translation, [3.0, 4.0, 5.0])
+
+    # -- the rank-deficient case: two point pairs, or collinear points -------------------
+
+    def test_two_identical_pairs_give_the_identity(self) -> None:
+        # Confirmed defect: this returned a 149.5 degree rotation about the line through the
+        # two points. The fit is perfect either way, which is why nothing noticed.
+        points = np.array([[1.0, 2.0, 3.0], [7.0, -1.0, 4.0]])
+        rotation, translation = superpose(points, points.copy())
+        assert np.array_equal(rotation, np.eye(3))
+        assert np.allclose(translation, 0.0, atol=1e-12)
+
+    def test_two_identical_pairs_give_the_identity_wherever_they_are(self) -> None:
+        rng = np.random.default_rng(6)
+        for _ in range(500):
+            points = rng.normal(size=(2, 3)) * rng.choice([1.0, 30.0, 3000.0])
+            rotation, translation = superpose(points, points.copy())
+            assert np.array_equal(rotation, np.eye(3))
+            assert np.allclose(translation, 0.0, atol=1e-9)
+
+    def test_two_pairs_get_the_minimal_rotation_and_an_exact_fit(self) -> None:
+        rng = np.random.default_rng(7)
+        for _ in range(1000):
+            moving = rng.normal(size=(2, 3)) * 20.0
+            direction = rng.normal(size=3)
+            direction /= np.linalg.norm(direction)
+            # Same separation, so a rigid motion can fit both pairs exactly.
+            start = rng.normal(size=3) * 20.0
+            target = np.vstack([start, start + direction * np.linalg.norm(moving[1] - moving[0])])
+            rotation, translation = superpose(moving, target)
+            assert is_proper_rotation(rotation)
+            assert np.abs(moving @ rotation.T + translation - target).max() < 1e-9
+            needed = angle_between_degrees(moving[1] - moving[0], target[1] - target[0])
+            assert rotation_angle_degrees(rotation) == pytest.approx(needed, abs=1e-6)
+
+    def test_two_nearly_coincident_pairs_are_barely_turned(self) -> None:
+        # What the unit-placement loop feeds in: a target a fraction of an Angstrom from where
+        # the points already are. Half of these used to come back turned by more than 90 degrees.
+        rng = np.random.default_rng(8)
+        for _ in range(1000):
+            moving = rng.normal(size=(2, 3)) * 20.0
+            target = moving + rng.normal(size=(2, 3)) * 0.5
+            rotation, _ = superpose(moving, target)
+            needed = angle_between_degrees(moving[1] - moving[0], target[1] - target[0])
+            assert rotation_angle_degrees(rotation) == pytest.approx(needed, abs=1e-6)
+
+    def test_two_pairs_of_different_separation_are_aligned_and_centred(self) -> None:
+        # No rigid motion fits both points; the least-squares answer lines the two segments up
+        # on a shared midpoint, and the rotation is still the minimal one.
+        moving = np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
+        target = np.array([[10.0, 0.0, 0.0], [10.0, 6.0, 0.0]])
+        rotation, translation = superpose(moving, target)
+        moved = moving @ rotation.T + translation
+        assert np.allclose(moved, [[10.0, 1.0, 0.0], [10.0, 5.0, 0.0]], atol=1e-9)
+        assert rotation_angle_degrees(rotation) == pytest.approx(90.0, abs=1e-6)
+        assert np.allclose(rotation @ [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], atol=1e-9)
+
+    def test_a_reversed_pair_gets_a_proper_half_turn(self) -> None:
+        moving = np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
+        target = moving[::-1].copy()
+        rotation, translation = superpose(moving, target)
+        assert is_proper_rotation(rotation)
+        assert rotation_angle_degrees(rotation) == pytest.approx(180.0, abs=1e-6)
+        assert np.allclose(moving @ rotation.T + translation, target, atol=1e-9)
+
+    def test_collinear_points_get_the_minimal_rotation(self) -> None:
+        rng = np.random.default_rng(9)
+        for _ in range(500):
+            n = int(rng.integers(3, 8))
+            along = rng.normal(size=(n, 1)) * 10.0
+            source_axis, target_axis = rng.normal(size=3), rng.normal(size=3)
+            source_axis /= np.linalg.norm(source_axis)
+            target_axis /= np.linalg.norm(target_axis)
+            moving = rng.normal(size=3) * 30.0 + along * source_axis
+            target = rng.normal(size=3) * 30.0 + along * target_axis
+            rotation, translation = superpose(moving, target)
+            assert is_proper_rotation(rotation)
+            assert np.abs(moving @ rotation.T + translation - target).max() < 1e-8
+            needed = angle_between_degrees(source_axis, target_axis)
+            assert rotation_angle_degrees(rotation) == pytest.approx(needed, abs=1e-5)
+
+    def test_coincident_points_give_the_identity_and_a_translation(self) -> None:
+        # Rank zero: nothing in the moving set has a direction to rotate.
+        moving = np.tile([1.0, 2.0, 3.0], (4, 1))
+        target = np.random.default_rng(10).normal(size=(4, 3))
+        rotation, translation = superpose(moving, target)
+        assert np.array_equal(rotation, np.eye(3))
+        assert np.allclose(moving[0] + translation, target.mean(axis=0))
+
+    def test_full_rank_input_is_bit_identical_to_plain_kabsch(self) -> None:
+        # The rank-deficient branch must not touch anything it was not written for.
+        rng = np.random.default_rng(11)
+        for trial in range(2000):
+            n = int(rng.integers(3, 12))
+            moving = rng.normal(size=(n, 3)) * rng.choice([1.0, 10.0, 200.0])
+            target = rng.normal(size=(n, 3)) * rng.choice([1.0, 10.0, 200.0])
+            if trial % 4 == 0:
+                moving[:, 2] = 0.0  # coplanar: rank two, still the SVD's business
+            weights = rng.uniform(0.0, 3.0, size=n) if trial % 3 == 0 else None
+            rotation, translation = superpose(moving, target, weights=weights)
+            expected_rotation, expected_translation = kabsch_reference(moving, target, weights)
+            assert np.array_equal(rotation, expected_rotation)
+            assert np.array_equal(translation, expected_translation)
+
+    def test_points_just_off_a_line_are_still_fitted_by_the_svd(self) -> None:
+        # 0.001 A off a 10 A line is the least a PDB file can express, and it is real
+        # information about the spin: the minimal-rotation branch must not swallow it.
+        moving = np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.001, 0.0]])
+        spin = rotation_from_axis_angle([1.0, 0.0, 0.0], np.radians(70.0))
+        target = moving @ spin.T
+        rotation, translation = superpose(moving, target)
+        assert np.array_equal(rotation, kabsch_reference(moving, target)[0])
+        assert rotation_angle_degrees(rotation) == pytest.approx(70.0, abs=1e-3)
+        assert np.abs(moving @ rotation.T + translation - target).max() < 1e-9
+
+    # -- refusals ---------------------------------------------------------------------
+
+    @pytest.mark.parametrize("bad_value", [np.nan, np.inf, -np.inf])
+    @pytest.mark.parametrize("which", ["moving", "target"])
+    def test_non_finite_coordinates_raise_a_geometry_error(
+        self, which: str, bad_value: float
+    ) -> None:
+        # Confirmed defect: NaN reached the SVD, which raised numpy.linalg.LinAlgError -- not a
+        # DodoError, so nothing in the pipeline that handles a failed placement would catch it.
+        moving, target = np.eye(3), np.eye(3) + 1.0
+        (moving if which == "moving" else target)[1, 0] = bad_value
+        with pytest.raises(GeometryError, match=f"{which} contains non-finite"):
+            superpose(moving, target)
+
+    def test_non_finite_coordinates_are_refused_for_two_points_too(self) -> None:
+        with pytest.raises(GeometryError, match="non-finite"):
+            superpose(np.array([[0.0, 0.0, 0.0], [np.nan, 0.0, 0.0]]), np.zeros((2, 3)))
+
+    @pytest.mark.parametrize("bad_value", [np.nan, np.inf])
+    def test_non_finite_weights_raise(self, bad_value: float) -> None:
+        with pytest.raises(GeometryError, match="weights must be finite"):
+            superpose(np.eye(3), np.eye(3), weights=np.array([1.0, bad_value, 1.0]))
+
+    def test_mismatched_shapes_raise(self) -> None:
+        with pytest.raises(GeometryError, match="matching"):
+            superpose(np.zeros((3, 3)), np.zeros((4, 3)))
+        with pytest.raises(GeometryError, match="matching"):
+            superpose(np.zeros((3, 2)), np.zeros((3, 2)))
+
+    def test_no_points_raise(self) -> None:
+        with pytest.raises(GeometryError, match="at least one point"):
+            superpose(np.zeros((0, 3)), np.zeros((0, 3)))
+
+    def test_bad_weights_raise(self) -> None:
+        points = np.eye(3)
+        with pytest.raises(GeometryError, match="2 weights for 3 points"):
+            superpose(points, points, weights=np.ones(2))
+        with pytest.raises(GeometryError, match="non-negative"):
+            superpose(points, points, weights=np.array([1.0, -1.0, 1.0]))
+        with pytest.raises(GeometryError, match="sum to zero"):
+            superpose(points, points, weights=np.zeros(3))
+
+    def test_inputs_are_not_modified(self) -> None:
+        moving = np.random.default_rng(12).normal(size=(5, 3))
+        target = np.random.default_rng(13).normal(size=(5, 3))
+        before = moving.copy(), target.copy()
+        superpose(moving, target)
+        assert np.array_equal(moving, before[0]) and np.array_equal(target, before[1])
 
 
 # ---------------------------------------------------------------------------
@@ -1269,6 +1647,159 @@ class TestValidateCaTrace:
         assert a != b  # identity comparison, and crucially does not raise
         assert isinstance(a, TraceReport)
         assert len({a, b}) == 2
+
+
+def dense_closest_non_bonded(trace: np.ndarray) -> float:
+    """Smallest distance between two rows more than the clash exclusion apart, by brute force.
+
+    This is the arithmetic of the dense ``(n, n)`` check the walk engine used to run after
+    :func:`validate_ca_trace` -- ``np.linalg.norm`` over every pair -- kept here as the oracle
+    that check is measured against now that the engine relies on the validator alone.
+    """
+    index = np.arange(trace.shape[0])
+    apart = np.abs(index[:, None] - index[None, :]) > CLASH_EXCLUDE_WITHIN_RESIDUES
+    if not np.any(apart):
+        return float("inf")
+    distances = np.linalg.norm(trace[:, None, :] - trace[None, :, :], axis=2)
+    return float(np.min(distances[apart]))
+
+
+class TestValidateCaTraceStericCheck:
+    """The validator's steric verdict is exactly "closer than the clash distance", in numpy.
+
+    Two things depend on that. The walk engine used to follow ``validate_ca_trace`` with its own
+    dense ``(n, n)`` distance matrix and reject a conformer whose closest non-bonded pair was
+    under ``CA_CLASH_DISTANCE``; that second check cost 25% of a 4,000-residue build and 1.15
+    GB, and was removed on the claim that the validator already enforces the same condition.
+    And the engine accepts a candidate at *exactly* the clash distance, so an audit that
+    flagged such a pair -- as this one did, because a KD-tree radius query includes its
+    boundary -- rejects what the generator was right to build.
+    """
+
+    @staticmethod
+    def _steric(trace: np.ndarray) -> tuple:
+        # Bonds and angles are switched off so that only the steric verdict is under test.
+        report = validate_ca_trace(trace, bond_tolerance=1e9, angle_window=(0.0, 180.0))
+        return report.of_kind("steric_clash")
+
+    def test_agrees_with_a_dense_pairwise_check_on_every_trace(self) -> None:
+        rng = np.random.default_rng(20261221)
+        rejected_by_dense = accepted_by_dense = 0
+        for _ in range(3000):
+            n = int(rng.integers(4, 60))
+            # Steps of ~2.2 A per axis make compact traces: plenty of close non-bonded pairs,
+            # and plenty of traces with none.
+            trace = np.cumsum(rng.normal(size=(n, 3)) * rng.choice([2.2, 3.5]), axis=0)
+            dense_rejects = dense_closest_non_bonded(trace) < CA_CLASH_DISTANCE
+            rejected_by_dense += dense_rejects
+            accepted_by_dense += not dense_rejects
+            assert bool(self._steric(trace)) == dense_rejects
+        # Both verdicts have to occur for the loop above to have tested anything.
+        assert rejected_by_dense > 500 and accepted_by_dense > 100
+
+    def test_agrees_with_dense_arithmetic_within_ulps_of_the_clash_distance(self) -> None:
+        # The validator finds pairs with a KD-tree, whose distance arithmetic is not numpy's.
+        # Place the one non-bonded pair of a four-residue trace within 4 ulps of the boundary,
+        # in random orientations and at random offsets from the origin, and require the verdict
+        # to be numpy's on every one: flagged when numpy puts the pair inside, clear when numpy
+        # puts it exactly on the boundary or outside.
+        rng = np.random.default_rng(7)
+        eps = np.finfo(np.float64).eps
+        inside = on_or_outside = 0
+        for _ in range(4000):
+            start = rng.normal(size=3) * rng.choice([1.0, 30.0, 500.0])
+            unit = rng.normal(size=3)
+            unit /= np.linalg.norm(unit)
+            separation = CA_CLASH_DISTANCE * (1.0 + int(rng.integers(-4, 5)) * eps)
+            trace = np.array(
+                [
+                    start,
+                    start + np.array([1000.0, 0.0, 0.0]),
+                    start + np.array([0.0, 1000.0, 0.0]),
+                    start + unit * separation,
+                ]
+            )
+            dense_rejects = dense_closest_non_bonded(trace) < CA_CLASH_DISTANCE
+            inside += dense_rejects
+            on_or_outside += not dense_rejects
+            assert bool(self._steric(trace)) == dense_rejects
+        assert inside > 1000 and on_or_outside > 1000
+
+    def test_a_pair_exactly_at_the_clash_distance_is_clear(self) -> None:
+        # Confirmed defect: this was reported as "residues 0 and 3 are 3.200 A apart, closer
+        # than the 3.20 A clash distance". The walk accepts a candidate at exactly the
+        # distance, so the audit of the walk has to as well.
+        trace = np.array(
+            [[0.0, 0.0, 0.0], [3.81, 0.0, 0.0], [3.81, 3.81, 0.0], [0.0, CA_CLASH_DISTANCE, 0.0]]
+        )
+        assert dense_closest_non_bonded(trace) == CA_CLASH_DISTANCE
+        assert not self._steric(trace)
+        # One ulp closer and it is a clash.
+        trace[3, 1] = np.nextafter(CA_CLASH_DISTANCE, 0.0)
+        assert len(self._steric(trace)) == 1
+
+    def test_the_reported_separation_is_the_one_the_verdict_was_made_on(self) -> None:
+        trace = np.array([[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [0.0, 50.0, 0.0], [1.0, 2.0, 2.0]])
+        (violation,) = self._steric(trace)
+        assert violation.value == 3.0
+        assert violation.low == CA_CLASH_DISTANCE
+        assert violation.residue_index == 0
+        assert "residues 0 and 3 are 3.000 A apart" in violation.message
+        assert f"closer than the {CA_CLASH_DISTANCE:.2f} A clash distance" in violation.message
+
+    def test_a_hair_inside_the_distance_does_not_read_as_a_contradiction(self) -> None:
+        # 3.19999... A against 3.20 A must not be printed as "3.200 A apart, closer than the
+        # 3.20 A clash distance".
+        inside = CA_CLASH_DISTANCE * (1.0 - 1e-9)
+        trace = np.array([[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [0.0, 50.0, 0.0], [inside, 0.0, 0.0]])
+        (violation,) = self._steric(trace)
+        words = violation.message.split()
+        shown = float(words[words.index("are") + 1])
+        bound = float(words[words.index("the") + 1])
+        assert shown < bound
+
+    def test_clashes_are_listed_in_residue_order(self) -> None:
+        # Residues 9, 5 and 7 all sit on top of residue 0, and residue 8 on top of residue 1.
+        # 5 and 9 therefore clash with each other too; 5/7 and 7/9 are two apart and exempt.
+        trace = np.zeros((10, 3))
+        trace[:, 0] = 100.0 * np.arange(10)
+        for partner, onto in ((9, 0), (5, 0), (7, 0), (8, 1)):
+            trace[partner] = trace[onto] + [0.5, 0.0, 0.0]
+        pairs = []
+        for violation in self._steric(trace):
+            words = violation.message.split()
+            pairs.append((int(words[1]), int(words[3])))
+        assert pairs == [(0, 5), (0, 7), (0, 9), (1, 8), (5, 9)]
+
+    def test_the_clash_distance_and_the_exclusion_can_be_set(self) -> None:
+        trace = np.array([[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [0.0, 50.0, 0.0], [3.0, 0.0, 0.0]])
+        quiet = {"bond_tolerance": 1e9, "angle_window": (0.0, 180.0)}
+        assert validate_ca_trace(trace, **quiet).of_kind("steric_clash")
+        assert not validate_ca_trace(trace, clash_distance=2.9, **quiet).of_kind("steric_clash")
+        assert not validate_ca_trace(trace, clash_distance=0.0, **quiet).of_kind("steric_clash")
+        assert not validate_ca_trace(trace, exclude_within=3, **quiet).of_kind("steric_clash")
+        # With no exclusion even a bonded pair this close would count.
+        folded = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        assert validate_ca_trace(folded, exclude_within=0, **quiet).of_kind("steric_clash")
+
+    def test_a_non_finite_row_is_left_out_of_the_steric_check(self) -> None:
+        trace = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [np.nan, 0.0, 0.0],
+                [0.0, 50.0, 0.0],
+                [50.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ]
+        )
+        clashes = self._steric(trace)
+        assert [(v.residue_index, v.value) for v in clashes] == [(0, 1.0)]
+
+    def test_bonded_and_next_nearest_neighbours_are_never_a_clash(self) -> None:
+        # Three residues folded onto each other: i/i+1 and i/i+2 pairs only, all exempt.
+        trace = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]])
+        assert dense_closest_non_bonded(trace) == float("inf")
+        assert not self._steric(trace)
 
 
 # ---------------------------------------------------------------------------

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -929,11 +929,11 @@ def test_experimental_fixture_findings_are_small_and_local() -> None:
     assert report.of_kind("chain_break") == ()
 
 
-def test_pdb_and_cif_of_the_same_structure_agree() -> None:
+def test_pdb_and_cif_of_the_same_structure_agree(cif_from_pdb: Callable[[str], Path]) -> None:
     """The two readers must produce geometry the validator cannot tell apart."""
     for stem in ("6kn7", "arf19", "p300"):
         from_pdb = validate_bonds(read_structure(DATA / f"{stem}.pdb"))
-        from_cif = validate_bonds(read_structure(DATA / f"{stem}.cif"))
+        from_cif = validate_bonds(read_structure(cif_from_pdb(stem)))
         assert from_pdb.n_bonds_checked == from_cif.n_bonds_checked, stem
         assert [v.message for v in from_pdb.violations] == [
             v.message for v in from_cif.violations
@@ -1048,3 +1048,353 @@ def test_rebuild_output_is_measured_not_assumed(rebuilt_dnmt3a: list[Structure])
     stats = report.distribution()
     assert stats["ca_ca"]["p99"] < 0.05, stats["ca_ca"]
     assert abs(stats["intra_residue"]["mean"]) < 0.01, stats["intra_residue"]
+
+
+# ---------------------------------------------------------------------------
+# Regressions from the December 2026 review: seams, numbering gaps, describe() limits
+# ---------------------------------------------------------------------------
+
+
+def junction(
+    c_n: float,
+    *,
+    ca_ca: float = CA_CA_BOND_LENGTH,
+    numbers: tuple[int, int] = (1, 2),
+) -> Structure:
+    """Two glycines whose C(1)-N(2) and CA(1)-CA(2) distances are chosen independently.
+
+    ``two_glycines`` lays the residues out on a line, so stretching its peptide bond drags the
+    alpha carbons apart with it. A seam is exactly the case where they do NOT move together --
+    the trace is intact and only the C-N bond is long -- so this builds it in the plane instead:
+    CA(2) on a circle of radius ``ca_ca`` about CA(1), and N(2) on the line through CA(2) and
+    C(1), towards C(1) or away from it, whichever puts it ``c_n`` from C(1).
+    """
+    first = dict(glycine())
+    carbon_1 = np.array(first["C"], dtype=float)
+    ca_c = float(carbon_1[0])
+    n_ca = reference_length("GLY", "CA", "N")
+
+    for sign in (1.0, -1.0):  # N(2) between CA(2) and C(1), or on the far side of CA(2)
+        reach = c_n + sign * n_ca  # the C(1)-CA(2) distance this arrangement needs
+        cosine = (ca_c**2 + ca_ca**2 - reach**2) / (2.0 * ca_c * ca_ca)
+        if reach > 0.0 and -1.0 <= cosine <= 1.0:
+            break
+    else:  # pragma: no cover - a test asked for a geometry that cannot exist
+        raise AssertionError(f"no planar junction has C-N {c_n} and CA-CA {ca_ca}")
+
+    angle = math.acos(cosine)
+    alpha_2 = ca_ca * np.array([math.cos(angle), math.sin(angle), 0.0])
+    towards_c1 = (carbon_1 - alpha_2) / np.linalg.norm(carbon_1 - alpha_2)
+    nitrogen_2 = alpha_2 + sign * n_ca * towards_c1
+    # The rest of residue 2 continues away from its own nitrogen, so nothing folds back on it.
+    forward = (alpha_2 - nitrogen_2) / n_ca
+    sideways = np.array([-forward[1], forward[0], 0.0])
+    carbon_2 = alpha_2 + reference_length("GLY", "C", "CA") * forward
+    oxygen_2 = carbon_2 + reference_length("GLY", "C", "O") * (
+        math.cos(math.radians(60.0)) * forward + math.sin(math.radians(60.0)) * sideways
+    )
+    second = {
+        "N": nitrogen_2.tolist(),
+        "CA": alpha_2.tolist(),
+        "C": carbon_2.tolist(),
+        "O": oxygen_2.tolist(),
+    }
+    structure = build([("GLY", first, "A", numbers[0]), ("GLY", second, "A", numbers[1])])
+    measured_c_n = float(np.linalg.norm(nitrogen_2 - carbon_1))
+    measured_ca_ca = float(np.linalg.norm(alpha_2))
+    assert abs(measured_c_n - c_n) < 1e-9, "the builder must deliver the distance it was asked for"
+    assert abs(measured_ca_ca - ca_ca) < 1e-9
+    return structure
+
+
+def as_seam(structure: Structure) -> Structure:
+    """Mark residue 0 as a folded domain DODO moved and residue 1 as a region it generated."""
+    from dodo.structure import Domain, DomainKind, Span
+
+    structure.chains[0].domains = [
+        Domain(structure, Span(0, 1), DomainKind.FOLDED, placed=True),
+        Domain(structure, Span(1, 2, n_anchor=0), DomainKind.IDR, rebuilt=True, placed=True),
+    ]
+    return structure
+
+
+def as_one_generated_region(structure: Structure) -> Structure:
+    """Mark the whole chain as one region DODO generated."""
+    from dodo.structure import Domain, DomainKind, Span
+
+    structure.chains[0].domains = [
+        Domain(structure, Span(0, structure.n_residues), DomainKind.IDR, rebuilt=True, placed=True)
+    ]
+    return structure
+
+
+class TestSeamExemptionIsBounded:
+    """A strained seam is tolerated; a detached region is not.
+
+    The exemption had no upper bound: any C-N distance at all between a generated residue and
+    an input one was a ``"seam"``, which does not count against ``ok``. A rebuilt region
+    translated 300 A from both of its anchors therefore validated as ok.
+    """
+
+    def test_the_bound_is_the_longest_bond_the_writer_draws(self) -> None:
+        from dodo.validate.bonds import SEAM_MAX_LENGTH
+        from dodo.validate.conect import MAX_BOND_LENGTH
+
+        assert SEAM_MAX_LENGTH == MAX_BOND_LENGTH
+        assert pytest.approx(1.3 * CA_CA_BOND_LENGTH + 0.005) == SEAM_MAX_LENGTH
+        # The CHANGELOG's record of real strained seams, "2.6-4.3 A C-N gaps", sits inside it.
+        assert SEAM_MAX_LENGTH > 4.3
+
+    @pytest.mark.parametrize("c_n", [2.6, 3.5, 4.0, 4.3])
+    def test_a_strained_seam_is_reported_and_does_not_invalidate(self, c_n: float) -> None:
+        report = validate_bonds(as_seam(junction(c_n)))
+
+        seams = report.of_kind("seam")
+        assert len(seams) == 1, report.describe()
+        assert seams[0].provenance == "seam"
+        assert seams[0].measured == pytest.approx(c_n)
+        assert report.ok
+        assert report.of_kind("chain_break") == ()
+
+    def test_just_inside_the_bound_is_still_a_seam(self) -> None:
+        from dodo.validate.bonds import SEAM_MAX_LENGTH
+
+        report = validate_bonds(as_seam(junction(SEAM_MAX_LENGTH - 0.01)))
+        assert len(report.of_kind("seam")) == 1
+        assert report.ok
+
+    def test_just_past_the_bound_is_a_chain_break_that_counts(self) -> None:
+        from dodo.validate.bonds import SEAM_MAX_LENGTH
+
+        report = validate_bonds(as_seam(junction(SEAM_MAX_LENGTH + 0.01)))
+
+        assert report.of_kind("seam") == ()
+        breaks = report.of_kind("chain_break")
+        assert len(breaks) == 1, report.describe()
+        assert breaks[0].provenance == "rebuilt", "a detached region is DODO's to answer for"
+        assert "not attached" in breaks[0].message
+        assert not report.ok
+
+    @pytest.mark.parametrize("shift", [30.0, 300.0])
+    def test_a_region_carried_far_from_its_anchor_is_invalid(self, shift: float) -> None:
+        """The reported case: the generated residue translated bodily away from its neighbour."""
+        structure = as_seam(junction(1.33))
+        structure.xyz[structure.atom_slice_for_residues(1, 2)] += np.array([0.0, 0.0, shift])
+
+        report = validate_bonds(structure)
+
+        assert not report.ok
+        assert report.of_kind("seam") == ()
+        assert len(report.of_kind("chain_break")) == 1
+
+    def test_a_seam_whose_alpha_carbons_have_come_apart_is_invalid(self) -> None:
+        """C and N can still be within the bound while the trace itself is broken.
+
+        A region shifted by a few Angstroms: C-N 3.5 A, well inside the seam bound, but the alpha
+        carbons 6 A apart where DODO builds 3.81. The virtual bond used to be skipped wherever
+        both peptide atoms existed, so nothing checked the connection at all.
+        """
+        report = validate_bonds(as_seam(junction(3.5, ca_ca=6.0)))
+
+        assert len(report.of_kind("seam")) == 1
+        virtual = report.of_class("ca_ca")
+        assert len(virtual) == 1, report.describe()
+        assert virtual[0].measured == pytest.approx(6.0)
+        assert virtual[0].provenance == "rebuilt"
+        assert "come away from its neighbour" in virtual[0].message
+        assert not report.ok
+
+    def test_the_virtual_bond_is_measured_at_a_seam_and_passes_when_intact(self) -> None:
+        report = validate_bonds(as_seam(junction(3.5)))
+        assert report.n_ca_ca_checked == 1
+        assert report.of_class("ca_ca") == ()
+
+    def test_a_closed_junction_still_skips_the_virtual_bond(self) -> None:
+        """Only a seam hands the check back to the virtual bond; a real peptide bond keeps it."""
+        report = validate_bonds(as_seam(junction(1.33)))
+        assert report.ok, report.describe()
+        assert report.n_ca_ca_checked == 0
+        assert report.n_ca_ca_skipped_peptide == 1
+
+    def test_without_provenance_the_same_geometry_is_a_chain_break(self) -> None:
+        report = validate_bonds(junction(4.0))
+        assert report.of_kind("seam") == ()
+        assert len(report.of_kind("chain_break")) == 1
+        assert not report.ok
+
+    def test_two_generated_residues_never_make_a_seam(self) -> None:
+        """A seam is a generated residue against an input one. Two generated ones is a break."""
+        report = validate_bonds(as_one_generated_region(junction(4.0)))
+        assert report.of_kind("seam") == ()
+        assert len(report.of_kind("chain_break")) == 1
+
+
+class TestJunctionsDodoBuiltAcrossANumberingGap:
+    """Residue numbering describes the input's gaps, not the bonds DODO built.
+
+    Inside one generated region every consecutive pair is a bond DODO made. Pairs that were not
+    consecutive in the file's numbering used to be skipped regardless, so a region rebuilt
+    straight across a gap could be pulled 25 A apart there and still validate.
+    """
+
+    def test_a_gap_inside_one_generated_region_is_checked(self) -> None:
+        report = validate_bonds(as_one_generated_region(junction(1.33, numbers=(499, 521))))
+
+        assert report.ok, report.describe()
+        assert report.n_peptide_checked == 1
+        assert report.n_sequence_gaps == 0
+        assert any("lie inside one region DODO generated" in note for note in report.notes)
+
+    def test_a_break_there_is_reported(self) -> None:
+        structure = as_one_generated_region(junction(1.33, numbers=(499, 521)))
+        structure.xyz[structure.atom_slice_for_residues(1, 2)] += np.array([0.0, 0.0, 25.0])
+
+        report = validate_bonds(structure)
+
+        breaks = report.of_kind("chain_break")
+        assert len(breaks) == 1, report.describe()
+        assert breaks[0].provenance == "rebuilt"
+        assert breaks[0].residue_labels == ("A:GLY499", "A:GLY521")
+        assert "numbered consecutively" not in breaks[0].message, "499 and 521 are not"
+        assert "one region DODO generated" in breaks[0].message
+        assert not report.ok
+
+    def test_a_stretched_bond_there_is_reported(self) -> None:
+        report = validate_bonds(as_one_generated_region(junction(1.60, numbers=(499, 521))))
+        assert len(report.of_class("peptide")) == 1
+        assert not report.ok
+
+    def test_a_gap_between_two_separately_generated_regions_is_still_a_gap(self) -> None:
+        """Two regions are two builds. Nothing says DODO bonded the end of one to the other."""
+        from dodo.structure import Domain, DomainKind, Span
+
+        structure = junction(1.33, numbers=(499, 521))
+        structure.xyz[structure.atom_slice_for_residues(1, 2)] += np.array([0.0, 0.0, 25.0])
+        structure.chains[0].domains = [
+            Domain(structure, Span(0, 1), DomainKind.IDR, rebuilt=True, placed=True),
+            Domain(structure, Span(1, 2), DomainKind.IDR, rebuilt=True, placed=True),
+        ]
+
+        report = validate_bonds(structure)
+
+        assert report.ok, report.describe()
+        assert report.n_sequence_gaps == 1
+        assert report.n_peptide_checked == 0
+
+    def test_a_gap_next_to_input_geometry_is_still_a_gap(self) -> None:
+        structure = as_seam(junction(1.33, numbers=(499, 521)))
+        structure.xyz[structure.atom_slice_for_residues(1, 2)] += np.array([0.0, 0.0, 25.0])
+        report = validate_bonds(structure)
+        assert report.ok, report.describe()
+        assert report.n_sequence_gaps == 1
+
+    def test_a_gap_in_a_file_with_no_regions_is_still_a_gap(self) -> None:
+        structure = junction(1.33, numbers=(499, 521))
+        structure.xyz[structure.atom_slice_for_residues(1, 2)] += np.array([0.0, 0.0, 25.0])
+        report = validate_bonds(structure)
+        assert report.ok, report.describe()
+        assert report.n_sequence_gaps == 1
+
+    def test_a_ca_only_region_across_a_gap_is_checked_on_its_virtual_bond(self) -> None:
+        structure = ca_only_chain(4)
+        structure.residue_number[2:] += 20
+        as_one_generated_region(structure)
+        assert validate_bonds(structure).ok
+
+        structure.xyz[structure.ca_indices[2:]] += np.array([10.0, 0.0, 0.0])
+        report = validate_bonds(structure)
+        assert len(report.of_class("ca_ca")) == 1, report.describe()
+        assert not report.ok
+
+
+class TestProvenanceIsRecorded:
+    def test_a_structure_with_regions_knows_its_provenance(self) -> None:
+        assert validate_bonds(as_seam(junction(1.33))).provenance_known
+
+    def test_a_structure_without_regions_does_not(self) -> None:
+        assert not validate_bonds(junction(1.33)).provenance_known
+
+    def test_a_built_glycine_between_backbone_only_residues_is_inferred_as_built(self) -> None:
+        """Glycine cannot show DODO's signature, so it takes its neighbours' answer.
+
+        ALA-GLY-GLY-ALA with bare backbones, as a rebuilt region reads from a file: the two
+        alanines lack their CB and so are visibly built; the glycines are complete either way.
+        """
+        gly = dict(glycine())
+
+        def shifted(dx: float) -> AtomSpec:
+            return {name: [xyz[0] + dx, xyz[1], xyz[2]] for name, xyz in gly.items()}
+
+        structure = build(
+            [
+                ("ALA", shifted(0.0), "A", 1),
+                ("GLY", shifted(10.0), "A", 2),
+                ("GLY", shifted(20.0), "A", 3),
+                ("ALA", shifted(30.0), "A", 4),
+            ]
+        )
+        report = validate_bonds(structure)
+        assert report.incomplete_residues == frozenset({0, 3})
+        assert report.likely_built_residues == frozenset({0, 1, 2, 3})
+
+    def test_a_glycine_among_complete_residues_is_not_inferred_as_built(self) -> None:
+        structure = build(
+            [
+                ("ALA", residue_at_reference("ALA"), "A", 1),
+                ("GLY", glycine((20.0, 0.0, 0.0)), "A", 2),
+                (
+                    "ALA",
+                    {k: [v[0] + 40.0, v[1], v[2]] for k, v in residue_at_reference("ALA").items()},
+                    "A",
+                    3,
+                ),
+            ]
+        )
+        report = validate_bonds(structure)
+        assert report.incomplete_residues == frozenset()
+        assert report.likely_built_residues == frozenset()
+
+    def test_the_inference_does_not_cross_a_chain_boundary(self) -> None:
+        gly = dict(glycine())
+        far = {name: [xyz[0] + 50.0, xyz[1], xyz[2]] for name, xyz in gly.items()}
+        structure = build([("ALA", gly, "A", 1), ("GLY", far, "B", 1)])
+        report = validate_bonds(structure)
+        assert report.incomplete_residues == frozenset({0})
+        assert report.likely_built_residues == frozenset({0})
+
+
+class TestDescribeLimit:
+    """``describe(n)`` lists at most n findings and counts the rest correctly, for every n."""
+
+    def test_the_remainder_is_what_was_not_listed(self) -> None:
+        report = validate_bonds(broken_structure())
+        total = len(report.violations)
+        assert total == 3, "the fixture is expected to carry three findings"
+        for shown in range(total + 2):
+            described = report.describe(max_violations=shown)
+            listed = sum(1 for line in described.splitlines() if line.startswith("  - The "))
+            assert listed == min(shown, total)
+            hidden = total - listed
+            assert (f"and {hidden} more violation(s)" in described) == (hidden > 0)
+
+    def test_none_lists_everything(self) -> None:
+        report = validate_bonds(broken_structure())
+        described = report.describe(max_violations=None)
+        listed = sum(1 for line in described.splitlines() if line.startswith("  - The "))
+        assert listed == len(report.violations) == 3
+        assert "more violation(s)" not in described
+
+    @pytest.mark.parametrize("bad", [-1, -10])
+    def test_a_negative_limit_is_rejected_not_miscounted(self, bad: int) -> None:
+        """``describe(-1)`` used to slice off the LAST finding and report one too many hidden."""
+        from dodo.exceptions import InvalidParameterError
+
+        report = validate_bonds(broken_structure())
+        with pytest.raises(InvalidParameterError, match="max_violations must be zero or more"):
+            report.describe(max_violations=bad)
+
+    def test_a_non_integer_limit_is_rejected(self) -> None:
+        from dodo.exceptions import InvalidParameterError
+
+        with pytest.raises(InvalidParameterError, match="non-negative integer"):
+            validate_bonds(broken_structure()).describe(max_violations=2.5)  # type: ignore[arg-type]

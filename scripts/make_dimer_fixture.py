@@ -40,7 +40,10 @@ DESTINATION = ROOT / "tests" / "data" / "structures" / "dnmt3a_dimer.pdb"
 
 
 def main() -> None:
-    lines = [line for line in SOURCE.read_text().splitlines(keepends=True) if line.startswith("ATOM")]
+    """Generate the deterministic two-chain DNMT3A fixture."""
+    lines = [
+        line for line in SOURCE.read_text().splitlines(keepends=True) if line.startswith("ATOM")
+    ]
     structure = read_structure(SOURCE)
     assign_regions(structure)
 
@@ -71,7 +74,11 @@ def main() -> None:
 
     def rewrite(coords: np.ndarray, chain_id: str) -> list[str]:
         return [
-            line[:21] + chain_id + line[22:30] + "{:8.3f}{:8.3f}{:8.3f}".format(*coords[i]) + line[54:]
+            line[:21]
+            + chain_id
+            + line[22:30]
+            + "{:8.3f}{:8.3f}{:8.3f}".format(*coords[i])
+            + line[54:]
             for i, line in enumerate(lines)
         ]
 
@@ -79,7 +86,8 @@ def main() -> None:
         handle.write(
             f"REMARK   DODO test fixture: two copies of dnmt3a.pdb, chain B rotated 180 deg\n"
             f"REMARK   about x and translated {high:.3f} A along +y so the two C-terminal\n"
-            f"REMARK   folded domains approach to {approach:.3f} A. See scripts/{Path(__file__).name}.\n"
+            f"REMARK   folded domains approach to {approach:.3f} A. See "
+            f"scripts/{Path(__file__).name}.\n"
         )
         handle.writelines(rewrite(structure.xyz, "A"))
         handle.write("TER\n")

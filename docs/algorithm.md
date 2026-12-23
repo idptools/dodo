@@ -32,9 +32,10 @@ geometry DODO *generated* from geometry it *inherited* — see {doc}`validation`
 This is the step that is easy to miss, and an earlier version of the v2 rewrite missed it entirely.
 
 AlphaFold has no way to know how far apart two domains should sit when a disordered linker joins
-them, so it packs them far closer than the linker's sequence implies. Measured on real models,
-**2–3.6× closer**. On p300, a 151-residue linker connects domains sitting 26.1 Å apart, where the
-predicted end-to-end distance for that sequence is 94.9 Å.
+them, so it packs them far closer than the linker's sequence implies. Measured on the five
+connecting linkers of dnmt3a, arf19 and p300, **2.0–5.9× closer**. On p300, a 151-residue linker
+connects domains sitting 26.1 Å apart, where the predicted end-to-end distance for that sequence
+is 94.9 Å.
 
 Skip step 3 and the linker gets built into a 26 Å gap. The result is a compact blob wedged between
 two domains — which is not what the sequence says, and is arguably worse than the spaghetti it
@@ -44,6 +45,11 @@ Domains are placed by orienting each toward the next, perturbing the orientation
 arrangements that clash. Internal geometry is verified to survive the motion: `verify_rigid` asserts
 each atom's distance to the domain centroid is unchanged to within 1e-6 Å, and the measured drift is
 around 1e-13 Å — floating-point noise rather than deformation.
+
+What moves is a **rigid unit**, not always a single domain. In a complex, folded domains that pack
+against each other across chains are grouped and move together or not at all, and for an
+experimental structure nothing that arrived with coordinates moves. A single chain with nothing
+holding its domains together is the case described above. See {doc}`guide`.
 
 ## Why loops get no dimension prediction
 
@@ -91,14 +97,16 @@ Alternatives, selectable with `-s` / `strategy=`:
   is DODO's validated default.
 
 `auto`
-: `density` for all-atom input, `contact` for CA-only input, where a pair count cannot be compared
-  against the tuned threshold. It reports which it chose. It deliberately never picks `plddt`.
+: `density` for all-atom input, `contact` for input with no side chains, where a pair count cannot
+  be compared against the tuned threshold. The choice is made chain by chain, and it reports
+  whenever it chose `contact`. It deliberately never picks `plddt`.
 
 `preset`
 : Identify nothing; build the regions already attached to the structure. See {doc}`guide`.
 
 Every assignment keeps its score profile and threshold, so a boundary you disagree with can be
-audited rather than just re-run with different numbers.
+audited rather than just re-run with different numbers. Scores are smoothed within a chain, never
+across the boundary between two chains.
 
 ## What the disordered regions are built with
 
@@ -112,6 +120,23 @@ across three structures at four seeds, that ladder caused 69 of 79 steric clashe
 zero region failures, so it was deleted. If a region genuinely cannot be built at 3.20 Å, DODO
 reports the failure and leaves the input coordinates alone.
 
+3.20 Å is itself a limit worth knowing. It is the closest two non-neighbouring alpha carbons may
+come, and two alpha carbons that close can carry backbone atoms closer together than real
+structures show; most of the steric clashes left in a fresh rebuild come from it. The walk also
+knows nothing about the sequence beyond its length: there is no proline-specific geometry and no
+cis peptide.
+
+**The ends are placed, not sampled.** Where a region meets a folded domain, the folded residue's
+own backbone atoms dictate where the neighbouring rebuilt residue goes — exactly, after a folded
+residue; on a small circle, before one — so those residues are pinned there and the walk builds
+what lies between. A region with both ends fixed has to *close*: its last free residues must
+arrive at the far pin with the right bond length and angle. Each candidate position is therefore
+weighted by the probability that a free chain continuing from it lands on the far anchor in
+exactly the bonds that are left (the tables ship with `dodo.engines.closure`). The schedule this
+replaced got the chain there with a sharp kink at the closing residue. Measured over the 96 loops
+and connecting IDRs of dnmt3a, arf19 and p300 at seeds 0–11, the pseudo-angle at the three
+residues before the far pin averages 125.8°, 131.6° and 126.8°, against 125.6° mid-chain.
+
 Each model in a multi-model run draws its own target from the physical distribution
 P(R) ∝ R²exp(−3R²/2⟨R²⟩), so an ensemble genuinely varies in size. Folded domains are positioned
 once and held fixed across every model, so a viewer flicking between frames sees only the
@@ -120,12 +145,13 @@ disordered regions move.
 ## What comes next
 
 Shipped, and where the effort has gone: the alpha-carbon approach itself, and backbone building
-(N, C, O) for rebuilt regions — on by default, held out against all-atom simulation at N 0.16 Å,
-C 0.22 Å, O 0.63 Å, with every bond length inside a region exact. The peptide-plane lookup is keyed
-on five consecutive alpha carbons, worth 5.1% on C and 3.8% on N over the four-carbon form.
-Folded-domain C/N/O atoms now constrain the boundary alpha carbons during generation, so the seam
-peptide bonds are exact without moving the folded domain. `--no-backbone` returns alpha-carbon-only
-output from the same seam-compatible trace.
+(N, C, O) for rebuilt regions — on by default, held out against all-atom simulation at N 0.13 Å,
+C 0.17 Å, O 0.48 Å, with every bond length inside a region exact. The peptide-plane lookup is keyed
+on five consecutive alpha carbons, worth 2.0% on C and 2.1% on N over the four-carbon form.
+The first and last residue of a rebuilt region are pinned where the folded domain's own atoms
+put them, so the seam peptides are planar and trans without moving the folded domain.
+`--no-backbone` returns alpha-carbon-only output from the same trace. The same backbone step runs
+on its own, on any alpha-carbon model or trajectory, as `dodo add-backbone`.
 
 Still ahead, in priority order:
 

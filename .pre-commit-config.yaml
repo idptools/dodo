@@ -35,6 +35,14 @@ repos:
     hooks:
       - id: mypy
         files: ^src/dodo/
-        additional_dependencies: [numpy>=1.24]
-        # scipy ships no usable stubs for strict mode; pyproject already excludes it.
+        # The hook runs in its own environment, which holds mypy and what is listed here and
+        # nothing else, so this list has to be everything the strict run needs that pyproject
+        # does not excuse with ignore_missing_imports:
+        #   numpy       the package's own types; same floor as [project.dependencies]
+        #   types-tqdm  tqdm ships no annotations, and without its stubs strict mode fails on
+        #               `from tqdm.auto import tqdm` in construct/pipeline.py
+        # scipy, numba, sparrow, getSequence and xtclib are excused in pyproject and are not
+        # needed. tests/unit/test_supported_versions.py keeps this list in step with the
+        # stub packages the `test` extra installs for CI's own mypy run.
+        additional_dependencies: ["numpy>=2.0", "types-tqdm"]
         args: [--config-file=pyproject.toml]

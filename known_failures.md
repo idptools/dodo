@@ -1,5 +1,32 @@
 # Known failures on the human proteome
 
+> **Note added 2026-12-22: the tables below predate three changes.** They record the full run
+> of 2026-08-19 and have not been re-measured; nothing in them has been edited. The code has
+> since changed in ways that move every seeded output, so the specific structures, residues and
+> counts listed here should not be expected to reproduce on the current code:
+>
+> - **Seams (sections 1 and 3).** The first and last residue of a rebuilt region are now pinned
+>   to the folded residue beside them, and closing regions are steered differently, so the
+>   conformers behind the contacts in section 1 and the clash counts in section 3 are no longer
+>   the ones DODO builds.
+> - **The relaxed clash pass (section 2).** A region used to be retried with its anchors'
+>   backbone atoms exempt when the strict pass failed; with pins that pass is almost never
+>   reached, and the order in which a failing region gives things up is different, so the list
+>   of blocked regions and their causes may differ.
+> - **The validator's clash rule (sections 1 and 3).** Clashes are now excluded by bond count
+>   rather than by residue adjacency, so "introduced clashes" counted today is not the same
+>   quantity as in section 3, and can be higher for the same coordinates.
+>
+> The most recent measurement is a **sample, not a full run**: 600 structures drawn at random
+> from the same proteome, rebuilt at two seeds on the code before and after these changes. At
+> seed 0, before → after: regions left unbuilt 2 → 0 of 1,608; regions needing the relaxed
+> pass 1,538 → 0; atom pairs under 1.0 Å involving a rebuilt atom 0 → 0; severe clashes (under
+> 2.2 Å, non-adjacent residues, a rebuilt atom involved) 137 → 75; peptide bonds off by more
+> than 0.05 Å 24 → 0 of 164,584; seams with omega more than 30° from trans 1,381 of 2,126 → 0
+> of 2,129. Seed 1 agrees (2 regions relaxed, 79 severe clashes). The table is in
+> `docs/validation.md`. A sample of 600 cannot say what became of the 12, 49 and 3 structures
+> listed below; only a full run can.
+
 Every structure DODO does not handle cleanly, kept so the next person does not have to
 rediscover them. Generated from a full run over the AlphaFold human proteome —
 **23,587 structures**, seed 0, backbone on (the default) — on 2026-08-19.

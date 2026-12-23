@@ -8,7 +8,9 @@ assert that there is now one of each and that the derived helpers agree with the
 
 from __future__ import annotations
 
+import ast
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -170,13 +172,6 @@ class TestBackboneAngles:
 
 
 class TestClashDistances:
-    def test_relaxation_ladder_is_descending(self) -> None:
-        ladder = C.CLASH_RELAXATION_LADDER
-        assert list(ladder) == sorted(ladder, reverse=True)
-
-    def test_ladder_starts_at_the_nominal_clash_distance(self) -> None:
-        assert C.CLASH_RELAXATION_LADDER[0] == C.CA_CLASH_DISTANCE
-
     def test_clash_distance_is_below_bond_length(self) -> None:
         """Otherwise every bonded pair registers as a clash regardless of exclusion."""
         assert C.CA_CLASH_DISTANCE < C.CA_CA_BOND_LENGTH
@@ -202,14 +197,71 @@ class TestElementData:
         assert C.THREE_TO_ONE["SEP"] == "S"
         assert C.THREE_TO_ONE["PTR"] == "Y"
 
-    def test_heavy_atom_counts_cover_standard_residues(self) -> None:
-        for one in "ACDEFGHIKLMNPQRSTVWY":
-            assert C.ONE_TO_THREE[one] in C.HEAVY_ATOM_COUNTS
 
-    def test_glycine_has_fewest_heavy_atoms(self) -> None:
-        """Underpins why the raw contact score was composition-biased."""
-        assert C.HEAVY_ATOM_COUNTS["GLY"] == min(C.HEAVY_ATOM_COUNTS.values())
-        assert C.HEAVY_ATOM_COUNTS["TRP"] == max(C.HEAVY_ATOM_COUNTS.values())
+#: Residue names that molecular-dynamics packages write for protonation and disulfide states of
+#: standard residues. They are not chemical components -- gemmi's table, which follows the PDB's,
+#: does not know them -- so they are the one group of THREE_TO_ONE entries that cannot be checked
+#: against it, and are checked against this list instead.
+FORCE_FIELD_NAMES = {
+    "HID": "H",
+    "HIE": "H",
+    "HIP": "H",
+    "HSD": "H",
+    "HSE": "H",
+    "HSP": "H",
+    "CYX": "C",
+    "CYM": "C",
+    "ASH": "D",
+    "GLH": "E",
+    "LYN": "K",
+}
+
+
+class TestResidueTableAgainstGemmi:
+    """Every parent residue in THREE_TO_ONE is the one an independent table gives.
+
+    A wrong parent here is silent: the residue is read, written and rebuilt as the wrong amino
+    acid, and the dimension predictor is handed a sequence the structure does not have. gemmi
+    tabulates the PDB's chemical components with a one-letter code -- upper case for a standard
+    residue, the parent's letter in lower case for a modified one -- which is what this compares
+    against. Skipped where gemmi is not installed; DODO itself does not need it.
+    """
+
+    def test_every_modified_residue_has_the_parent_gemmi_gives(self) -> None:
+        gemmi = pytest.importorskip("gemmi")
+        modified = []
+        for name, letter in C.THREE_TO_ONE.items():
+            info = gemmi.find_tabulated_residue(name)
+            if not info.found() or info.is_standard():
+                continue
+            modified.append(name)
+            assert info.kind == gemmi.ResidueKind.AA, f"{name} is not an amino acid"
+            assert info.one_letter_code.upper() == letter, (
+                f"{name} is mapped to {letter!r}; gemmi gives its parent as "
+                f"{info.one_letter_code.upper()!r}"
+            )
+        # The loop must actually have covered the modified residues, old and new.
+        assert {"MSE", "SEP", "HYP", "KCX", "M3L", "ALY", "LLP", "CSD", "NEP", "FME", "PCA"} <= set(
+            modified
+        )
+
+    def test_every_standard_residue_agrees_with_gemmi(self) -> None:
+        gemmi = pytest.importorskip("gemmi")
+        for name, letter in C.THREE_TO_ONE.items():
+            info = gemmi.find_tabulated_residue(name)
+            if info.found() and info.is_standard():
+                assert info.one_letter_code == letter, name
+
+    def test_an_entry_gemmi_does_not_know_is_a_force_field_name(self) -> None:
+        # Nothing may sit in the table unchecked: an entry is either a chemical component gemmi
+        # can vouch for, or one of the force-field spellings listed above with its residue.
+        gemmi = pytest.importorskip("gemmi")
+        unknown = {
+            name: letter
+            for name, letter in C.THREE_TO_ONE.items()
+            if not gemmi.find_tabulated_residue(name).found()
+        }
+        assert unknown == FORCE_FIELD_NAMES
 
 
 class TestRegionThresholds:
@@ -269,3 +321,50 @@ class TestBackboneBondGeometry:
         ca2 = n + C.N_CA_BOND_LENGTH * np.array([math.cos(phi), math.sin(phi), 0.0])
 
         assert np.linalg.norm(ca2 - ca1) == pytest.approx(C.CA_CA_BOND_LENGTH, abs=0.05)
+
+
+class TestNoDeadConstants:
+    """A constant nothing reads is a number someone will eventually tune to no effect.
+
+    Confirmed defect: ``HEAVY_ATOM_COUNTS`` (a 20-entry table "used to normalize the contact
+    score") and ``OMEGA_TRANS`` were defined here, tested here, and read by nothing; the
+    relaxation ladder outlived the code that walked it. All three are gone.
+    """
+
+    def test_every_constant_is_read_by_code_or_named_for_callers(self) -> None:
+        constants_path = Path(C.__file__).resolve()
+        sources = {path: path.read_text() for path in constants_path.parent.rglob("*.py")}
+
+        defined = []
+        for node in ast.parse(sources[constants_path]).body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                defined.append(node.target.id)
+            elif isinstance(node, ast.Assign):
+                defined.extend(t.id for t in node.targets if isinstance(t, ast.Name))
+        defined = [name for name in defined if name.isupper()]
+        assert len(defined) > 40, "the scan found too few constants to be looking at the right file"
+
+        # Read by code: loaded as a name, or reached as an attribute (``constants.X``). An
+        # import on its own does not count -- importing a constant is not using it.
+        read: set[str] = set()
+        for text in sources.values():
+            for node in ast.walk(ast.parse(text)):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    read.add(node.id)
+                elif isinstance(node, ast.Attribute):
+                    read.add(node.attr)
+
+        # Or offered to callers: a few values exist to be passed in (the observed angle range
+        # to validate_ca_trace, the default box to the writer), and the module that takes them
+        # says so by name.
+        def named_outside_constants(name: str) -> bool:
+            return any(name in text for path, text in sources.items() if path != constants_path)
+
+        dead = [name for name in defined if name not in read and not named_outside_constants(name)]
+        assert dead == []
+
+    @pytest.mark.parametrize(
+        "name", ["CLASH_RELAXATION_LADDER", "HEAVY_ATOM_COUNTS", "OMEGA_TRANS"]
+    )
+    def test_the_removed_constants_stay_removed(self, name: str) -> None:
+        assert not hasattr(C, name)

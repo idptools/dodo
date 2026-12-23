@@ -48,7 +48,11 @@ from itertools import pairwise
 
 import numpy as np
 
-from ..constants import CA_CA_BOND_LENGTH
+from ..constants import (
+    BACKBONE_ANGLE_OBSERVED_MAX,
+    BACKBONE_ANGLE_OBSERVED_MIN,
+    CA_CA_BOND_LENGTH,
+)
 from ..engines.walk import max_reach, min_reach
 from ..exceptions import InvalidRegionError
 from ..structure import Chain, Domain, DomainKind, Span, Structure
@@ -56,10 +60,14 @@ from ..structure import Chain, Domain, DomainKind, Span, Structure
 __all__ = [
     "ChainInsertion",
     "InsertionReport",
+    "NumberingBreak",
     "SequenceMapping",
     "hold_observed_residues",
     "insert_unmodelled_residues",
+    "kept_as_input",
     "map_to_reference",
+    "numbering_breaks",
+    "region_break",
     "skipped_for_length",
 ]
 
@@ -124,7 +132,8 @@ def hold_observed_residues(structure: Structure) -> list[str]:
         notes.append(
             "nothing was rebuilt: every residue in this structure was observed. Supply the "
             "full-length sequence with fasta= (or --fasta) to build the residues the file does "
-            "not model, or pass units='predicted' to re-sample its disordered regions."
+            "not model, or pass units='predicted' (--units predicted) to re-sample its "
+            "disordered regions."
         )
     return notes
 
@@ -135,9 +144,7 @@ def _alternating_runs(mask: np.ndarray, offset: int) -> list[tuple[int, int, boo
         return []
     edges = np.flatnonzero(np.diff(mask)) + 1
     bounds = np.concatenate([[0], edges, [mask.size]])
-    return [
-        (offset + int(a), offset + int(b), bool(mask[a])) for a, b in pairwise(bounds)
-    ]
+    return [(offset + int(a), offset + int(b), bool(mask[a])) for a, b in pairwise(bounds)]
 
 
 def skipped_for_length(structure: Structure, span: Span, min_length: int) -> bool:
@@ -158,6 +165,151 @@ def skipped_for_length(structure: Structure, span: Span, min_length: int) -> boo
         return False
     return (span.stop - span.start) < min_length
 
+
+@dataclass(frozen=True, slots=True)
+class NumberingBreak:
+    """Two successive residues of one chain that are not bonded: residues are missing between.
+
+    Both signals have to agree. The file's numbering skips (499 is followed by 521), AND the two
+    alpha carbons are too far apart to be one virtual bond. Either alone is ordinary: author
+    numbering jumps at a fusion boundary with nothing missing, and a strained junction is still
+    a junction.
+    """
+
+    chain_id: str
+    #: Positional index of the residue before the break. The one after it is ``before + 1``.
+    before: int
+    #: The two residues as the input file numbers them, insertion code included.
+    before_id: str
+    after_id: str
+    #: Residue numbers the file skips between the two. Zero when the numbering runs backwards.
+    n_missing: int
+    #: Distance between the two alpha carbons, in Angstroms.
+    separation: float
+
+    def __str__(self) -> str:
+        skipped = (
+            f"the numbering skips {self.n_missing} residue(s)"
+            if self.n_missing > 0
+            else "the numbering does not continue"
+        )
+        return (
+            f"chain {self.chain_id} residues {self.before_id} and {self.after_id}: {skipped} "
+            f"and their alpha carbons are {self.separation:.1f} A apart, too far to be bonded"
+        )
+
+
+def numbering_breaks(structure: Structure) -> tuple[NumberingBreak, ...]:
+    """Find every place a chain is interrupted by residues the file does not contain.
+
+    The rule ``dodo add-backbone`` cuts a trace on
+    (:func:`~dodo.construct.ca_trace.prepare_ca_trace`), reused rather than restated: residue
+    ``i + 1`` is NOT bonded to residue ``i`` when the
+    numbering says they are not neighbours -- its own
+    :func:`~dodo.construct.ca_trace._contiguous_numbering` -- and their alpha carbons are further
+    apart than :data:`~dodo.construct.ca_trace.DEFAULT_BREAK_DISTANCE`. That is also the margin
+    the PDB writer draws a CONECT record on and the rule the validator skips a bond on, so a
+    break found here is one every other part of DODO already agrees is a break.
+
+    It matters because a region is generated as ONE continuous chain. Rebuilding a disordered
+    region that contains such a break closes it: measured on arf19 with residues 500-520 removed,
+    the two residues 35.9 A apart came out 3.81 A apart with a 1.33 A peptide bond between them,
+    and the report said nothing was missing.
+
+    Returns
+    -------
+    tuple of NumberingBreak
+        In residue order. Empty for a structure numbered without gaps.
+    """
+    from .ca_trace import DEFAULT_BREAK_DISTANCE, _contiguous_numbering
+
+    if structure.n_residues < 2:
+        return ()
+    same_chain = structure.chain_index[1:] == structure.chain_index[:-1]
+    # Observed residues only. An inserted residue's alpha carbon is a placeholder on a straight
+    # line between its anchors, so its distance to a neighbour says nothing about the chain --
+    # and a region of inserted residues is exactly what must NOT be mistaken for unbuildable.
+    observed = ~(structure.inserted[1:] | structure.inserted[:-1])
+    candidates = np.flatnonzero(same_chain & observed & ~_contiguous_numbering(structure))
+    if candidates.size == 0:
+        return ()
+    ca = structure.xyz[structure.ca_indices]
+    separation = np.linalg.norm(ca[candidates + 1] - ca[candidates], axis=1)
+    breaks: list[NumberingBreak] = []
+    for junction, distance in zip(candidates, separation, strict=True):
+        if not distance > DEFAULT_BREAK_DISTANCE:
+            continue
+        before = int(junction)
+        breaks.append(
+            NumberingBreak(
+                chain_id=structure.chains[int(structure.chain_index[before])].chain_id,
+                before=before,
+                before_id=structure.residue_id(before),
+                after_id=structure.residue_id(before + 1),
+                n_missing=max(
+                    0,
+                    int(structure.residue_number[before + 1] - structure.residue_number[before])
+                    - 1,
+                ),
+                separation=float(distance),
+            )
+        )
+    return tuple(breaks)
+
+
+def region_break(
+    structure: Structure, span: Span, breaks: Sequence[NumberingBreak] | None = None
+) -> NumberingBreak | None:
+    """Return the first chain break a region would have to be built across, or ``None``.
+
+    A region is built from its N-terminal anchor to its C-terminal one, so the junctions that
+    count are every one from the anchor before the span to the anchor after it -- a break
+    between the last folded residue and the first disordered one is as fatal as one mid-region.
+
+    Parameters
+    ----------
+    structure
+        The structure the span indexes.
+    span
+        The region, with its anchors.
+    breaks
+        The result of :func:`numbering_breaks` for ``structure``, when the caller already has
+        it. Pass it from any loop over regions: recomputing it costs a pass over the whole
+        structure each time.
+    """
+    if breaks is None:
+        breaks = numbering_breaks(structure)
+    first = span.n_anchor if span.n_anchor is not None else span.start
+    last = span.c_anchor if span.c_anchor is not None else span.stop - 1
+    for found in breaks:
+        if first <= found.before < last:
+            return found
+    return None
+
+
+def kept_as_input(
+    structure: Structure,
+    span: Span,
+    min_length: int,
+    breaks: Sequence[NumberingBreak] | None = None,
+) -> bool:
+    """Whether a region is known, before anything is built, to keep its input coordinates.
+
+    Two reasons, and every caller has to agree on both: it is too short to be worth rebuilding
+    (:func:`skipped_for_length`), or it cannot be built as one chain because residues are missing
+    from the middle of it (:func:`region_break`).
+
+    What follows from "kept" is the same either way, which is why this is one predicate. The
+    region's coordinates are final from the outset, so it is an obstacle to everything built
+    around it; it is a rigid link between the folded domains on either side of it; and it has to
+    MOVE with the folded domain it is bonded to, or repositioning that domain tears the chain --
+    measured at 165 A between residues 1041 and 1042 of arf19 under ``min_length=50``.
+    """
+    return skipped_for_length(structure, span, min_length) or (
+        region_break(structure, span, breaks) is not None
+    )
+
+
 #: One-letter code to the three-letter name written for an inserted residue.
 #:
 #: Inverted from :data:`~dodo.constants.THREE_TO_ONE`, preferring the standard name where
@@ -165,10 +317,29 @@ def skipped_for_length(structure: Structure, span: Span, min_length: int) -> boo
 #: there is no evidence it is selenomethionine rather than methionine, and writing MSE would be
 #: inventing a modification.
 _ONE_TO_THREE: dict[str, str] = {
-    "A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU", "F": "PHE", "G": "GLY", "H": "HIS",
-    "I": "ILE", "K": "LYS", "L": "LEU", "M": "MET", "N": "ASN", "P": "PRO", "Q": "GLN",
-    "R": "ARG", "S": "SER", "T": "THR", "V": "VAL", "W": "TRP", "Y": "TYR",
-    "O": "PYL", "U": "SEC", "X": "UNK",
+    "A": "ALA",
+    "C": "CYS",
+    "D": "ASP",
+    "E": "GLU",
+    "F": "PHE",
+    "G": "GLY",
+    "H": "HIS",
+    "I": "ILE",
+    "K": "LYS",
+    "L": "LEU",
+    "M": "MET",
+    "N": "ASN",
+    "P": "PRO",
+    "Q": "GLN",
+    "R": "ARG",
+    "S": "SER",
+    "T": "THR",
+    "V": "VAL",
+    "W": "TRP",
+    "Y": "TYR",
+    "O": "PYL",
+    "U": "SEC",
+    "X": "UNK",
 }
 
 #: Fraction of a chain's observed residues that may disagree with the reference before the
@@ -184,11 +355,6 @@ MAX_REFERENCE_MISMATCH_FRACTION = 0.1
 #: reference. CHOICE: wide enough for a cleaved tag or a construct numbered from its own start,
 #: narrow enough that the scan stays trivial.
 _MAX_NUMBERING_SHIFT = 5000
-
-#: Tie-break weight, per residue of disagreement with author numbering, in the alignment.
-#: Small enough that it never outweighs a single matched residue; large enough to choose
-#: between two otherwise equal embeddings, which is the only thing it is for.
-_POSITION_TIE_BREAK = 1e-3
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +474,18 @@ def _numbering_mapping(
     reference_array = np.frombuffer(reference.encode("ascii", "replace"), dtype="S1")
     observed_array = np.frombuffer(observed.encode("ascii", "replace"), dtype="S1")
 
+    # Preserve author numbering when it already explains the sequence. Searching sorted shifts
+    # first would pick a later copy of a repeated sequence and insert residues at the wrong end.
+    positions = numbers - 1
+    if (
+        positions[0] >= 0
+        and positions[-1] < len(reference)
+        and np.array_equal(reference_array[positions], observed_array)
+    ):
+        return SequenceMapping(
+            positions=positions, method="author numbering", mismatches=0, shift=0
+        )
+
     lowest, highest = int(numbers[0]), int(numbers[-1])
     low_shift = max(highest - len(reference), -_MAX_NUMBERING_SHIFT)
     high_shift = min(lowest - 1, _MAX_NUMBERING_SHIFT)
@@ -315,7 +493,7 @@ def _numbering_mapping(
         return None
 
     occurrences = np.flatnonzero(reference_array == observed_array[0])
-    candidates = np.unique(np.concatenate([[0], lowest - 1 - occurrences]))
+    candidates = np.unique(lowest - 1 - occurrences)
     candidates = candidates[(candidates >= low_shift) & (candidates <= high_shift)]
 
     probe = np.unique(np.linspace(0, numbers.size - 1, num=min(8, numbers.size)).astype(np.int64))
@@ -341,16 +519,35 @@ def _alignment_mapping(
     """Best embedding of the observed sequence into the reference, allowing mismatches.
 
     Dynamic programming over ``(observed residue, reference position)``: every observed residue
-    must be placed, positions must strictly increase, and reference positions may be skipped
-    freely -- a skipped position is precisely a residue the structure did not model. Cost is one
-    per mismatched residue, plus a thousandth per residue of disagreement with the author
-    numbering, which decides between embeddings that are otherwise exactly as good. Without that
-    tie-break a repetitive sequence -- and disordered regions are full of them -- would put a run
-    of glycines at the leftmost place it fits rather than where the numbering says it belongs.
+    must be placed and positions must strictly increase. Three things are scored, in strict
+    priority order -- a lower one can only ever decide between embeddings the higher ones cannot
+    tell apart:
 
-    Vectorised over the reference, so the Python loop runs once per observed residue: the prefix
-    minimum along the reference is what makes "any earlier position" an O(1) lookup instead of a
-    second loop.
+    1. **Mismatches.** One per observed residue whose identity disagrees with the reference.
+    2. **Spacing against the author numbering.** For each pair of consecutive observed residues,
+       whether the gap between their reference positions is the gap between their residue
+       numbers, and by how much it is out when it is not. Residues numbered 41 and 42 want to
+       be adjacent in the reference; residues numbered 41 and 52 want ten positions between
+       them.
+    3. **Where the first residue sits**, against where the numbering would put it.
+
+    The second is the one that matters, and its absence was a defect rather than a
+    simplification. Skipping reference positions used to be free everywhere, with a single
+    global offset as the only tie-break -- so the observed chain was matched as a *subsequence*,
+    and any residue could slide to an earlier or later copy of its own letter at no cost. Measured
+    on a 310-residue fragment of dnmt3a numbered 300-620 with one point mutation: 15 residues
+    mapped to the wrong position and 13 "gaps" were opened between residues 3.8 A apart, 12 of
+    them fictitious. A chain is contiguous unless something says otherwise, and here the
+    something is its own numbering.
+
+    Spacing is relative, never absolute, which is what makes it robust to the ways author
+    numbering really departs from reference position: a constant offset costs nothing at all,
+    an insertion code (349, 349A, 350) costs nothing because a repeated number is read as "the
+    next residue", and a jump the reference does not share -- 1-200 then 301-400 with nothing
+    missing -- costs one disagreement at the jump instead of dragging every later residue with it.
+
+    Costs are integers, so ties are exact and resolve to the earliest position. Vectorised over
+    the reference: the Python loop runs once per observed residue.
     """
     n, m = len(observed), len(reference)
     if n == 0 or n > m:
@@ -360,32 +557,68 @@ def _alignment_mapping(
         )
     reference_array = np.frombuffer(reference.encode("ascii", "replace"), dtype="S1")
     observed_array = np.frombuffer(observed.encode("ascii", "replace"), dtype="S1")
-
     numbers = np.asarray(residue_numbers, dtype=np.int64)
-    guess = _numbering_shift_guess(numbers, n, m)
-    # Normalised so the tie-break summed over the WHOLE chain stays below one mismatch. It has
-    # to be able to choose between two embeddings that match equally well, and it must never be
-    # able to buy one by accepting a mismatch.
-    tie_weight = _POSITION_TIE_BREAK / max(1, n * m)
+    index = np.arange(m, dtype=np.int64)
 
-    infinity = np.float64(np.inf)
-    best = np.full(m, infinity)
-    choice = np.zeros((n, m), dtype=np.int32)
+    # Integer weights, so ties are exact. One unit is one reference position of first-residue
+    # disagreement. A pair spaced other than its numbering says costs ``gap_open`` for
+    # disagreeing at all plus ``spacing_unit`` per position it is out by: the fixed part is what
+    # makes one six-residue gap cheaper than three gaps adding up to six, and two units per
+    # position is what stops the first residue moving alone to where the numbering points, since
+    # that can never pay for the break it opens behind it. A mismatch costs more than every
+    # lower-priority term can sum to.
+    spacing_unit, gap_open = 2, 1
+    mismatch_cost = (n - 1) * (spacing_unit * m + gap_open) + m + 1
+    unreachable = np.int64(2**62)
+    if (n + 1) * mismatch_cost >= int(unreachable):  # pragma: no cover - needs n * n * m > 2e18
+        raise InvalidRegionError(
+            f"A chain of {n} residues against a reference of {m} is too large to align."
+        )
 
-    for i in range(n):
-        cost = np.where(reference_array == observed_array[i], 0.0, 1.0)
-        cost += tie_weight * np.abs(np.arange(m) - (numbers[i] - 1 - guess))
-        if i == 0:
-            current = cost.copy()
-            choice[0] = -1
-        else:
-            running = np.minimum.accumulate(best)
-            argmin = _running_argmin(best)
-            current = np.full(m, infinity)
-            current[1:] = cost[1:] + running[:-1]
-            choice[i, 1:] = argmin[:-1]
-            choice[i, 0] = -1
-        best = current
+    hint = int(numbers[0]) - 1 - _numbering_shift_guess(numbers, n, m)
+    best = np.where(reference_array == observed_array[0], 0, mismatch_cost).astype(np.int64)
+    best += np.minimum(np.abs(index - hint), m)
+    choice = np.full((n, m), -1, dtype=np.int32)
+
+    for i in range(1, n):
+        # What the numbering says separates this residue from the last one. A repeated or
+        # decreasing number is an insertion code or a restart: read it as "the next residue".
+        wanted = int(numbers[i] - numbers[i - 1])
+        wanted = min(max(wanted, 1), m)
+
+        # Exactly as far apart as the numbering says: free.
+        current = np.full(m, unreachable, dtype=np.int64)
+        source = np.full(m, -1, dtype=np.int64)
+        current[wanted:] = best[: m - wanted]
+        source[wanted:] = index[: m - wanted]
+
+        # Further apart than the numbering says: the cost grows with the excess.
+        # best[j] + unit * (k - wanted - j) = (best[j] - unit * j) + unit * (k - wanted).
+        if wanted + 1 < m:
+            far_key = best - spacing_unit * index
+            far_min = np.minimum.accumulate(far_key)
+            far_arg = _running_argmin(far_key)
+            far = far_min[: m - wanted - 1] + spacing_unit * (index[wanted + 1 :] - wanted)
+            far += gap_open
+            better = far < current[wanted + 1 :]
+            current[wanted + 1 :] = np.where(better, far, current[wanted + 1 :])
+            source[wanted + 1 :] = np.where(better, far_arg[: m - wanted - 1], source[wanted + 1 :])
+
+        if wanted > 1:
+            # Closer than the numbering says: the cost grows with the shortfall.
+            # best[j] + unit * (wanted - k + j) = (best[j] + unit * j) + unit * (wanted - k),
+            # minimised over the ``wanted - 1`` positions immediately before ``k``.
+            near_key = best + spacing_unit * index
+            near_min, near_arg = _trailing_window_min(near_key, wanted - 1)
+            near = near_min[:-1] + spacing_unit * (wanted - index[1:]) + gap_open
+            better = near < current[1:]
+            current[1:] = np.where(better, near, current[1:])
+            source[1:] = np.where(better, near_arg[:-1], source[1:])
+
+        current = np.minimum(current, unreachable)
+        current += np.where(reference_array == observed_array[i], 0, mismatch_cost)
+        choice[i] = source
+        best = np.minimum(current, unreachable)
 
     end = int(np.argmin(best))
     positions = np.empty(n, dtype=np.int64)
@@ -399,24 +632,89 @@ def _alignment_mapping(
 
 
 def _running_argmin(values: np.ndarray) -> np.ndarray:
-    """Index of the minimum of ``values[:k + 1]`` for each ``k``. The argmin of a prefix min."""
+    """Index of the minimum of ``values[:k + 1]`` for each ``k``. The argmin of a prefix min.
+
+    The EARLIEST index on a tie. Works for integer and floating arrays alike: the comparison is
+    against the previous prefix minimum, and position 0 always starts one.
+    """
     indices = np.arange(values.shape[0])
-    improved = values < np.minimum.accumulate(
-        np.concatenate([[np.inf], values[:-1]])
-    )
-    return np.maximum.accumulate(np.where(improved, indices, -1))
+    improved = np.ones(values.shape[0], dtype=bool)
+    improved[1:] = values[1:] < np.minimum.accumulate(values)[:-1]
+    result: np.ndarray = np.maximum.accumulate(np.where(improved, indices, -1))
+    return result
+
+
+def _trailing_window_min(values: np.ndarray, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """Minimum and argmin of ``values[max(0, k - width + 1) : k + 1]`` for every ``k``.
+
+    The earliest index on a tie. O(n) whatever the width (the van Herk / Gil-Werman
+    decomposition): the array is cut into blocks of ``width``, a running minimum is taken forward
+    and backward inside each block, and any window is then the union of a block suffix and a
+    block prefix. A window-sized Python loop here would make one alignment row cost the gap it
+    is bridging, and unresolved gaps run to thousands of residues.
+    """
+    n = values.shape[0]
+    width = max(1, min(int(width), n))
+    n_blocks = -(-n // width)
+    top = np.iinfo(values.dtype).max if values.dtype.kind in "iu" else np.inf
+    padded = np.full(n_blocks * width, top, dtype=values.dtype)
+    padded[:n] = values
+    blocks = padded.reshape(n_blocks, width)
+    column = np.arange(width)
+    offsets = (np.arange(n_blocks) * width)[:, None]
+
+    forward = np.minimum.accumulate(blocks, axis=1)
+    first = np.ones(blocks.shape, dtype=bool)
+    first[:, 1:] = blocks[:, 1:] < forward[:, :-1]
+    forward_arg = np.maximum.accumulate(np.where(first, column, -1), axis=1) + offsets
+
+    # Backward: the minimum of each block's suffix, and its EARLIEST position, so a value
+    # equal to the running one has to replace it -- hence <= where the forward pass has <.
+    reverse = blocks[:, ::-1]
+    backward_reversed = np.minimum.accumulate(reverse, axis=1)
+    newer = np.ones(blocks.shape, dtype=bool)
+    newer[:, 1:] = reverse[:, 1:] <= backward_reversed[:, :-1]
+    backward_arg = (
+        width - 1 - np.maximum.accumulate(np.where(newer, column, -1), axis=1)[:, ::-1]
+    ) + offsets
+    backward = backward_reversed[:, ::-1]
+
+    forward_flat, forward_arg_flat = forward.reshape(-1)[:n], forward_arg.reshape(-1)[:n]
+    backward_flat, backward_arg_flat = backward.reshape(-1), backward_arg.reshape(-1)
+
+    ends = np.arange(n)
+    starts = np.maximum(ends - width + 1, 0)
+    # A window that begins on a block boundary is that block's prefix alone; otherwise it is the
+    # suffix of the block it starts in joined to the prefix of the block it ends in.
+    use_suffix = (starts % width != 0) & (backward_flat[starts] <= forward_flat)
+    minimum: np.ndarray = np.where(use_suffix, backward_flat[starts], forward_flat)
+    argmin: np.ndarray = np.where(use_suffix, backward_arg_flat[starts], forward_arg_flat)
+    return minimum, argmin
 
 
 def _numbering_shift_guess(numbers: np.ndarray, n: int, m: int) -> int:
-    """Guess a constant offset between author numbering and reference position.
+    """Guess the constant offset between author numbering and reference position.
 
-    Only a tie-break hint, so being approximately right is the whole requirement. Clamped so the
-    implied window fits inside the reference; otherwise every residue is pulled against the same
-    wall and the hint stops discriminating between embeddings, which is all it is for.
+    ``reference_index = residue_number - 1 - shift``. The guess is that there is no offset --
+    the numbering IS the position in the reference, which is the common case by a wide margin --
+    moved only as far as it must be for the chain to fit inside the reference at all.
+
+    It used to return the LARGEST feasible shift instead, which pins the first observed residue
+    to reference position 0. For any chain not numbered from 1 that is wrong by the whole of its
+    first residue number, and it was the hint every residue was pulled toward.
+
+    Only the lowest-priority tie-break in :func:`_alignment_mapping`, so being approximately
+    right is the whole requirement.
     """
     if numbers.size == 0:
         return 0
-    return int(max(int(numbers[0]) - 1, int(numbers[-1]) - m))
+    lowest_feasible = int(numbers[-1]) - m
+    highest_feasible = int(numbers[0]) - 1
+    if lowest_feasible > highest_feasible:
+        # The numbering spans more than the reference holds, so no single offset fits. Anchor
+        # on the first residue; the spacing terms sort out the rest.
+        return highest_feasible
+    return min(max(0, lowest_feasible), highest_feasible)
 
 
 def map_to_reference(
@@ -510,8 +808,9 @@ def _plan_chain(
             # is decided by geometry alone. Saying so here beats inserting residues that no
             # conformation can place and calling it a build failure later.
             separation = float(np.linalg.norm(ca[after] - ca[before]))
-            ceiling = max_reach(length + 1)
-            floor = min_reach(length + 1)
+            floor, ceiling = _bridgeable_range(
+                structure, chain.span.start + before, chain.span.start + after, length
+            )
             if separation > ceiling or separation < floor:
                 impossible.append(
                     (
@@ -537,6 +836,54 @@ def _plan_chain(
         renumbered=renumbered,
         impossible=impossible,
     )
+
+
+def _bridgeable_range(
+    structure: Structure, before: int, after: int, length: int
+) -> tuple[float, float]:
+    """Least and greatest separation of two residues that ``length`` missing ones can bridge.
+
+    In general that is what the walk can build -- :func:`~dodo.engines.walk.min_reach` to
+    :func:`~dodo.engines.walk.max_reach` of ``length + 1`` bonds -- because the walk is what
+    will build it.
+
+    A SINGLE missing residue between two residues that have their backbone atoms is not built
+    by the walk at all: it is placed from its two neighbours
+    (:mod:`dodo.construct.seams`), so the walk's limits are not its limits. The difference is
+    the angle at the missing residue, which the walk generates between 91 and 161 degrees and
+    real backbones show between 75 and 179. MEASURED by removing each residue of dnmt3a's
+    folded domain in turn (residues 640-899): 40 of the 260 one-residue gaps are narrower than
+    the walk's 5.43 A -- a helix puts residues ``i`` and ``i + 2`` about 5.4 A apart -- and
+    were refused as unbridgeable, where the residue that had been removed bridged them.
+
+    Parameters
+    ----------
+    structure
+        The structure, before anything is inserted.
+    before, after
+        Residue indices of the observed residues either side of the gap.
+    length
+        How many residues are missing between them.
+    """
+    bonds = length + 1
+    if (
+        length == 1
+        and _has_atoms(structure, before, ("CA", "C", "O"))
+        and _has_atoms(structure, after, ("N", "CA"))
+    ):
+        low, high = (
+            2.0 * CA_CA_BOND_LENGTH * float(np.sin(np.radians(angle) / 2.0))
+            for angle in (BACKBONE_ANGLE_OBSERVED_MIN, BACKBONE_ANGLE_OBSERVED_MAX)
+        )
+        return low, high
+    return min_reach(bonds), max_reach(bonds)
+
+
+def _has_atoms(structure: Structure, residue: int, names: Sequence[str]) -> bool:
+    """Whether one residue has every one of the named atoms."""
+    atoms = structure.atom_slice_for_residues(residue, residue + 1)
+    present = {str(name) for name in structure.atom_name[atoms]}
+    return present.issuperset(names)
 
 
 def _empty_plan(
@@ -614,35 +961,40 @@ def _placeholder_coordinates(
     observed residue at the CA-CA bond length. It exists so the arrays are well-formed and the
     rebuilt region has somewhere to start; nothing reads it as data, and a region that fails to
     build has these residues removed from the output rather than written.
+
+    One ``searchsorted`` finds every inserted residue's flanking observed residues at once. It
+    used to walk back and forward one reference position at a time per inserted residue, which
+    is quadratic in the length of a run: MEASURED at 2.26 s for one 16,000-residue tail against
+    0.9 ms here, with bit-identical coordinates.
     """
     ca = structure.ca_xyz[chain.span.slice]
-    by_position = {int(p): int(o) for o, p in enumerate(mapping.positions)}
-    highest = int(mapping.positions[-1])
-    coordinates = np.empty((len(positions), 3), dtype=np.float64)
+    observed = np.asarray(mapping.positions, dtype=np.int64)
+    inserted = np.asarray(positions, dtype=np.int64)
+    coordinates = np.empty((inserted.size, 3), dtype=np.float64)
+    if observed.size == 0:  # pragma: no cover - a chain with no observed residue has no atoms
+        coordinates[:] = 0.0
+        return coordinates
+    # How many observed residues precede each inserted one. Zero is a leading tail, all of
+    # them a trailing one, anything between an internal gap.
+    before = np.searchsorted(observed, inserted)
 
-    for k, position in enumerate(positions):
-        before = position - 1
-        while before >= 0 and before not in by_position:
-            before -= 1
-        after = position + 1
-        while after <= highest and after not in by_position:
-            after += 1
+    internal = (before > 0) & (before < observed.size)
+    left, right = before[internal] - 1, before[internal]
+    fraction = (inserted[internal] - observed[left]) / (observed[right] - observed[left])
+    coordinates[internal] = ca[left] + fraction[:, None] * (ca[right] - ca[left])
 
-        if before >= 0 and after <= highest:
-            start, stop = ca[by_position[before]], ca[by_position[after]]
-            fraction = (position - before) / (after - before)
-            coordinates[k] = start + fraction * (stop - start)
-        elif after <= highest:
-            # Leading tail: walk outward from the first observed residue, away from the chain.
-            first = by_position[after]
-            direction = ca[first] - ca[min(first + 1, len(ca) - 1)]
-            coordinates[k] = ca[first] + _unit(direction) * CA_CA_BOND_LENGTH * (after - position)
-        elif before >= 0:
-            last = by_position[before]
-            direction = ca[last] - ca[max(last - 1, 0)]
-            coordinates[k] = ca[last] + _unit(direction) * CA_CA_BOND_LENGTH * (position - before)
-        else:  # pragma: no cover - a chain with no observed residue has no atoms to read
-            coordinates[k] = 0.0
+    leading = before == 0
+    if leading.any():
+        # Walk outward from the first observed residue, away from the chain.
+        step = _unit(ca[0] - ca[min(1, len(ca) - 1)]) * CA_CA_BOND_LENGTH
+        coordinates[leading] = ca[0] + step[None, :] * (observed[0] - inserted[leading])[:, None]
+    trailing = before == observed.size
+    if trailing.any():
+        last = observed.size - 1
+        step = _unit(ca[last] - ca[max(last - 1, 0)]) * CA_CA_BOND_LENGTH
+        coordinates[trailing] = (
+            ca[last] + step[None, :] * (inserted[trailing] - observed[last])[:, None]
+        )
     return coordinates
 
 
@@ -719,11 +1071,15 @@ def insert_unmodelled_residues(
                 inserted=len(plan.positions),
                 leading=sum(1 for p in plan.positions if p < int(plan.mapping.positions[0])),
                 trailing=sum(1 for p in plan.positions if p > int(plan.mapping.positions[-1])),
+                # Filled gaps only. An unbridgeable gap is reported on its own, under
+                # impossible_gaps, and counting it here as well made "10 inserted (2 internal
+                # gap(s))" describe a chain with one gap filled and one left empty.
                 internal_gaps=sum(
                     1
                     for before, after, _, _ in _gaps(plan.mapping, len(plan.reference))
                     if before >= 0 and after < len(plan.mapping)
-                ),
+                )
+                - len(plan.impossible),
                 method=plan.mapping.method,
                 mismatches=plan.mapping.mismatches,
                 impossible_gaps=tuple(plan.impossible),
@@ -744,9 +1100,7 @@ def insert_unmodelled_residues(
     return _build_filled_structure(structure, plans), report
 
 
-def _build_filled_structure(
-    structure: Structure, plans: Sequence[_ChainPlan | None]
-) -> Structure:
+def _build_filled_structure(structure: Structure, plans: Sequence[_ChainPlan | None]) -> Structure:
     """Assemble the new arrays, then splice the regions onto them."""
     # A per-new-residue source: an index into the old residue arrays, or -1 for an insertion.
     residue_source: list[np.ndarray] = []
@@ -773,9 +1127,9 @@ def _build_filled_structure(
             np.concatenate([plan.mapping.positions, np.asarray(plan.positions, dtype=np.int64)]),
             kind="stable",
         )
-        source = np.concatenate(
-            [old_indices, np.full(len(plan.positions), -1, dtype=np.int64)]
-        )[order]
+        source = np.concatenate([old_indices, np.full(len(plan.positions), -1, dtype=np.int64)])[
+            order
+        ]
         flags = np.concatenate(
             [np.zeros(old_indices.size, dtype=bool), np.ones(len(plan.positions), dtype=bool)]
         )[order]
@@ -916,8 +1270,7 @@ def _splice_regions(
             start = int(remap[domain.span.start])
             stop = int(remap[domain.span.stop - 1]) + 1
             loops = [
-                Span(int(remap[loop.start]), int(remap[loop.stop - 1]) + 1)
-                for loop in domain.loops
+                Span(int(remap[loop.start]), int(remap[loop.stop - 1]) + 1) for loop in domain.loops
             ]
             if domain.kind is DomainKind.FOLDED:
                 # An unresolved stretch strictly inside a folded domain is a loop: fixed
@@ -969,9 +1322,7 @@ def _runs(mask: np.ndarray, start: int, stop: int) -> list[tuple[int, int]]:
         return []
     padded = np.concatenate([[False], window, [False]])
     edges = np.flatnonzero(padded[1:] != padded[:-1])
-    return [
-        (start + int(a), start + int(b)) for a, b in zip(edges[::2], edges[1::2], strict=True)
-    ]
+    return [(start + int(a), start + int(b)) for a, b in zip(edges[::2], edges[1::2], strict=True)]
 
 
 def _merge_spans(spans: Sequence[Span]) -> list[Span]:

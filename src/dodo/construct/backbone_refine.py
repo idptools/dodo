@@ -27,14 +27,15 @@ avoid because it was only placing alpha carbons. "Each other" starts at four bon
 oxygen and the next residue's carbon are a non-bonded pair whose separation phi alone sets, and
 they are scored like any other (:data:`_BONDED_SEPARATION`, :data:`_CONTACT_PENALTY`).
 
-Refinement is a bounded coordinate descent over the azimuths: deterministic, no random restarts, and
-no azimuth can change a bond length -- the three bonds inside a unit are fixed by the unit's own
-geometry, whatever it is rotated to.
+Refinement is a bounded coordinate descent over the azimuths, followed by one move that descent
+can't make: turning over the peptide after each proline (:func:`_turn_over_after_prolines`). It is
+deterministic, with no random restarts, and no azimuth can change a bond length -- the three bonds
+inside a unit are fixed by the unit's own geometry, whatever it is rotated to.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Final
@@ -924,6 +925,11 @@ _RAMA_PENALTY_GLY: Final[tuple[tuple[float, ...], ...]] = (
 #: The two changes to the recipe were decided on those energies as well. Same 50 frames, median
 #: and frames below zero: made like the other maps, -740 and 46; unsmoothed along phi but capped
 #: at 3.0, -633 and 41; as shipped, -1089 and 48.
+#:
+#: Those numbers are from before :func:`_turn_over_after_prolines`, which this map needs: its steep
+#: walls also trapped the peptide after a proline facing the wrong way. With it, that ensemble's
+#: median is -1083 with 47 frames below zero, the same to within noise, and 6kn7's error falls
+#: again, to 0.110 / 0.145 / 0.431 A.
 _RAMA_PENALTY_PRO: Final[tuple[tuple[float, ...], ...]] = (
     (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 4.69, 4.69, 4.69),
     (3.74, 4.39, 4.69, 4.69, 5.00, 5.00, 5.00, 4.69, 4.39, 4.39, 3.74, 3.74),
@@ -950,6 +956,89 @@ RESIDUE_CLASS_PRO: Final[int] = 2
 _RAMA_TABLES: Final[np.ndarray] = np.asarray(
     [_RAMA_PENALTY, _RAMA_PENALTY_GLY, _RAMA_PENALTY_PRO], dtype=np.float64
 )
+
+#: How the peptide after a proline is turned over (:func:`_turn_over_after_prolines`): how many
+#: units either side of it are re-swept, and the half-widths of those sweeps in degrees. The
+#: neighbours go first, over everything and then more finely, while the turned unit holds still;
+#: then all of them together, narrowing. MEASURED: a reach of 3, or repeating the pass until
+#: nothing turns, changes no more than 1 flipped peptide in 2,441 before glycine and 4 elsewhere.
+_TURN_REACH: Final[int] = 2
+_TURN_NEIGHBOUR_SPANS: Final[tuple[float, ...]] = (180.0, 60.0)
+_TURN_JOINT_SPANS: Final[tuple[float, ...]] = (60.0, 30.0, 15.0, 8.0, 4.0)
+
+
+def _turn_over_after_prolines(
+    prolines: np.ndarray,
+    swept: tuple[int, int],
+    live_points: np.ndarray,
+    azimuths: np.ndarray,
+    *,
+    turn: Callable[[int, float], None],
+    sweep_units: Callable[[int, int, float], object],
+    energy: Callable[[], float],
+    tolerance: float,
+) -> float:
+    """Try the other face of the peptide after each proline, and keep it where it scores better.
+
+    The sweeps turn one peptide at a time, and turning over the one after a proline is a move
+    they cannot make: half way there, the proline or the residue after it is somewhere its map
+    forbids, and only once the neighbours have followed is the other face the better one. It
+    matters most before a glycine, which is at home on either side of phi = 0: half of real
+    proline-glycine pairs have the glycine at phi > 0, as in a type II turn, and that is the
+    face that got lost.
+
+    So the move is made whole: the peptide is turned by 180 degrees, its neighbours settle round
+    it, then all of them settle together. It is kept only if the WHOLE objective falls by more
+    than ``tolerance``, so this can improve a refinement and never worsen it.
+
+    MEASURED on 200 non-human AlphaFold models reduced to alpha carbons, pLDDT 70 or more:
+    peptides more than 90 degrees of psi from the model's own, after 158 prolines that precede a
+    glycine, 36 -> 3 (25 with no proline map at all); the N, C and O error of all 2,441 prolines,
+    0.463 -> 0.399 A. On 101 other models, 20 -> 1 of 91 and 0.415 -> 0.339 A.
+
+    Parameters
+    ----------
+    prolines
+        Residue index of each proline. Unit ``i`` is the peptide after residue ``i``.
+    swept
+        The half-open range of units that may move.
+    live_points, azimuths
+        The refinement's live state, changed in place.
+    turn
+        ``turn(unit, azimuth)`` places one unit at an azimuth in degrees.
+    sweep_units
+        ``sweep_units(first, end, span)`` runs one sweep over a range of units.
+    energy
+        The whole region's objective, as it stands.
+    tolerance
+        The least improvement worth keeping, in the objective's units.
+
+    Returns
+    -------
+    float
+        The objective at the end.
+    """
+    first_unit, end_unit = swept
+    best = energy()
+    for unit in prolines[(prolines >= first_unit) & (prolines < end_unit)].tolist():
+        points_before, azimuths_before = live_points.copy(), azimuths.copy()
+        first = max(first_unit, unit - _TURN_REACH)
+        end = min(end_unit, unit + 1 + _TURN_REACH)
+
+        turn(unit, float(azimuths[unit]) + 180.0)
+        for span in _TURN_NEIGHBOUR_SPANS:
+            sweep_units(first, unit, span)
+            sweep_units(unit + 1, end, span)
+        for span in _TURN_JOINT_SPANS:
+            sweep_units(first, end, span)
+
+        turned = energy()
+        if turned < best - tolerance:
+            best = turned
+        else:
+            live_points[:] = points_before
+            azimuths[:] = azimuths_before
+    return best
 
 
 def residue_classes(residue_names: Sequence[str] | np.ndarray) -> np.ndarray:
@@ -1542,9 +1631,9 @@ def refine_backbone(
         [np.empty(0, dtype=np.int64)] * len(movable_kinds) for _ in range(n_units)
     ]
 
-    def refresh_movable_neighbours() -> None:
+    def refresh_movable_neighbours(first: int, end: int) -> None:
         tree = cKDTree(live_points)
-        for unit in range(n_units):
+        for unit in range(first, end):
             midpoint = 0.5 * (ca[unit] + ca[unit + 1])
             found = np.asarray(tree.query_ball_point(midpoint, reach), dtype=np.int64)
             per_atom: list[np.ndarray] = []
@@ -1644,7 +1733,30 @@ def refine_backbone(
         if unit + 1 < end_unit:
             o_live[unit + 1] = _place_oxygen(ca[unit + 1], c_live[unit + 1], n_live[unit + 2])
 
+    def turn(unit: int, azimuth: float) -> None:
+        azimuths[unit] = azimuth
+        apply(unit, azimuth)
+
+    def numpy_sweep_units(first: int, end: int, span: float) -> tuple[float, float]:
+        """Sweep the units ``first`` to ``end`` once. Returns the summed score and largest move."""
+        # The generated atoms moved last sweep, so who each unit can hit has changed with them.
+        refresh_movable_neighbours(first, end)
+        largest_move = 0.0
+        swept = 0.0
+        for unit in range(first, end):
+            incumbent = azimuths[unit]
+            trials = incumbent + np.linspace(-span, span, candidates)
+            trials = np.concatenate([[incumbent], trials])
+            values = score_candidates(unit, trials)
+            best = int(np.argmin(values))
+            chosen = float(trials[best])
+            swept += float(values[best])
+            turn(unit, chosen)
+            largest_move = max(largest_move, abs(chosen - incumbent))
+        return swept, largest_move
+
     def numpy_total_energy() -> float:
+        refresh_movable_neighbours(0, n_units)
         value = 0.0
         for unit in range(first_unit, end_unit):
             value += float(score_candidates(unit, np.asarray([azimuths[unit]]))[0])
@@ -1653,6 +1765,7 @@ def refine_backbone(
         # the before and after readings, which is all it is used for.
         return value / 2.0
 
+    prolines = np.flatnonzero(classes == RESIDUE_CLASS_PRO)
     sweeps = 0
     converged = False
     ran = "numpy"
@@ -1687,7 +1800,25 @@ def refine_backbone(
                 tolerance=tolerance,
                 candidates=candidates,
             )
-            after = float(compiled.energy(n_live, c_live, o_live, azimuths))
+            region = compiled
+            after = _turn_over_after_prolines(
+                prolines,
+                (first_unit, end_unit),
+                live_points,
+                azimuths,
+                turn=turn,
+                sweep_units=lambda first, end, span: region.sweep_units(
+                    n_live,
+                    c_live,
+                    o_live,
+                    azimuths,
+                    units=(first, end),
+                    span=span,
+                    candidates=candidates,
+                ),
+                energy=lambda: float(region.energy(n_live, c_live, o_live, azimuths)),
+                tolerance=tolerance,
+            )
             ran = "numba"
         except cap_error as exc:
             # The SELF-avoidance table overflowed -- the region's own N, C and O crowded past the
@@ -1707,27 +1838,11 @@ def refine_backbone(
             compiled = None
     if compiled is None:
         build_fixed_neighbours()
-        refresh_movable_neighbours()
         before = numpy_total_energy()
         previous: float | None = None
         for sweep in range(max_sweeps):
             sweeps = sweep + 1
-            # The generated atoms moved last sweep, so who each unit can hit has changed with them.
-            refresh_movable_neighbours()
-            largest_move = 0.0
-            swept = 0.0
-            span = 180.0 / (1.0 + sweep)
-            for unit in range(first_unit, end_unit):
-                incumbent = azimuths[unit]
-                trials = incumbent + np.linspace(-span, span, candidates)
-                trials = np.concatenate([[incumbent], trials])
-                values = score_candidates(unit, trials)
-                best = int(np.argmin(values))
-                chosen = float(trials[best])
-                swept += float(values[best])
-                apply(unit, chosen)
-                azimuths[unit] = chosen
-                largest_move = max(largest_move, abs(chosen - incumbent))
+            swept, largest_move = numpy_sweep_units(first_unit, end_unit, 180.0 / (1.0 + sweep))
             # Converge on the OBJECTIVE, not on how far the azimuths moved.
             #
             # The move-size test this replaced could not fire. Candidates are drawn from a window
@@ -1746,8 +1861,20 @@ def refine_backbone(
             if largest_move == 0.0 or improvement <= tolerance:
                 converged = True
                 break
-        refresh_movable_neighbours()
-        after = numpy_total_energy()
+        after = (
+            _turn_over_after_prolines(
+                prolines,
+                (first_unit, end_unit),
+                live_points,
+                azimuths,
+                turn=turn,
+                sweep_units=numpy_sweep_units,
+                energy=numpy_total_energy,
+                tolerance=tolerance,
+            )
+            if max_sweeps > 0
+            else numpy_total_energy()
+        )
     # Three atoms belong to no peptide unit -- N of the first residue, C and O of the last -- so no
     # azimuth ever moved them, and they still sit where they were placed relative to neighbours
     # that have since been refined. Re-derive them, or they keep drifting out of geometry as

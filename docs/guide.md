@@ -301,7 +301,9 @@ unit's N and C sit. DODO bins that angle at 20° and looks the offsets up in a t
 real backbone, then closes each carbon onto the nitrogen already placed so that every bond inside
 a peptide unit is exact by construction. A second pass rotates each unit about its CA–CA axis —
 the single degree of freedom it has left — to improve bond angles, steric clashes and φ/ψ
-plausibility together.
+plausibility together. Turning one unit at a time can leave the peptide after a proline facing the
+wrong way, most often before a glycine, so that one is also tried the other way up and kept if the
+whole region scores better.
 
 One angle is not the most a CA trace will tell you, though. Conditioning a unit on **both** the
 pseudo-dihedrals that flank it — a five-carbon window rather than four — is measurably better, so
@@ -340,8 +342,8 @@ angle comes out with a spread of 3.2° against 2.8° in the real backbone.
 
 **A region DODO generated is not a real trace, and its angles show it.** The backbone is inferred
 from the alpha carbons, and the walk's alpha carbons are a plausible chain rather than a measured
-one. Over the rebuilt residues of dnmt3a, arf19 and p300 at seeds 0–2, N–CA–C has a spread of 10.6°
-around a mean of 116° (the folded residues beside them: 1.9° around 112°), and 20% of rebuilt
+one. Over the rebuilt residues of dnmt3a, arf19 and p300 at seeds 0–2, N–CA–C has a spread of 10.5°
+around a mean of 116° (the folded residues beside them: 1.9° around 112°), and 19% of rebuilt
 residues are more than 15° from the ideal 111°. Bond lengths are unaffected; it is the angle at
 the alpha carbon that absorbs the difference.
 
@@ -717,7 +719,7 @@ and refinement is left with no irregular spacing to absorb:
 | 6kn7, deposited backbone | — | spread 2.7° |
 | dnmt3a, refined | 0 of 911 (1.279–1.337 Å) | 71 of 910 residues outside 94–128° |
 | dnmt3a, `--no-refine` | 0 of 911 (all 1.329 Å) | 203 of 910 residues outside 94–128° |
-| dnmt3a, refined, `--adjust-ca off` | 35 of 911 (shortest 1.115 Å) | 52 of 910 residues outside 94–128° |
+| dnmt3a, refined, `--adjust-ca off` | 35 of 911 (shortest 1.115 Å) | 49 of 910 residues outside 94–128° |
 | dnmt3a, `--no-refine`, `--adjust-ca off` | 0 of 911 (all 1.329 Å) | 198 of 910 residues outside 94–128° |
 
 Neither column is free. Refinement buys a realistic angle distribution and clears steric clashes;
@@ -816,7 +818,7 @@ by default nearly every one of them is moved:
   of 2780 virtual bond(s) built across over all frames: 2778 (99.9%) a length a trans peptide spans, 2 (0.1%) that of a real cis peptide, 0 (0.0%) a length no peptide spans
   38 pair(s) of atoms over all frames closer than `dodo validate` allows, which refinement and the clash polish did not clear: 1 between neighbouring residues, 37 between residues further apart. The closest is 1.40 A against a limit of 2.20, A:THR91 N and A:ASN121 N, in model 15 of those built
   2 peptide unit(s) built cis over all frames: their alpha carbons are closer than 3.30 A, too close for a trans peptide; 2 at the spacing of a real cis peptide and 0 cis only for want of anything that fits; 0 (0%) precede a proline, as 8 in 10 real cis peptides do
-  809 of 2760 residue(s) over all frames have N-CA-C outside 94-128 degrees; at 0 of them the alpha carbons allow nothing else. That is more than a tenth: --adjust-ca strict moves the alpha carbons further, into the spacings and angles real structures keep to, and leaves fewer
+  803 of 2760 residue(s) over all frames have N-CA-C outside 94-128 degrees; at 0 of them the alpha carbons allow nothing else. That is more than a tenth: --adjust-ca strict moves the alpha carbons further, into the spacings and angles real structures keep to, and leaves fewer
   18.7% of the 2397 non-glycine residues on sound links came out with a positive phi, where a protein has under 4%: this trace is probably a mirror image, or comes from a model with no handedness
   note: 20 frame(s) of synuclein_ca_20frames.xtc built; the structure file's own coordinates supplied the atoms, not a model.
 ```
@@ -833,9 +835,9 @@ and the same lines read:
   2780 peptide C-N bond(s) built over all frames, 1.018-5.651 A; 962 outside the 1.278-1.398 A that `dodo validate` accepts (916 short, 46 long). A trans peptide unit flexes to span 3.687-3.924 A between alpha carbons with exact bonds; a virtual bond outside that lands the rest in this bond
   of 2780 virtual bond(s) built across over all frames: 270 (9.7%) a length a trans peptide spans, 374 (13.5%) that of a real cis peptide, 2136 (76.8%) a length no peptide spans
   MORE THAN A TENTH of the virtual bonds are a length no peptide spans. Atoms were placed across them and what they make there is not a protein backbone. The alpha carbons were left as given (--adjust-ca off): the default, --adjust-ca repair, moves the ones no backbone can be built on, by the least that will do
-  188 pair(s) of atoms over all frames closer than `dodo validate` allows, which refinement and the clash polish did not clear: 26 between neighbouring residues, 162 between residues further apart. The closest is 0.70 A against a limit of 2.65, A:ALA29 CA and A:PRO127 N, in model 3 of those built
+  187 pair(s) of atoms over all frames closer than `dodo validate` allows, which refinement and the clash polish did not clear: 25 between neighbouring residues, 162 between residues further apart. The closest is 0.70 A against a limit of 2.65, A:ALA29 CA and A:PRO127 N, in model 3 of those built
   1533 peptide unit(s) built cis over all frames: their alpha carbons are closer than 3.30 A, too close for a trans peptide; 374 at the spacing of a real cis peptide and 1159 cis only for want of anything that fits; 45 (3%) precede a proline, as 8 in 10 real cis peptides do
-  529 of 2760 residue(s) over all frames have N-CA-C outside 94-128 degrees; at 139 of them the alpha carbons allow nothing else
+  522 of 2760 residue(s) over all frames have N-CA-C outside 94-128 degrees; at 139 of them the alpha carbons allow nothing else
 ```
 
 Either run exits `0` and `trace_report.ok` is true: every residue received its backbone, which is

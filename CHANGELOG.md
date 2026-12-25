@@ -202,6 +202,10 @@ all changed. Within one version a seed is still bit-identical.
   ensemble with 22 prolines, 92% of them come out within 45° of −63° where 36% did
   (`--adjust-ca strict`). The cost is N–CA–C: more residues have a strained angle on generated
   and coarse-grained traces. Real structures come out as accurately as before, or slightly better.
+- **The peptide after a proline faces the right way more often.** The refinement turns one peptide at
+  a time, and could get stuck with this one upside down, mostly before a glycine. It now also tries
+  turning it over and keeps whichever scores better. On 200 AlphaFold models rebuilt from alpha
+  carbons, 3 of 158 proline–glycine peptides come out flipped, where 25 did before prolines had a map.
 - **Speed.** The 600-structure proteome sample rebuilds in 109 s where it took 218 s (prediction
   cache off). `add-backbone` builds a 140-residue frame in 7–15 ms.
 

@@ -688,6 +688,60 @@ class TestResidueClasses:
         assert proline[3:5].min(axis=1).max() < 0.3  # -90 to -30, where real prolines are
         assert _RAMA_TABLES[RESIDUE_CLASS_ANY][0].min() < 0.5
 
+    @pytest.mark.parametrize("backend", ["numba", "numpy"])
+    def test_a_proline_before_a_glycine_keeps_its_turn(self, backend: str) -> None:
+        """The peptide between a proline and a glycine comes out facing the way it really does.
+
+        Residues 67-75 of UniProt Q59WG7 (AlphaFold model v6), LINQPGLTY. The model has the
+        proline's psi at 138 degrees; one peptide at a time, the sweeps got stuck at -89.
+        """
+        from dodo.construct.backbone_refine import _dihedrals_batch, residue_classes
+
+        ca = np.array(
+            [
+                [-7.234, -7.520, 1.524],
+                [-5.564, -5.156, -0.971],
+                [-4.842, -6.173, -4.561],
+                [-2.641, -3.651, -6.421],
+                [-2.178, -4.825, -10.059],
+                [1.302, -4.035, -11.459],
+                [2.843, -3.596, -7.937],
+                [6.550, -4.516, -7.602],
+                [8.861, -4.965, -4.575],
+            ]
+        )
+        names = ["LEU", "ILE", "ASN", "GLN", "PRO", "GLY", "LEU", "THR", "TYR"]
+        placed = backbone_from_ca(ca)
+        built = refine_backbone(
+            ca, placed.n_xyz, placed.c_xyz, residue_classes=residue_classes(names), backend=backend
+        )
+        psi = _dihedrals_batch(built.n_xyz[4:5], ca[4:5], built.c_xyz[4:5], built.n_xyz[5:6])[0]
+        assert psi == pytest.approx(138.0, abs=30.0)
+
+    def test_turning_peptides_over_never_worsens_the_objective(self, initial, monkeypatch) -> None:
+        """Against the same refinement without the move, with every fourth residue a proline."""
+        from dodo.construct import backbone_refine
+
+        ca, n_xyz, c_xyz, _ = initial
+
+        def energies() -> list[float]:
+            """Return the objective reached with the prolines at each of the four offsets."""
+            reached = []
+            for offset in range(4):
+                proline = np.arange(ca.shape[0]) % 4 == offset
+                classes = np.where(proline, backbone_refine.RESIDUE_CLASS_PRO, 0)
+                refined = refine_backbone(ca, n_xyz, c_xyz, residue_classes=classes)
+                reached.append(refined.energy_after)
+            return reached
+
+        turned = energies()
+        monkeypatch.setattr(
+            backbone_refine, "_turn_over_after_prolines", lambda *_, energy, **__: energy()
+        )
+        swept_only = energies()
+        assert all(a <= b for a, b in zip(turned, swept_only, strict=True))
+        assert sum(turned) < sum(swept_only)  # at least one was worth turning
+
     def test_malformed_classes_are_refused(self, initial) -> None:
         ca, n_xyz, c_xyz, _ = initial
         with pytest.raises(GeometryError, match="residue_classes"):

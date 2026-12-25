@@ -55,8 +55,8 @@ class TestTheDerivationIsReproducible:
         This is what makes the tables auditable rather than magic numbers: change the method,
         the sample or the pooling and this fails. Covers the 1D and 2D tables, the trailing
         table and the leading marginal, their confidences, the Ramachandran penalties (the
-        general one and glycine's) and the three end tables. Needs the folded domains, which
-        are not in the repository.
+        general one, glycine's and proline's) and the three end tables. Needs the folded domains,
+        which are not in the repository.
         """
         folded = _DERIVE.folded_directory()  # type: ignore[attr-defined]
         if folded is None:
@@ -323,8 +323,9 @@ class TestGlycineAndProline:
     it. MEASURED on 6kn7 reduced to its alpha carbons, one map -> glycine on its own: glycines
     whose true phi is positive (250) built positive, 53% -> 87%; glycines whose true phi is
     negative (226) built negative, 100% -> 93%; prolines (293, every one inside in the deposited
-    structure) built with phi between -110 and -40 degrees, 93.2% -> 96.6%. (Proline has no map
-    of its own: see ``_RAMA_PENALTY_GLY`` in ``backbone_refine`` for the measurement.)
+    structure) built with phi between -110 and -40 degrees, 93.2% -> 96.6%. With a map of
+    their own as well, all 293 prolines come out inside (``_RAMA_PENALTY_PRO`` in
+    ``backbone_refine``).
     """
 
     @staticmethod

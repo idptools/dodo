@@ -3561,7 +3561,7 @@ def add_backbone_to_rebuilt(
         Run :func:`~dodo.construct.backbone_refine.refine_backbone` afterwards. On by default:
         MEASURED over the 50 held-out simulation frames (11,057 residues) it improves every
         criterion at once -- mean distance from the true atom N 0.164 to 0.132 A, C 0.236 to
-        0.167, O 0.674 to 0.478, and the spread of the N-CA-C angle 10.09 to 3.20 degrees
+        0.166, O 0.674 to 0.473, and the spread of the N-CA-C angle 10.09 to 3.20 degrees
         against 2.83 in the frames themselves. ``scripts/measure_backbone_accuracy.py`` takes
         these numbers again.
 

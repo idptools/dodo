@@ -1198,12 +1198,12 @@ class TestTheReportSaysWhatTheTraceCouldBe:
         assert report.n_cis_units == found.n_built_cis == 26
         assert (found.n_built_cis_real, found.n_built_cis_fallback) == (4, 22)
         assert found.n_built_cis_before_proline == 7
-        assert (found.n_angles_outside, report.n_forced_angles) == (42, 18)
+        assert (found.n_angles_outside, report.n_forced_angles) == (52, 18)
         assert not report.probably_mirrored
         text = report.summary()
         assert "4 at the spacing of a real cis peptide and 22 cis only for want of anything" in text
         assert "7 (27%) precede a proline" in text
-        assert "42 of 910 residue(s) have N-CA-C outside 94-128 degrees; at 18 of them" in text
+        assert "52 of 910 residue(s) have N-CA-C outside 94-128 degrees; at 18 of them" in text
         assert "TENTH" not in text  # 6.3% of its links
 
     def test_the_classes_are_the_coordinates(self, dnmt3a_report: CATraceReport) -> None:

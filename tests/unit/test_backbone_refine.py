@@ -617,17 +617,18 @@ class TestResidueClasses:
     """
 
     def test_classes_come_from_the_residue_names(self) -> None:
-        """Glycine is the one class with its own map; proline is measured not to want one."""
+        """Glycine and proline each have a map of their own; everything else shares one."""
         from dodo.construct.backbone_refine import (
             RESIDUE_CLASS_ANY,
             RESIDUE_CLASS_GLY,
+            RESIDUE_CLASS_PRO,
             residue_classes,
         )
 
         names = ["ALA", "GLY", "PRO", "gly", "pro", "UNK", "X", "MSE"]
-        a, g = RESIDUE_CLASS_ANY, RESIDUE_CLASS_GLY
-        assert residue_classes(names).tolist() == [a, g, a, g, a, a, a, a]
-        assert residue_classes(np.array(names)).tolist() == [a, g, a, g, a, a, a, a]
+        a, g, p = RESIDUE_CLASS_ANY, RESIDUE_CLASS_GLY, RESIDUE_CLASS_PRO
+        assert residue_classes(names).tolist() == [a, g, p, g, p, a, a, a]
+        assert residue_classes(np.array(names)).tolist() == [a, g, p, g, p, a, a, a]
         assert residue_classes([]).shape == (0,)
 
     def test_no_classes_is_the_one_map_for_every_residue(self, initial) -> None:
@@ -670,11 +671,28 @@ class TestResidueClasses:
         one_map = refine_backbone(ca, n_xyz, c_xyz, backend="numpy", max_sweeps=0, **only)
         assert abs(one_map.energy_before - expected) > 1.0
 
+    def test_the_proline_map_shuts_out_a_phi_the_ring_forbids(self) -> None:
+        """Every phi outside -120 to -30 degrees costs a proline more than any other residue pays.
+
+        The general map all but gives the -180 to -150 bin away, which is how prolines on a
+        STARLING trace came out with a phi their ring can't close on.
+        """
+        from dodo.construct.backbone_refine import (
+            _RAMA_TABLES,
+            RESIDUE_CLASS_ANY,
+            RESIDUE_CLASS_PRO,
+        )
+
+        proline = _RAMA_TABLES[RESIDUE_CLASS_PRO]
+        assert proline[[0, 1, 5, 6, 7, 8, 9, 10, 11]].min() > _RAMA_TABLES[RESIDUE_CLASS_ANY].max()
+        assert proline[3:5].min(axis=1).max() < 0.3  # -90 to -30, where real prolines are
+        assert _RAMA_TABLES[RESIDUE_CLASS_ANY][0].min() < 0.5
+
     def test_malformed_classes_are_refused(self, initial) -> None:
         ca, n_xyz, c_xyz, _ = initial
         with pytest.raises(GeometryError, match="residue_classes"):
             refine_backbone(ca, n_xyz, c_xyz, residue_classes=np.zeros(ca.shape[0] - 1))
-        for bad in (-1, 2):
+        for bad in (-1, 3):
             with pytest.raises(InvalidParameterError, match="residue_classes"):
                 refine_backbone(ca, n_xyz, c_xyz, residue_classes=np.full(ca.shape[0], bad))
 

@@ -5796,10 +5796,10 @@ class TestWhatTheBackboneLeftIsSaid:
         report = rebuild(FIXTURES / "p300.pdb", seed=22, progress=False)
         assert _contact_line(report) == [
             "  9 pair(s) of atoms were left closer than `dodo validate` allows by the backbone "
-            "pass, in 1 of 1 model(s): 7 between rebuilt residues that are not neighbours, 2 "
+            "pass, in 1 of 1 model(s): 8 between rebuilt residues that are not neighbours, 1 "
             "between neighbouring rebuilt residues, 0 against residues that were not rebuilt; "
-            "the closest is A:ALA2076 N and A:GLY2102 N, 1.94 A apart where the limit is 2.20 A "
-            "(model 1); 6 of the 7 between non-neighbours are between residues whose alpha "
+            "the closest is A:ALA2076 N and A:GLY2102 N, 1.97 A apart where the limit is 2.20 A "
+            "(model 1); 7 of the 8 between non-neighbours are between residues whose alpha "
             "carbons the walk placed 3.2-3.7 A apart, where no turn of the peptide planes "
             "clears them"
         ]

@@ -1913,7 +1913,7 @@ class TestPlacementConfidence:
 def test_the_pass_tells_the_refinement_what_each_residue_is(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Glycines are scored on their own Ramachandran map, from the residue names.
+    """Glycines and prolines are scored on their own Ramachandran maps, from the residue names.
 
     The classes handed over are those of the region's residues and of the fixed neighbour at
     each end, in the order of the arrays they go with.
@@ -1924,6 +1924,7 @@ def test_the_pass_tells_the_refinement_what_each_residue_is(
     _, structure = _truth_with_generated([(20, 40)])
     names = np.array(["ALA"] * structure.n_residues)
     names[[19, 22, 30]] = "GLY"
+    names[[25, 40]] = "PRO"
     structure.residue_name[:] = names
     calls: list[dict[str, object]] = []
     real = refine_module.refine_backbone
@@ -1940,6 +1941,8 @@ def test_the_pass_tells_the_refinement_what_each_residue_is(
     expected = [other] * 22
     for residue in (19, 22, 30):
         expected[residue - 19] = glycine
+    for residue in (25, 40):
+        expected[residue - 19] = refine_module.RESIDUE_CLASS_PRO
     assert given == expected
 
 

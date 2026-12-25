@@ -64,6 +64,7 @@ __all__ = [
     "LINK_UNSPANNED",
     "RESIDUE_CLASS_ANY",
     "RESIDUE_CLASS_GLY",
+    "RESIDUE_CLASS_PRO",
     "RefinementResult",
     "classify_links",
     "contact_limits",
@@ -214,7 +215,7 @@ _ANGLE_WINDOW_PENALTY: Final[float] = 1.0e5
 #: DSSP kept the helix on 41% of 4,175 helix residues.
 #:
 #: This is the map over EVERY residue, used when the refinement is not told what the residues
-#: are. Told, it uses one of the three below.
+#: are, and for every residue that is neither glycine nor proline when it is.
 _RAMA_BIN_WIDTH: Final[int] = 30
 _RAMA_PENALTY: Final[tuple[tuple[float, ...], ...]] = (
     (0.93, 1.76, 1.56, 1.19, 1.12, 1.20, 1.50, 1.41, 0.92, 0.51, 0.41, 0.51),
@@ -880,19 +881,11 @@ _RAMA_TABLE: Final[np.ndarray] = np.asarray(_RAMA_PENALTY, dtype=np.float64)
 #: -- the N-CA-C spread fell too, 9.49 -> 9.31 degrees, since a glycine stops fighting for a
 #: phi its alpha carbons do not ask for.
 #:
-#: Glycine is the ONLY class with a map of its own, and that is a measurement, not an omission.
-#: Maps for proline and for everything-but-glycine-and-proline were derived the same way and
-#: tried. On the real traces above they add nothing that can be told from noise beyond the
-#: glycine map (proline in its range 96.6% -> 97.3-97.6% on 6kn7, three residues; N / C / O
-#: within 0.003 A). On walk traces they cost: the proline map moves the prolines whose N-CA-C
-#: is over 131 degrees from 5.3% to 12.4% of 1,464 while getting only 32.9% -> 40.3% of them
-#: into the proline range, because a trace laid down without knowing a residue is a proline
-#: cannot be given a proline's phi by turning peptide planes; and the everything-else map
-#: widens the N-CA-C spread of those residues from 9.41 to 10.05 degrees. A coarse-grained
-#: ensemble (STARLING alpha-synuclein, 20 frames) says the same: proline N-CA-C 120.7 -> 123.0,
-#: everything else 12.87 -> 13.60 degrees of spread. A map for the residue before a proline
-#: made no difference either. ``scripts/derive_peptide_table.py`` can still make any of them
-#: (``derive_rama(..., residue_class=...)``).
+#: Proline has a map too (:data:`_RAMA_PENALTY_PRO`). One for everything but those two was tried
+#: and is not shipped: on real traces it adds nothing that can be told from noise, and on walk
+#: traces it widens the N-CA-C spread of those residues from 9.41 to 10.05 degrees. A map for the
+#: residue before a proline made no difference either. ``scripts/derive_peptide_table.py`` can
+#: still make them (``derive_rama(..., residue_class=...)``).
 _RAMA_PENALTY_GLY: Final[tuple[tuple[float, ...], ...]] = (
     (0.27, 0.44, 0.44, 0.50, 0.60, 1.14, 0.95, 0.70, 0.43, 0.29, 0.18, 0.18),
     (0.34, 0.50, 0.49, 0.56, 0.64, 0.93, 0.90, 0.70, 0.48, 0.32, 0.23, 0.25),
@@ -908,25 +901,78 @@ _RAMA_PENALTY_GLY: Final[tuple[tuple[float, ...], ...]] = (
     (0.23, 0.38, 0.46, 0.53, 0.64, 1.05, 0.98, 0.71, 0.48, 0.37, 0.24, 0.19),
 )
 
+#: The same penalty for proline alone, over 303 disordered and 61,183 folded proline phi/psi pairs.
+#: The folded ones come from whole AlphaFold human models rather than the folded-domain set, and
+#: the recipe differs from the others' in two ways: no smoothing along phi, and a cap of 5.0. See
+#: "The proline map" in ``scripts/derive_peptide_table.py`` for both.
+#:
+#: A proline's ring holds its phi near -63 degrees, and the map over every residue charges next to
+#: nothing for -180 to -120. An all-atom build on such a proline can't close the ring without
+#: bending it or driving its CD into the next residue. MEASURED, one map -> proline on its own, on
+#: 50 frames of a 92-residue STARLING ensemble with 22 prolines (``adjust_ca="strict"``): prolines
+#: within 45 degrees of -63, 36% -> 92%; energy after ``pyabsinth repack --backbone all``, median
+#: -377 -> -1089 kcal/mol, frames below zero 35 -> 48, frames with a severe clash 5 -> 0. On 20
+#: walk-engine chains of the same sequence, median -170 -> -960, lower in 18 of 20. On real traces
+#: every one of 6kn7's 293 prolines comes out within 45 degrees of -63 (96.6% before), and the
+#: mean N / C / O error goes from 0.111 / 0.147 / 0.439 to 0.111 / 0.146 / 0.435 A.
+#:
+#: THE COST is N-CA-C, on traces laid down without knowing which residues are prolines: outside
+#: 94-128 degrees at 10.9% -> 22.8% of that ensemble's residues, and at 8.4% -> 27.4% of the
+#: prolines in rebuilt dnmt3a, arf19 and p300. A map was once rejected on that alone. The all-atom
+#: energies say it is the right trade: a bent N-CA-C costs far less than a clash.
+#:
+#: The two changes to the recipe were decided on those energies as well. Same 50 frames, median
+#: and frames below zero: made like the other maps, -740 and 46; unsmoothed along phi but capped
+#: at 3.0, -633 and 41; as shipped, -1089 and 48.
+_RAMA_PENALTY_PRO: Final[tuple[tuple[float, ...], ...]] = (
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 4.69, 4.69, 4.69),
+    (3.74, 4.39, 4.69, 4.69, 5.00, 5.00, 5.00, 4.69, 4.39, 4.39, 3.74, 3.74),
+    (2.05, 3.69, 5.00, 5.00, 3.04, 2.81, 2.79, 3.10, 2.42, 2.10, 1.78, 1.88),
+    (0.49, 1.53, 1.44, 0.66, 0.35, 0.37, 0.60, 1.31, 0.71, 0.14, 0.00, 0.06),
+    (1.20, 5.00, 1.66, 0.69, 0.56, 0.59, 1.15, 2.41, 1.11, 0.34, 0.29, 0.36),
+    (4.69, 5.00, 4.69, 4.69, 4.69, 5.00, 5.00, 4.21, 3.99, 3.79, 3.91, 4.09),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 4.69, 4.21, 4.21, 4.39, 5.00, 5.00),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 4.69, 4.69, 4.69, 5.00, 5.00, 5.00),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00),
+)
+
 #: Residue classes the Ramachandran prior tells apart, as the index of each one's map in
 #: :data:`_RAMA_TABLES`. ``ANY`` is the map made over every residue, and is what a refinement
 #: given no classes uses for all of them.
 RESIDUE_CLASS_ANY: Final[int] = 0
 RESIDUE_CLASS_GLY: Final[int] = 1
+RESIDUE_CLASS_PRO: Final[int] = 2
 
-#: The maps as one array, ``(2, 12, 12)``, in the order of the classes above.
-_RAMA_TABLES: Final[np.ndarray] = np.asarray([_RAMA_PENALTY, _RAMA_PENALTY_GLY], dtype=np.float64)
+#: The maps as one array, ``(3, 12, 12)``, in the order of the classes above.
+_RAMA_TABLES: Final[np.ndarray] = np.asarray(
+    [_RAMA_PENALTY, _RAMA_PENALTY_GLY, _RAMA_PENALTY_PRO], dtype=np.float64
+)
 
 
 def residue_classes(residue_names: Sequence[str] | np.ndarray) -> np.ndarray:
     """Return the Ramachandran class of each residue, from its name.
 
-    Glycine is its own class; everything else -- unknown names included -- is scored on the map
-    made over every residue (see :data:`_RAMA_PENALTY_GLY` for why proline is not a class).
+    Glycine and proline are classes of their own; everything else -- unknown names included -- is
+    scored on the map made over every residue.
+
+    Parameters
+    ----------
+    residue_names : sequence of str or numpy.ndarray
+        ``(n_residues,)`` three-letter names, in either case.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(n_residues,)`` of :data:`RESIDUE_CLASS_ANY`, :data:`RESIDUE_CLASS_GLY` and
+        :data:`RESIDUE_CLASS_PRO`.
     """
     names = np.char.upper(np.asarray(residue_names, dtype=str))
     classes = np.full(names.shape[0], RESIDUE_CLASS_ANY, dtype=np.int64)
     classes[names == "GLY"] = RESIDUE_CLASS_GLY
+    classes[names == "PRO"] = RESIDUE_CLASS_PRO
     return classes
 
 
@@ -1157,9 +1203,10 @@ def refine_backbone(
         ``(n_residues, 3)``. Read only for the fixed rows above -- every other oxygen follows
         from its own C and the next N -- and required when either flag is set.
     residue_classes
-        ``(n_residues,)`` of :data:`RESIDUE_CLASS_ANY` and :data:`RESIDUE_CLASS_GLY` (see
-        :func:`residue_classes`): which Ramachandran map each residue's phi and psi are scored
-        on. ``None``, the default, scores every residue on the one map made over all residues
+        ``(n_residues,)`` of :data:`RESIDUE_CLASS_ANY`, :data:`RESIDUE_CLASS_GLY` and
+        :data:`RESIDUE_CLASS_PRO` (see :func:`residue_classes`): which Ramachandran map each
+        residue's phi and psi are scored on. ``None``, the default, scores every residue on the
+        one map made over all residues
         together, which is what this did before the classes existed.
     azimuth_prior
         ``(n_residues - 1,)``, one non-negative strength per peptide unit, or ``None`` for no
@@ -1214,8 +1261,9 @@ def refine_backbone(
             )
         if bool(np.any(classes < 0)) or bool(np.any(classes >= _RAMA_TABLES.shape[0])):
             raise InvalidParameterError(
-                f"residue_classes must be RESIDUE_CLASS_ANY ({RESIDUE_CLASS_ANY}) or "
-                f"RESIDUE_CLASS_GLY ({RESIDUE_CLASS_GLY})."
+                f"residue_classes must be RESIDUE_CLASS_ANY ({RESIDUE_CLASS_ANY}), "
+                f"RESIDUE_CLASS_GLY ({RESIDUE_CLASS_GLY}) or "
+                f"RESIDUE_CLASS_PRO ({RESIDUE_CLASS_PRO})."
             )
     prior: np.ndarray | None = None
     if azimuth_prior is not None:

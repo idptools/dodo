@@ -197,6 +197,11 @@ all changed. Within one version a seed is still bit-identical.
   (262 of 7,750 were). `-j`, `--break-distance` and `--xtc-precision` are validated when the
   command line is parsed; an existing file at the default topology path is not overwritten;
   coordinates a PDB file cannot hold are refused before the build, not after it.
+- **Prolines get a phi their ring can close on.** The refinement now scores proline on its own
+  Ramachandran map, so all-atom models built on DODO's backbones clash far less. On a STARLING
+  ensemble with 22 prolines, 92% of them come out within 45° of −63° where 36% did
+  (`--adjust-ca strict`). The cost is N–CA–C: more residues have a strained angle on generated
+  and coarse-grained traces. Real structures come out as accurately as before, or slightly better.
 - **Speed.** The 600-structure proteome sample rebuilds in 109 s where it took 218 s (prediction
   cache off). `add-backbone` builds a 140-residue frame in 7–15 ms.
 

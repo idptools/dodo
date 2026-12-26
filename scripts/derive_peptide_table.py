@@ -106,9 +106,9 @@ alone (``_RAMA_PENALTY_GLY``) and over proline alone (``_RAMA_PENALTY_PRO``).
 Glycine and proline are the residues with a map of their own (``derive_rama`` makes a map for any
 class; the numbers are beside ``_RAMA_PENALTY_GLY`` and ``_RAMA_PENALTY_PRO`` in
 ``backbone_refine``). An everything-else map adds nothing measurable on real traces, and on traces
-that were not laid down as real backbones it widens the N-CA-C spread. A fourth map, for the
-residue before a proline, changed nothing either (held-out frames 0.1371 / 0.1694 / 0.4764 A with
-it against 0.1371 / 0.1699 / 0.4779 without).
+that were not laid down as real backbones it widens the N-CA-C spread. Nor is a map shipped for the
+residue before a proline, unless it's a proline too (see "The Pro-Pro map" below): it makes real
+traces a little more accurate and all-atom models built on generated ones worse.
 
 The proline map
 ---------------
@@ -129,6 +129,14 @@ them between -90 and -30):
 * **a cap of 5.0**, not 3.0, so that a phi the ring can't close on outbids a strained N-CA-C.
 
 Each was decided on all-atom energies, not on phi; the numbers are beside ``_RAMA_PENALTY_PRO``.
+
+The Pro-Pro map
+---------------
+``_RAMA_PENALTY_PRO_PRO`` is for a proline followed by another, from the same source: 52 disordered
+and 3,800 folded. :func:`derive_rama_pro_pro` makes it: no smoothing along either angle, because the
+psi the next ring forbids (-90 to -60) lies right beside the helical one it allows; capped at 3.0;
+and then nowhere below the proline map, so that a psi the next ring dislikes never costs as much as
+a phi this one can't close on.
 
 .. note::
 
@@ -357,7 +365,8 @@ def units_of_chain(chain: dict[str, np.ndarray], min_plddt: float | None = None)
     in the incoming frame, ``bin_i`` and ``bin_angle`` (the trailing table's bin of the angle
     CA[i-1]-CA[i]-CA[i+1]); where it has a fifth as well, ``bin_j``. The bins are -1 where they
     do not apply and the incoming-frame rows are then NaN. Per
-    residue with a trans peptide on both sides: ``phi``, ``psi``, its ``residue_class``, and
+    residue with a trans peptide on both sides: ``phi``, ``psi``, its ``residue_class``, whether
+    the next residue is a proline (``before_proline``), and
     the alpha-carbon angle at the next residue (``angle_ahead``, CA[i]-CA[i+1]-CA[i+2]) and at
     the previous one (``angle_behind``, CA[i-2]-CA[i-1]-CA[i]), NaN where the chain does not
     reach that far.
@@ -428,6 +437,7 @@ def units_of_chain(chain: dict[str, np.ndarray], min_plddt: float | None = None)
     out["residue_class"] = np.where(
         names == "GLY", CLASS_GLY, np.where(names == "PRO", CLASS_PRO, CLASS_GENERAL)
     ).astype(np.int64)
+    out["before_proline"] = chain["name"][residues + 1] == "PRO"
     out["angle_ahead"] = np.full(residues.size, np.nan)
     out["angle_behind"] = np.full(residues.size, np.nan)
     ahead = np.flatnonzero(residues + 2 < n)
@@ -521,7 +531,9 @@ def derive_rama(
     sources: list[tuple[Units, float]],
     residue_class: int | None = None,
     *,
+    before_proline: bool = False,
     smooth_phi: bool = True,
+    smooth_psi: bool = True,
     cap: float = RAMA_CAP,
 ) -> np.ndarray:
     """Return the ``(12, 12)`` Ramachandran penalty, indexed ``[phi bin][psi bin]``.
@@ -532,9 +544,13 @@ def derive_rama(
         Each source's units and the weight of one of them.
     residue_class : int or None
         Count only residues of this class; ``None`` counts every residue.
+    before_proline : bool
+        Count only residues with a proline bonded after them.
     smooth_phi : bool
         Smooth along phi as well as psi. Turn it off for a class whose phi is narrower than the
         three 30-degree bins the box spans.
+    smooth_psi : bool
+        Smooth along psi. Turn it off where a forbidden psi sits right beside a populated one.
     cap : float
         Largest penalty, in ``-log10`` units.
 
@@ -548,19 +564,42 @@ def derive_rama(
         phi, psi = units["phi"], units["psi"]
         if residue_class is not None:
             chosen = units["residue_class"] == residue_class
+            if before_proline:
+                chosen = chosen & units["before_proline"]
             phi, psi = phi[chosen], psi[chosen]
         i = np.clip(((phi + 180.0) // RAMA_BIN_WIDTH_DEGREES).astype(int), 0, RAMA_BINS - 1)
         j = np.clip(((psi + 180.0) // RAMA_BIN_WIDTH_DEGREES).astype(int), 0, RAMA_BINS - 1)
         np.add.at(histogram, (i, j), each)
     phi_shifts = (-1, 0, 1) if smooth_phi else (0,)
+    psi_shifts = (-1, 0, 1) if smooth_psi else (0,)
     smoothed = np.zeros_like(histogram)
     for a in phi_shifts:
-        for b in (-1, 0, 1):
+        for b in psi_shifts:
             smoothed += np.roll(np.roll(histogram, a, axis=0), b, axis=1)
-    smoothed /= 3.0 * len(phi_shifts)
+    smoothed /= len(psi_shifts) * len(phi_shifts)
     relative = np.maximum(smoothed / smoothed.max(), 1e-12)
     penalty: np.ndarray = np.minimum(cap, -np.log10(relative))
     return penalty
+
+
+def derive_rama_pro_pro(sources: list[tuple[Units, float]], proline_map: np.ndarray) -> np.ndarray:
+    """Return the ``(12, 12)`` penalty for a proline that is followed by another.
+
+    Parameters
+    ----------
+    sources : list of (Units, float)
+        Each source's units and the weight of one of them.
+    proline_map : numpy.ndarray
+        The penalty over every proline, which this one is never below.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(12, 12)`` penalties, indexed ``[phi bin][psi bin]``.
+    """
+    own = derive_rama(sources, CLASS_PRO, before_proline=True, smooth_phi=False, smooth_psi=False)
+    floored: np.ndarray = np.maximum(own, proline_map)
+    return floored
 
 
 def _end_histograms(sources: list[tuple[Units, float]], name: str, turn: float) -> np.ndarray:
@@ -643,6 +682,7 @@ def derive(frames: Path, folded: Path, *, sample: str = "train") -> dict[str, ob
     disordered = collect(training_frames(frames))
     domains = collect(train if sample == "train" else stability, FOLDED_MIN_PLDDT)
     sources = balanced(disordered, domains)
+    rama_pro = derive_rama(sources, CLASS_PRO, smooth_phi=False, cap=PROLINE_RAMA_CAP)
 
     c_1d, confidence_1d, counts_1d = _mean_and_confidence(sources, "local_c", ("bin_i",), (N_BINS,))
     n_1d, _, _ = _mean_and_confidence(sources, "local_n", ("bin_i",), (N_BINS,))
@@ -681,7 +721,8 @@ def derive(frames: Path, folded: Path, *, sample: str = "train") -> dict[str, ob
         "confidence_forward": float(confidence_forward[0]),
         "rama": derive_rama(sources),
         "rama_gly": derive_rama(sources, CLASS_GLY),
-        "rama_pro": derive_rama(sources, CLASS_PRO, smooth_phi=False, cap=PROLINE_RAMA_CAP),
+        "rama_pro": rama_pro,
+        "rama_pro_pro": derive_rama_pro_pro(sources, rama_pro),
         **derive_ends(sources),
         "n_phi_psi_by_class": {
             name: (
@@ -776,6 +817,7 @@ def emit(result: dict[str, object]) -> str:
         lines.append(f"# {name}: {disordered} disordered and {folded} folded phi/psi pairs")
     lines += _fmt_grid("_RAMA_PENALTY_GLY", r["rama_gly"], 2, 12)
     lines += _fmt_grid("_RAMA_PENALTY_PRO", r["rama_pro"], 2, 12)
+    lines += _fmt_grid("_RAMA_PENALTY_PRO_PRO", r["rama_pro_pro"], 2, 12)
     lines.append(f"_END_TURN_ANGLE = {r['end_turn_angle']:.1f}")
     for name in END_TABLES:
         lines.append(f"# {name}: first choice misplaces its atom by {r[f'{name}_error']:.3f} A")
@@ -827,6 +869,12 @@ def verify(result: dict[str, object], tolerance: float = 1e-3) -> list[str]:
         "_RAMA_PENALTY_PRO",
         np.minimum(np.asarray(result["rama_pro"]), RAMA_CAP),
         np.minimum(br._RAMA_TABLES[br.RESIDUE_CLASS_PRO], RAMA_CAP),
+        PROLINE_MAP_TOLERANCE,
+    )
+    check(
+        "_RAMA_PENALTY_PRO_PRO",
+        np.minimum(np.asarray(result["rama_pro_pro"]), RAMA_CAP),
+        np.minimum(np.asarray(br._RAMA_PENALTY_PRO_PRO), RAMA_CAP),
         PROLINE_MAP_TOLERANCE,
     )
     check("_END_TURN_ANGLE", result["end_turn_angle"], cb._END_TURN_ANGLE, 1e-9)

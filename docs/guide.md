@@ -317,7 +317,8 @@ do not agree: 4,000 AlphaFold folded domains (residues with pLDDT of at least 70
 100 all-atom IDR simulation frames committed under `tests/data/backbone/`, pooled so that each
 source carries the same total weight. The Ramachandran term the refinement scores φ and ψ with
 is derived from the same data, with a separate map for glycine. Proline has its own map too, whose
-folded half comes from whole AlphaFold human models instead. `scripts/derive_peptide_table.py`
+folded half comes from whole AlphaFold human models instead, and so does a proline that's followed by
+another one, because the second ring limits the first residue's ψ. `scripts/derive_peptide_table.py`
 re-derives every constant and its docstring records the recipe; the folded-domain set is not in
 the repository, so `tests/unit/test_backbone_table.py` re-derives the tables only where that set
 is present (`$DODO_FOLDED_DOMAINS`) and checks the placement accuracy everywhere.
@@ -763,10 +764,15 @@ nothing wrong comes back untouched — bit for bit, not approximately — and ch
 **`--adjust-ca strict`** goes further, for the output of a generative model, where buildable is
 not yet protein-like. Every trans link is brought inside 3.687–3.924 Å, so every peptide bond is
 exactly 1.329 Å, and every angle inside 85–146°, the range 99% of the angles of confident real
-structures fall in (measured on 6kn7 and on 200 AlphaFold models at pLDDT 90 or over). On the
-STARLING frames that takes the residues whose N–CA–C is outside 94–128° from 29% to 8%, for a
-root-mean-square movement of 0.87 Å in place of 0.83. It moves real structures too, a little —
-595 of 6kn7's 7,781 alpha carbons, by 0.22 Å at most — which is why it is asked for and is not
+structures fall in (measured on 6kn7 and on 200 AlphaFold models at pLDDT 90 or over). At a proline
+the limit is 130°, because the ring holds φ and real prolines don't open further. The links into
+prolines get one more check: the way the chain twists there sets ψ of the residue before, and most
+twists would push its side chain into the ring. `strict` turns those links to a twist and an angle
+real chains have (measured on 88,000 links into prolines in 6,000 AlphaFold models). On the
+STARLING frames that takes the residues whose N–CA–C is outside 94–128° from 29% to 7%, for a
+root-mean-square movement of 0.90 Å in place of 0.83. It moves real structures too —
+636 of 6kn7's 7,781 alpha carbons, by 0.09 Å root-mean-square over all of them, and by up to 2.1 Å at three links into
+prolines — which is why it is asked for and is not
 the default. The summary suggests it when `repair` leaves more than a tenth of the residues with
 N–CA–C out of range.
 
@@ -786,9 +792,10 @@ Three things the adjustment does not do:
   trajectory a link has to be that long in *every* frame to count; in a single model, one link
   stretched past it is a break. `--no-break-on-distance` makes it a link again, and then it is
   repaired like any other.
-- **It does not give a trace a handedness.** After `strict`, 14% of the residues of the STARLING
+- **It does not give a trace a handedness.** After `strict`, 13% of the residues of the STARLING
   frames still come out with a positive phi, where a real disordered frame has none. Spacing and
-  angles are distances; chirality is not, and the summary goes on saying so.
+  angles are distances; chirality is not, and the summary goes on saying so. The links into
+  prolines are the exception, because there the ring says which way the chain has to turn.
 - **It does not untangle a chain that passes through itself.** Every real conformation tried
   settles, with up to 3 Å of noise added to every coordinate (480 of 480). A chain laid down as
   a random walk can jam instead; that model is built on as far as the adjustment got, and a note
@@ -825,7 +832,7 @@ by default nearly every one of them is moved:
 
 Every peptide bond is now one `dodo validate` accepts, and no link is a length no peptide spans.
 What is left is what moving alpha carbons by under an ångström cannot mend: 29% of the
-residues with N–CA–C out of range (`--adjust-ca strict` leaves 8%), 38 contacts where the chain
+residues with N–CA–C out of range (`--adjust-ca strict` leaves 7%), 38 contacts where the chain
 crowds itself, and no handedness. With `--adjust-ca off` the same trajectory is built on as given,
 and the same lines read:
 

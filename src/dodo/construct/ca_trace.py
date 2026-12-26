@@ -122,7 +122,12 @@ from ..exceptions import (
     StructureFileError,
 )
 from ..structure import Chain, Domain, DomainKind, Span, Structure
-from .backbone_refine import n_ca_c_window
+from .backbone_refine import (
+    RESIDUE_CLASS_GLY,
+    RESIDUE_CLASS_PRO,
+    n_ca_c_window,
+    residue_classes,
+)
 from .ca_adjust import (
     ADJUST_OFF,
     ADJUST_REPAIR,
@@ -903,7 +908,14 @@ def _build_frame_outcome(
     # THE ALPHA CARBONS, before anything is built on them. Those no backbone can be built on
     # are moved, by the least that will do, and a trace with none comes back as the array it
     # went in as -- so a sound input reaches the backbone pass bit for bit as it was given.
-    adjusted, adjustment = adjust_alpha_carbons(prepared.xyz, trace.bonded_to_next, level=adjust_ca)
+    classes = residue_classes(prepared.residue_name)
+    adjusted, adjustment = adjust_alpha_carbons(
+        prepared.xyz,
+        trace.bonded_to_next,
+        level=adjust_ca,
+        prolines=classes == RESIDUE_CLASS_PRO,
+        glycines=classes == RESIDUE_CLASS_GLY,
+    )
     if adjusted is not prepared.xyz:
         prepared.xyz[:] = adjusted
 
@@ -2181,7 +2193,7 @@ class CATraceReport:
         """Say, in one line of the summary, what was done to the alpha carbons."""
         from ..constants import CA_CLASH_DISTANCE
         from .backbone_refine import trans_flex_range
-        from .ca_adjust import STRICT_ANGLE_WINDOW
+        from .ca_adjust import STRICT_ANGLE_WINDOW, STRICT_PROLINE_ANGLE_MAX
 
         done = self.adjustment
         asked = f"adjust_ca={done.level!r}"
@@ -2195,7 +2207,8 @@ class CATraceReport:
             links = f"were outside the {low:.3f}-{high:.3f} A a peptide spans with exact bonds"
             angles = (
                 f"the virtual bonds met outside {STRICT_ANGLE_WINDOW[0]:.0f}-"
-                f"{STRICT_ANGLE_WINDOW[1]:.0f} degrees"
+                f"{STRICT_ANGLE_WINDOW[1]:.0f} degrees ({STRICT_PROLINE_ANGLE_MAX:.0f} at most at "
+                f"a proline, and less before one)"
             )
         else:
             why = "so that a backbone can be built on them"
@@ -2208,6 +2221,11 @@ class CATraceReport:
             f"pair(s) {links}, at {done.n_angles} residue(s) {angles}, and {done.n_contacts} "
             f"unbonded pair(s) were closer than {CA_CLASH_DISTANCE:.2f} A"
         )
+        if done.n_twists:
+            line += (
+                f"; at {done.n_twists} link(s) into a proline the chain was twisted in a way that "
+                f"puts the residue before it in the ring"
+            )
         if done.n_cis_refused:
             line += (
                 f"; {done.n_cis_refused} pair(s) at a cis peptide's spacing were made trans, "

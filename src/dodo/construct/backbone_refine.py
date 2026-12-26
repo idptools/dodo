@@ -885,7 +885,8 @@ _RAMA_TABLE: Final[np.ndarray] = np.asarray(_RAMA_PENALTY, dtype=np.float64)
 #: Proline has a map too (:data:`_RAMA_PENALTY_PRO`). One for everything but those two was tried
 #: and is not shipped: on real traces it adds nothing that can be told from noise, and on walk
 #: traces it widens the N-CA-C spread of those residues from 9.41 to 10.05 degrees. A map for the
-#: residue before a proline made no difference either. ``scripts/derive_peptide_table.py`` can
+#: residue before a proline isn't shipped either, except where that residue is itself a proline
+#: (:data:`_RAMA_PENALTY_PRO_PRO`, which has the numbers). ``scripts/derive_peptide_table.py`` can
 #: still make them (``derive_rama(..., residue_class=...)``).
 _RAMA_PENALTY_GLY: Final[tuple[tuple[float, ...], ...]] = (
     (0.27, 0.44, 0.44, 0.50, 0.60, 1.14, 0.95, 0.70, 0.43, 0.29, 0.18, 0.18),
@@ -945,6 +946,43 @@ _RAMA_PENALTY_PRO: Final[tuple[tuple[float, ...], ...]] = (
     (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00),
 )
 
+#: The penalty for a proline that is followed by another, over 52 disordered and 3,800 folded
+#: phi/psi pairs from the same whole models as :data:`_RAMA_PENALTY_PRO`.
+#:
+#: The next ring's CD sits where a psi of -120 to -60 would put this residue's CB, so real Pro-Pro
+#: pairs don't go there: 0.02% of them, against 94% at 120 to 180 and 5% in the helical -60 to
+#: -30. The proline map charges as little as 0.66 for it.
+#:
+#: Not smoothed at all, because -90 to -60 is empty and the bin beside it is helix. And never below
+#: :data:`_RAMA_PENALTY_PRO`, with psi's own share capped at 3.0, so that a bad psi always costs
+#: less than a phi the ring can't close on. MEASURED with both capped at 5.0: 4 of 100 first
+#: prolines escaped a bad psi by going to phi 149 to 167, and 3 frames of 50 ended above +10,000
+#: kcal/mol.
+#:
+#: MEASURED on that STARLING ensemble, all-atom energies after ``pyabsinth repack --backbone all``,
+#: with prolines' alpha-carbon angles held to 130 degrees (:mod:`~dodo.construct.ca_adjust`), which
+#: is what makes most of the difference: median -1083 -> -1326 kcal/mol from the angles alone and
+#: -1343 with this map, frames below zero 47 -> 47 -> 49.
+#:
+#: The same kind of map for every residue before a proline is not shipped. On 200 AlphaFold models
+#: it takes the prolines' N, C and O error from 0.399 to 0.38 A, but on that ensemble it bends
+#: N-CA-C to get its psi, and the energies are worse: higher in 39 frames of 50 with a cap of 5.0
+#: and in 33 with one of 2.0.
+_RAMA_PENALTY_PRO_PRO: Final[tuple[tuple[float, ...], ...]] = (
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 4.69, 4.69, 4.69),
+    (3.74, 4.39, 4.69, 4.69, 5.00, 5.00, 5.00, 4.69, 4.39, 4.39, 3.74, 3.74),
+    (3.00, 3.69, 5.00, 5.00, 3.04, 3.00, 3.00, 3.10, 3.00, 3.00, 3.00, 2.62),
+    (1.37, 3.00, 3.00, 3.00, 1.92, 3.00, 3.00, 3.00, 3.00, 0.66, 0.03, 0.06),
+    (3.00, 5.00, 3.00, 3.00, 1.43, 3.00, 3.00, 3.00, 3.00, 1.06, 0.29, 0.78),
+    (4.69, 5.00, 4.69, 4.69, 4.69, 5.00, 5.00, 4.21, 3.99, 3.79, 3.91, 4.09),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 4.69, 4.21, 4.21, 4.39, 5.00, 5.00),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 4.69, 4.69, 4.69, 5.00, 5.00, 5.00),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00),
+    (5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00, 5.00),
+)
+
 #: Residue classes the Ramachandran prior tells apart, as the index of each one's map in
 #: :data:`_RAMA_TABLES`. ``ANY`` is the map made over every residue, and is what a refinement
 #: given no classes uses for all of them.
@@ -956,6 +994,12 @@ RESIDUE_CLASS_PRO: Final[int] = 2
 _RAMA_TABLES: Final[np.ndarray] = np.asarray(
     [_RAMA_PENALTY, _RAMA_PENALTY_GLY, _RAMA_PENALTY_PRO], dtype=np.float64
 )
+
+#: Every map a residue can be scored on: the classes' own, then a proline's before a proline.
+_ALL_RAMA_TABLES: Final[np.ndarray] = np.concatenate(
+    [_RAMA_TABLES, np.asarray([_RAMA_PENALTY_PRO_PRO], dtype=np.float64)]
+)
+_PRO_PRO_MAP: Final[int] = _RAMA_TABLES.shape[0]
 
 #: How the peptide after a proline is turned over (:func:`_turn_over_after_prolines`): how many
 #: units either side of it are re-swept, and the half-widths of those sweeps in degrees. The
@@ -1199,6 +1243,7 @@ def refine_backbone(
     fixed_last: bool = False,
     azimuth_prior: np.ndarray | None = None,
     residue_classes: np.ndarray | None = None,
+    before_proline: np.ndarray | None = None,
 ) -> RefinementResult:
     """Refine N, C and O of a backbone, holding the alpha carbons fixed.
 
@@ -1297,6 +1342,10 @@ def refine_backbone(
         residue's phi and psi are scored on. ``None``, the default, scores every residue on the
         one map made over all residues
         together, which is what this did before the classes existed.
+    before_proline
+        ``(n_residues,)`` booleans: which residues have a proline bonded after them. A proline
+        that does is scored on a map of its own (:data:`_RAMA_PENALTY_PRO_PRO`); for any other
+        class it makes no difference. ``None``, the default, is no residue at all.
     azimuth_prior
         ``(n_residues - 1,)``, one non-negative strength per peptide unit, or ``None`` for no
         prior at all. A unit with strength ``k`` pays ``k * (1 - cos(a - a0))`` for sitting at
@@ -1354,6 +1403,16 @@ def refine_backbone(
                 f"RESIDUE_CLASS_GLY ({RESIDUE_CLASS_GLY}) or "
                 f"RESIDUE_CLASS_PRO ({RESIDUE_CLASS_PRO})."
             )
+    # Which map each residue is scored on: its class's own, but for a proline before a proline.
+    map_index = classes
+    if before_proline is not None:
+        precedes = np.asarray(before_proline, dtype=bool)
+        if precedes.shape != (ca.shape[0],):
+            raise GeometryError(
+                f"before_proline must hold one flag per residue, shape ({ca.shape[0]},); got "
+                f"{precedes.shape}."
+            )
+        map_index = np.where(precedes & (classes == RESIDUE_CLASS_PRO), _PRO_PRO_MAP, classes)
     prior: np.ndarray | None = None
     if azimuth_prior is not None:
         prior = np.asarray(azimuth_prior, dtype=np.float64)
@@ -1469,8 +1528,8 @@ def refine_backbone(
                 angle_weight=angle_weight,
                 clash_weight=clash_weight,
                 rama_weight=rama_weight,
-                rama_table=_RAMA_TABLES,
-                rama_classes=classes,
+                rama_table=_ALL_RAMA_TABLES,
+                rama_classes=map_index,
                 geometry=geometry,
                 contact_limits=np.sqrt(contact2),
                 contact_step=contact_step,
@@ -1699,7 +1758,9 @@ def refine_backbone(
                 c_live[unit - 1][None, :], n_live[unit][None, :], ca[unit][None, :], c_new
             )
             psi = _dihedrals_batch(n_live[unit][None, :], ca[unit][None, :], c_new, n_new)
-            total += rama_weight * np.square(_rama_penalty(phi, psi, _RAMA_TABLES[classes[unit]]))
+            total += rama_weight * np.square(
+                _rama_penalty(phi, psi, _ALL_RAMA_TABLES[map_index[unit]])
+            )
 
         # N-CA-C at residue `unit + 1` uses C from the next unit, also fixed here.
         if 0 < unit + 1 < n_res - 1:
@@ -1715,7 +1776,7 @@ def refine_backbone(
                 n_live[unit + 2][None, :] if unit + 2 < n_res else c_live[unit + 1][None, :],
             )
             total += rama_weight * np.square(
-                _rama_penalty(phi, psi, _RAMA_TABLES[classes[unit + 1]])
+                _rama_penalty(phi, psi, _ALL_RAMA_TABLES[map_index[unit + 1]])
             )
 
         total += clash_batch(c_new, unit, 0)

@@ -688,6 +688,71 @@ class TestResidueClasses:
         assert proline[3:5].min(axis=1).max() < 0.3  # -90 to -30, where real prolines are
         assert _RAMA_TABLES[RESIDUE_CLASS_ANY][0].min() < 0.5
 
+    def test_a_proline_before_a_proline_has_a_map_of_its_own(self) -> None:
+        """A psi the next ring forbids costs more there, but never as much as a phi of its own."""
+        from dodo.construct.backbone_refine import (
+            _RAMA_PENALTY_PRO_PRO,
+            _RAMA_TABLES,
+            RESIDUE_CLASS_PRO,
+        )
+
+        proline, pair = _RAMA_TABLES[RESIDUE_CLASS_PRO], np.asarray(_RAMA_PENALTY_PRO_PRO)
+        assert np.all(pair >= proline)
+        # phi -90 to -30, where the ring holds it; psi -120 to -60, where the next one's CD is.
+        assert pair[3:5, 2:4].min() == 3.0 and proline[3:5, 2:4].max() < 2.0
+        assert pair[3:5, 10:].max() < 1.0  # psi 120 to 180, where real ones are
+        ring_forbids = pair[[0, 1, 5, 6, 7, 8, 9, 10, 11]]
+        assert ring_forbids.min() > 3.0
+
+    def test_only_a_proline_minds_a_proline_after_it(self, initial) -> None:
+        """The Ramachandran term alone, with every residue flagged as before a proline."""
+        from dodo.construct.backbone_refine import _ALL_RAMA_TABLES, RESIDUE_CLASS_PRO
+
+        ca, n_xyz, c_xyz, _ = initial
+        flagged = np.ones(ca.shape[0], dtype=bool)
+        only = {"angle_weight": 0.0, "clash_weight": 0.0, "rama_weight": 20.0, "max_sweeps": 0}
+        plain = refine_backbone(ca, n_xyz, c_xyz, backend="numpy", **only)
+        same = refine_backbone(ca, n_xyz, c_xyz, backend="numpy", before_proline=flagged, **only)
+        assert same.energy_before == plain.energy_before
+
+        prolines = np.full(ca.shape[0], RESIDUE_CLASS_PRO)
+        result = refine_backbone(
+            ca,
+            n_xyz,
+            c_xyz,
+            backend="numpy",
+            residue_classes=prolines,
+            before_proline=flagged,
+            **only,
+        )
+        phi, psi = _phi_psi(result.n_xyz, ca, result.c_xyz)
+        i = np.clip((phi[:-1] + 180.0) // 30, 0, 11).astype(int)
+        j = np.clip((psi[1:] + 180.0) // 30, 0, 11).astype(int)
+        expected = 20.0 * float(np.sum(_ALL_RAMA_TABLES[-1][i, j] ** 2))
+        assert result.energy_before == pytest.approx(expected, rel=1e-9)
+
+    def test_the_backends_agree_on_pairs_of_prolines(self, initial) -> None:
+        from dodo.construct.backbone_refine import RESIDUE_CLASS_PRO
+
+        ca, n_xyz, c_xyz, _ = initial
+        proline = np.arange(ca.shape[0]) % 5 < 2
+        classes = np.where(proline, RESIDUE_CLASS_PRO, 0)
+        before = np.append(proline[1:], False)
+        slow, fast = (
+            refine_backbone(
+                ca, n_xyz, c_xyz, backend=b, residue_classes=classes, before_proline=before
+            )
+            for b in ("numpy", "numba")
+        )
+        assert np.allclose(slow.c_xyz, fast.c_xyz, atol=1e-9)
+        without = refine_backbone(ca, n_xyz, c_xyz, residue_classes=classes)
+        assert not np.allclose(without.c_xyz, fast.c_xyz)
+
+    def test_before_proline_of_the_wrong_shape_is_refused(self, initial) -> None:
+        ca, n_xyz, c_xyz, _ = initial
+        with pytest.raises(GeometryError, match="before_proline"):
+            refine_backbone(ca, n_xyz, c_xyz, before_proline=np.zeros(ca.shape[0] - 1, dtype=bool))
+
     @pytest.mark.parametrize("backend", ["numba", "numpy"])
     def test_a_proline_before_a_glycine_keeps_its_turn(self, backend: str) -> None:
         """The peptide between a proline and a glycine comes out facing the way it really does.

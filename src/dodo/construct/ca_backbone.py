@@ -3616,9 +3616,17 @@ def add_backbone_to_rebuilt(
     structure_xyz = np.asarray(structure.xyz, dtype=np.float64)
     # Each residue's Ramachandran class -- glycine, proline, or the rest -- for the refinement's
     # prior on phi and psi, which is a different map for each.
-    from .backbone_refine import residue_classes
+    from .backbone_refine import RESIDUE_CLASS_PRO, residue_classes
 
     ramachandran_class = residue_classes(structure.residue_name)
+
+    def followed_by_proline(first: int, end: int) -> np.ndarray:
+        """Which of the residues ``first`` to ``end``, a bonded run, have a proline next in it.
+
+        The last one never does, so a proline that starts the next chain can't be mistaken for
+        one. Nothing is lost: psi of a run's last residue isn't the refinement's to choose.
+        """
+        return np.append(ramachandran_class[first + 1 : end] == RESIDUE_CLASS_PRO, False)
 
     # OBSTACLES, selected per region rather than handed over whole.
     #
@@ -4329,6 +4337,7 @@ def add_backbone_to_rebuilt(
                     clash_distance=DEFAULT_CLASH_DISTANCE,
                     azimuth_prior=prior,
                     residue_classes=ramachandran_class[start:stop],
+                    before_proline=followed_by_proline(start, stop),
                 )
                 n_xyz, c_xyz, o_xyz = refined.n_xyz, refined.c_xyz, refined.o_xyz
             else:
@@ -4351,6 +4360,7 @@ def add_backbone_to_rebuilt(
                     if prior is None
                     else np.concatenate([np.zeros(len(lead)), prior, np.zeros(len(trail))]),
                     residue_classes=ramachandran_class[start - len(lead) : stop + len(trail)],
+                    before_proline=followed_by_proline(start - len(lead), stop + len(trail)),
                 )
                 own_rows = slice(len(lead), len(lead) + n_region)
                 n_xyz = refined.n_xyz[own_rows].copy()

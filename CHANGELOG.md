@@ -206,6 +206,13 @@ all changed. Within one version a seed is still bit-identical.
   a time, and could get stuck with this one upside down, mostly before a glycine. It now also tries
   turning it over and keeps whichever scores better. On 200 AlphaFold models rebuilt from alpha
   carbons, 3 of 158 proline–glycine peptides come out flipped, where 25 did before prolines had a map.
+- **Prolines fit after the residue before them, another proline included.** `--adjust-ca strict` now
+  gives the alpha carbons running into a proline a twist and an angle that real chains have, and
+  keeps the angle at the proline to 130°. The first proline of a pair also has its own Ramachandran
+  map. On the same STARLING ensemble, residues before a proline with ψ between −120° and −60° go from
+  238 to 2 of 1,100, and the median energy after all-atom repacking from −1,083 to −1,643 kcal/mol.
+  `strict` moves alpha carbons further to do it: 0.63 Å root-mean-square there and 3.0 Å at most, up
+  from 0.27 Å and 1.1 Å. The radius of gyration changes by 0.3% at most.
 - **Speed.** The 600-structure proteome sample rebuilds in 109 s where it took 218 s (prediction
   cache off). `add-backbone` builds a 140-residue frame in 7–15 ms.
 

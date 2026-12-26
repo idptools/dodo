@@ -1946,6 +1946,31 @@ def test_the_pass_tells_the_refinement_what_each_residue_is(
     assert given == expected
 
 
+def test_the_pass_tells_the_refinement_which_residues_precede_a_proline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bonded neighbours only: a region's last row never counts, whatever comes after it."""
+    import dodo.construct.backbone_refine as refine_module
+    from dodo.construct.ca_backbone import add_backbone_to_rebuilt
+
+    _, structure = _truth_with_generated([(20, 40)])
+    names = np.array(["ALA"] * structure.n_residues)
+    names[[25, 26, 40, 41]] = "PRO"
+    structure.residue_name[:] = names
+    calls: list[dict[str, object]] = []
+    real = refine_module.refine_backbone
+
+    def spy(ca, n_xyz, c_xyz, **kwargs):
+        calls.append(kwargs)
+        return real(ca, n_xyz, c_xyz, **kwargs)
+
+    monkeypatch.setattr(refine_module, "refine_backbone", spy)
+    add_backbone_to_rebuilt(structure)
+    (call,) = calls
+    # The rows are residues 19 to 40: the region and the fixed neighbour at each end.
+    assert (np.flatnonzero(call["before_proline"]) + 19).tolist() == [24, 25, 39]
+
+
 # ---------------------------------------------------------------------------
 # Segment ends: the three atoms no peptide unit covers
 # ---------------------------------------------------------------------------

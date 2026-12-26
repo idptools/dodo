@@ -32,6 +32,9 @@ from dodo.construct.backbone_refine import (
     LINK_TRANS_SPAN,
     LINK_UNSPANNED,
     REAL_CIS_CA_CA,
+    RESIDUE_CLASS_ANY,
+    RESIDUE_CLASS_GLY,
+    RESIDUE_CLASS_PRO,
     classify_links,
     n_ca_c_reach,
     n_ca_c_window,
@@ -40,7 +43,9 @@ from dodo.construct.backbone_refine import (
 )
 from dodo.construct.ca_adjust import (
     ADJUST_LEVELS,
+    BEFORE_PROLINE,
     STRICT_ANGLE_WINDOW,
+    STRICT_PROLINE_ANGLE_MAX,
     CAAdjustment,
     adjust_alpha_carbons,
     check_adjust_level,
@@ -428,9 +433,162 @@ class TestStrict:
         assert out is not ca and tally.n_angles == 1
         assert _angles(out).max() <= STRICT_ANGLE_WINDOW[1]
 
+    def test_a_proline_is_held_to_a_narrower_angle(self) -> None:
+        """140 degrees is an angle real residues have, and one no proline does."""
+        ca = _with_angle(_chain([3.81] * 14, angle=110.0, dihedral=300.0), 7, 140.0)
+        bonded = _bonded(ca.shape[0])
+        proline = np.arange(ca.shape[0]) == 7
+        elsewhere = np.arange(ca.shape[0]) == 3
+        assert adjust_alpha_carbons(ca, bonded, level="strict")[0] is ca
+        assert adjust_alpha_carbons(ca, bonded, level="strict", prolines=elsewhere)[0] is ca
+        assert adjust_alpha_carbons(ca, bonded, level="repair", prolines=proline)[0] is ca
+        out, tally = adjust_alpha_carbons(ca, bonded, level="strict", prolines=proline)
+        assert tally.n_angles == 1 and tally.n_unconverged == 0
+        assert _angles(out)[6] <= STRICT_PROLINE_ANGLE_MAX
+
+    def test_the_build_says_which_residues_are_prolines(self) -> None:
+        """``rebuild_backbone`` reads them off the residue names."""
+        given = _ca_only(_with_angle(_chain([3.81] * 14, angle=110.0), 7, 140.0))
+        plain = rebuild_backbone(given, adjust_ca="strict", workers=1, progress=False)
+        assert plain.adjustment.n_angles == 0
+        given.residue_name[7] = "PRO"
+        report = rebuild_backbone(given, adjust_ca="strict", workers=1, progress=False)
+        assert report.adjustment.n_angles == 1
+        assert _angles(report.models[0].ca_xyz)[6] <= STRICT_PROLINE_ANGLE_MAX
+
+    def test_prolines_of_the_wrong_shape_are_refused(self) -> None:
+        with pytest.raises(InvalidParameterError, match="prolines"):
+            adjust_alpha_carbons(_helix(8), _bonded(8), prolines=np.zeros(7, dtype=bool))
+
+    def test_glycines_of_the_wrong_shape_are_refused(self) -> None:
+        with pytest.raises(InvalidParameterError, match="glycines"):
+            adjust_alpha_carbons(_helix(8), _bonded(8), glycines=np.zeros(7, dtype=bool))
+
     def test_a_helix_is_inside_it(self) -> None:
         ca = _helix(40)
         assert adjust_alpha_carbons(ca, _bonded(40), level="strict")[0] is ca
+
+
+def _twist(x: np.ndarray, first: int) -> float:
+    """Dihedral, in degrees, of the four alpha carbons about the link ``first`` to the next.
+
+    By projecting the outer two bonds on the plane across the link: not the module's own formula.
+    """
+    axis = x[first + 1] - x[first]
+    axis = axis / np.linalg.norm(axis)
+    back = x[first - 1] - x[first]
+    ahead = x[first + 2] - x[first + 1]
+    back = back - (back @ axis) * axis
+    ahead = ahead - (ahead @ axis) * axis
+    return float(np.degrees(np.arctan2(np.cross(axis, back) @ ahead, back @ ahead)))
+
+
+def _only(n: int, *residues: int) -> np.ndarray:
+    return np.isin(np.arange(n), residues)
+
+
+class TestTheLinkIntoAProline:
+    """The twist about it is the psi of the residue before, which the ring limits.
+
+    ``_chain`` counts its dihedral the other way round: it lays down a twist of 180 less it.
+    """
+
+    @pytest.mark.parametrize(
+        ("before", "residue_class", "twist"),
+        [
+            ("ALA", RESIDUE_CLASS_ANY, -30.0),
+            ("ALA", RESIDUE_CLASS_ANY, 0.0),
+            ("ALA", RESIDUE_CLASS_ANY, 100.0),
+            ("ALA", RESIDUE_CLASS_ANY, 130.0),
+            ("GLY", RESIDUE_CLASS_GLY, 100.0),
+            ("GLY", RESIDUE_CLASS_GLY, 130.0),
+            ("PRO", RESIDUE_CLASS_PRO, -30.0),
+            ("PRO", RESIDUE_CLASS_PRO, 0.0),
+            ("PRO", RESIDUE_CLASS_PRO, 100.0),
+            ("PRO", RESIDUE_CLASS_PRO, 130.0),
+        ],
+    )
+    def test_a_twist_no_real_one_has_is_turned(
+        self, before: str, residue_class: int, twist: float
+    ) -> None:
+        real = BEFORE_PROLINE[residue_class]
+        ca = _chain([3.81] * 14, angle=115.0, dihedral=180.0 - twist)
+        n = ca.shape[0]
+        assert _twist(ca, 6) == pytest.approx(twist, abs=1e-6)
+        prolines = _only(n, 7) | (_only(n, 6) if before == "PRO" else _only(n))
+        glycines = _only(n, 6) if before == "GLY" else _only(n)
+        # A coil this tight touches itself, which is another fault: keep the links near the proline.
+        ca, prolines, glycines = ca[4:10], prolines[4:10], glycines[4:10]
+        given = ca.copy()
+        out, tally = adjust_alpha_carbons(
+            ca, _bonded(6), level="strict", prolines=prolines, glycines=glycines
+        )
+        assert tally.n_twists >= 1 and tally.n_unconverged == 0
+        centre = 0.5 * sum(real.twist)
+        off = (_twist(out, 2) - centre + 180.0) % 360.0 - 180.0
+        assert abs(off) <= 0.5 * (real.twist[1] - real.twist[0]) + 1e-6
+        assert real.angle[0] - 1e-6 <= _angles(out)[1] <= real.angle[1] + 1e-6
+        low, high = trans_flex_range()
+        assert np.all((_spacing(out) >= low) & (_spacing(out) <= high))
+        np.testing.assert_array_equal(ca, given)
+
+    def test_repair_does_not_look(self) -> None:
+        ca = _chain([3.81] * 5, angle=115.0, dihedral=50.0)
+        prolines = _only(6, 2, 3)
+        out, tally = adjust_alpha_carbons(ca, _bonded(6), level="repair", prolines=prolines)
+        assert out is ca and tally.n_twists == 0
+
+    def test_a_proline_in_a_helix_stays_there(self) -> None:
+        ca = _helix(30)
+        out, tally = adjust_alpha_carbons(
+            ca, _bonded(30), level="strict", prolines=_only(30, 10, 20, 21)
+        )
+        assert out is ca and tally.n_twists == 0
+
+    def test_a_helical_twist_at_an_extended_angle_is_not_a_helix(self) -> None:
+        """Real links have the two together or not at all."""
+        ca = _chain([3.81] * 5, angle=125.0, dihedral=130.0)
+        prolines = _only(6, 2, 3)
+        out, tally = adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=prolines)
+        # Both links into a proline have it: the one before the pair and the one inside.
+        assert tally.n_twists == 2 and tally.n_unconverged == 0
+        low, high = BEFORE_PROLINE[RESIDUE_CLASS_PRO].twist
+        assert low <= _twist(out, 2) <= high
+
+    def test_a_link_with_no_twist_is_left_alone(self) -> None:
+        """The first link, the last, and one beside a break have three alpha carbons or fewer."""
+        ca = _chain([3.81] * 5, angle=115.0, dihedral=50.0)
+        ends = adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=_only(6, 1, 5))
+        assert ends[0] is ca
+        broken = _bonded(6)
+        broken[3] = False
+        assert adjust_alpha_carbons(ca, broken, level="strict", prolines=_only(6, 3))[0] is ca
+
+    def test_the_build_reads_the_residues_and_reports_it(self) -> None:
+        given = _ca_only(_chain([3.81] * 5, angle=115.0, dihedral=180.0))
+        given.residue_name[3] = "PRO"
+        report = rebuild_backbone(given, adjust_ca="strict", workers=1, progress=False)
+        assert report.adjustment.n_twists == 1
+        assert "at 1 link(s) into a proline the chain was twisted" in report.summary()
+        given.residue_name[2] = "GLY"
+        report = rebuild_backbone(given, adjust_ca="strict", workers=1, progress=False)
+        assert report.adjustment.n_twists == 0
+
+    def test_two_tallies_add(self) -> None:
+        assert (CAAdjustment(n_twists=2) + CAAdjustment(n_twists=3)).n_twists == 5
+
+    def test_the_compiled_and_interpreted_loops_agree(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("numba")
+        ca = _scrambled(60, 11)
+        prolines = _only(60, 8, 9, 20, 33, 34, 35, 50)
+        assert ca_adjust._relax_function() is not _ca_relax.relax
+        fast, tally = adjust_alpha_carbons(ca, _bonded(60), level="strict", prolines=prolines)
+        assert tally.n_twists > 0 and tally.n_unconverged == 0
+        monkeypatch.setattr(ca_adjust._relax_function, "_cached", _ca_relax.relax)
+        slow, _ = adjust_alpha_carbons(ca, _bonded(60), level="strict", prolines=prolines)
+        assert np.max(np.abs(fast - slow)) < 1e-9
 
 
 class TestRefusals:

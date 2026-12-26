@@ -44,12 +44,13 @@ The levels
     For a model's output, where being buildable is not the same as looking like a protein.
     Every trans link is brought inside the exact-bond range and every angle inside
     :data:`STRICT_ANGLE_WINDOW`, the range real structures keep to -- a proline's no wider than
-    :data:`STRICT_PROLINE_ANGLE_MAX`, because its ring leaves it less. The chain is also given a
-    twist and a bend a proline can follow at every link into one (:data:`BEFORE_PROLINE`), which
-    can take an alpha carbon a few Angstroms. It moves real structures too -- real links and
+    :data:`STRICT_PROLINE_ANGLE_MAX`, because its ring leaves it less. A trans link that
+    runs into a proline in a way no real one does is turned until it does (:data:`BEFORE_PROLINE`),
+    which can take an alpha carbon a few Angstroms. It moves real structures too -- real links and
     angles do stray outside those ranges, a little and rarely -- which is why it is asked for and
-    not the default: MEASURED on 6kn7, 636 of 7,781 alpha carbons moved, by a root-mean-square of
-    0.09 A. All but a few are within 0.22 A; the 2.1 A at most is at 3 links into a proline.
+    not the default: MEASURED on 6kn7, 595 of 7,781 alpha carbons moved, by up to 0.22 A (2,768, by
+    up to 0.38 A, with the 88 to 140 degrees first tried), and none of its links into prolines
+    turned.
 
 ``"off"``
     Nothing is moved, whatever the trace holds.
@@ -64,7 +65,7 @@ coordinate; a random walk does. Such a model is reported as not converged
 
 It does not give a trace a handedness, except at the links into prolines. MEASURED on the
 diffusion model's frames: 19% of residues come out with a positive phi after ``"repair"`` and
-13% after ``"strict"``, where a real disordered frame has none. Spacing and angles are
+14% after ``"strict"``, where a real disordered frame has none. Spacing and angles are
 distances; chirality is not, and no adjustment of distances supplies it. The twist ``"strict"``
 sets before a proline does have a hand, and can only be set there because the proline's phi, fixed
 by its ring, says which. The report goes on saying so.
@@ -158,8 +159,9 @@ class ProlineApproach(NamedTuple):
     ----------
     twist
         ``(low, high)`` twists of the extended kind. ``low`` may be under -180, to run through it.
-    twist_aim
-        ``(low, high)`` a twist outside is brought to the nearer end of.
+    usual_twist
+        ``(low, high)`` twists most of the extended kind have: where a link that is of neither
+        kind is brought to.
     angle
         ``(low, high)`` angles of the extended kind.
     helix_twist
@@ -169,7 +171,7 @@ class ProlineApproach(NamedTuple):
     """
 
     twist: tuple[float, float]
-    twist_aim: tuple[float, float]
+    usual_twist: tuple[float, float]
     angle: tuple[float, float]
     helix_twist: tuple[float, float]
     helix_angle_max: float
@@ -185,20 +187,29 @@ class ProlineApproach(NamedTuple):
 #: real links never do, and no choice of peptide azimuths can make up for it.
 #:
 #: MEASURED on 5,471 Pro-Pro, 4,856 Gly-Pro and 77,820 other links into a proline, trans and at
-#: pLDDT 70 or over, in 6,000 AlphaFold human models: the 1st and 99th percentiles of the twist
-#: (the 5th and 95th for ``twist_aim``), and the 0.5th and 99.5th of the angle, as for
-#: :data:`STRICT_ANGLE_WINDOW`. 6% of the Pro-Pro links are helical and 12% of the others.
+#: pLDDT 70 or over, in 6,000 AlphaFold human models: the 0.1st and 99.9th percentiles, so that a
+#: real link, however unusual, is left as it is. ``usual_twist`` is the 5th and 95th. 6% of the
+#: Pro-Pro links are helical and 12% of the others. The two kinds nearly meet for a glycine, whose
+#: extended twists are cut at the 99.5th percentile where the helical ones start.
+#:
+#: The windows are of TRANS links. A cis one turns the chain its own way and is left alone.
 BEFORE_PROLINE: Final[dict[int, ProlineApproach]] = {
     RESIDUE_CLASS_ANY: ProlineApproach(
-        (-204.0, -69.0), (-189.0, -81.0), (94.0, 142.0), (35.0, 88.0), 106.0
+        (-218.0, -52.0), (-189.0, -81.0), (91.0, 145.0), (26.0, 111.0), 112.0
     ),
     RESIDUE_CLASS_GLY: ProlineApproach(
-        (-156.0, 14.0), (-113.0, -2.0), (99.0, 146.0), (27.0, 91.0), 111.0
+        (-198.0, 24.0), (-113.0, -2.0), (85.0, 146.0), (17.0, 103.0), 112.0
     ),
     RESIDUE_CLASS_PRO: ProlineApproach(
-        (-145.0, -63.0), (-129.0, -73.0), (103.0, 130.0), (37.0, 68.0), 104.0
+        (-161.0, -55.0), (-129.0, -73.0), (99.0, 130.0), (34.0, 94.0), 104.0
     ),
 }
+
+#: Spacings, in Angstroms, at which a link between two sound ones may be a real cis peptide, for the
+#: one purpose of not judging its twist by :data:`BEFORE_PROLINE`. MEASURED: the 1st and 99th
+#: percentiles of 247 cis peptides in 619 X-ray, cryo-EM and NMR chains. It's wider than
+#: :data:`~.backbone_refine.REAL_CIS_CA_CA`, which holds 66% of them and decides what is BUILT cis.
+_MAYBE_CIS: Final[tuple[float, float]] = (2.75, 3.30)
 
 #: How far inside a spacing range a link moved into it is put, in Angstroms: enough that a
 #: coordinate file's rounding (0.001 A a coordinate in PDB) cannot carry it back out.
@@ -283,7 +294,7 @@ class CAAdjustment:
     n_unconverged
         Models still not satisfied when the sweeps ran out.
     n_twists
-        Links into a proline, as given, about which the chain turned in a way no real one does.
+        Trans links into a proline that, as given, ran into it in a way no real one does.
         Only ``"strict"`` looks.
     """
 
@@ -411,6 +422,19 @@ def _spacing_windows(
     )
 
 
+def _maybe_cis(spacing: np.ndarray, bonded: np.ndarray) -> np.ndarray:
+    """Say which links could be real cis peptides: :data:`_MAYBE_CIS` apart, beside sound links.
+
+    An end of a segment has no link there to doubt, which counts for it, as in
+    :func:`_spacing_windows`.
+    """
+    sound = (classify_links(spacing) == LINK_TRANS_SPAN) | ~bonded
+    padded = np.concatenate([[True], sound, [True]])
+    low, high = _MAYBE_CIS
+    maybe: np.ndarray = bonded & (spacing >= low) & (spacing <= high) & padded[:-2] & padded[2:]
+    return maybe
+
+
 def _angle_windows(
     spacing: np.ndarray, bonded: np.ndarray, level: str, prolines: np.ndarray | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -475,14 +499,14 @@ def _twists(x: np.ndarray) -> np.ndarray:
 class _ApproachWindows:
     """The windows :data:`BEFORE_PROLINE` puts on one trace, in radians.
 
-    ``twist_centre``, ``twist_reach`` and ``twist_aim`` are ``(n - 1,)``, one per consecutive
-    pair; ``angle_low`` and ``angle_high`` are ``(n,)``, one per residue. Whatever is not held has
-    a window nothing is outside of.
+    ``twist_centre`` and ``twist_reach`` are ``(n - 1,)``, one per consecutive pair;
+    ``angle_low`` and ``angle_high`` are ``(n,)``, one per residue. Whatever is not held has a
+    window nothing is outside of. ``n_turned`` is how many links were of neither kind.
     """
 
+    n_turned: int
     twist_centre: np.ndarray
     twist_reach: np.ndarray
-    twist_aim: np.ndarray
     angle_low: np.ndarray
     angle_high: np.ndarray
 
@@ -495,59 +519,58 @@ class _ApproachWindows:
         return int(np.count_nonzero(np.abs(off) > self.twist_reach[1:-1]))
 
 
+def _is_within(value: float, window: tuple[float, float]) -> bool:
+    """Say whether an angle in degrees is inside a window that may run through -180."""
+    low, high = window
+    return (value - low) % 360.0 <= high - low
+
+
 def _approach_windows(
     x: np.ndarray,
-    bonded: np.ndarray,
+    trans: np.ndarray,
     prolines: np.ndarray | None,
     glycines: np.ndarray | None,
 ) -> _ApproachWindows:
     """Decide, from the trace as given, how the chain must run into each proline.
 
-    A link that is helical in both its twist and its angle stays helical. Every other one is
-    extended, as nearly nine in ten real ones are. Which it is gets decided once, here, so that a
-    link can't change its mind while the sweeps run.
+    A link that is helical, or extended, in both its twist and its angle is real and only has to
+    stay so. One that is neither is made a usual extended one, as nearly nine in ten real ones are.
+    Which it is gets decided once, here, so that a link can't change its mind while the sweeps run,
+    and one that is turned goes all the way and doesn't stop at the edge of what real ones do.
 
-    A link without a bonded one on each side has no twist and is left alone. ``prolines`` of
-    ``None`` leaves them all alone.
+    ``trans`` is ``(n - 1,)`` booleans: the bonded pairs there's no reason to think are cis. A link
+    without one on each side has no twist :data:`BEFORE_PROLINE` speaks of and is left alone.
+    ``prolines`` of ``None`` leaves them all alone.
     """
     n = x.shape[0]
-    windows = _ApproachWindows(
-        twist_centre=np.zeros(max(n - 1, 0)),
-        twist_reach=np.full(max(n - 1, 0), np.inf),
-        twist_aim=np.full(max(n - 1, 0), np.inf),
-        angle_low=np.full(n, -np.inf),
-        angle_high=np.full(n, np.inf),
-    )
-    if prolines is None or n < 4:
-        return windows
-    twists = np.degrees(_twists(x))
-    angles = np.degrees(_angles(x))
-    has_twist = bonded[:-2] & bonded[1:-1] & bonded[2:]
-    for first in np.flatnonzero(has_twist & prolines[2:-1]) + 1:
-        if prolines[first]:
-            real = BEFORE_PROLINE[RESIDUE_CLASS_PRO]
-        elif glycines is not None and glycines[first]:
-            real = BEFORE_PROLINE[RESIDUE_CLASS_GLY]
-        else:
-            real = BEFORE_PROLINE[RESIDUE_CLASS_ANY]
-        helical = (
-            real.helix_twist[0] <= twists[first - 1] <= real.helix_twist[1]
-            and angles[first - 1] <= real.helix_angle_max
-        )
-        if helical:
-            low, high = aim_low, aim_high = real.helix_twist
-            windows.angle_high[first] = np.radians(real.helix_angle_max)
-        else:
-            (low, high), (aim_low, aim_high) = real.twist, real.twist_aim
-            windows.angle_low[first], windows.angle_high[first] = np.radians(real.angle)
-        centre = 0.5 * (low + high)
-        # One reach either side, so the aim is the end that is nearer the centre. The margin
-        # stops a twist from being put exactly on the edge of its window.
-        reach = min(centre - aim_low, aim_high - centre)
-        windows.twist_centre[first] = np.radians(centre)
-        windows.twist_reach[first] = np.radians(0.5 * (high - low))
-        windows.twist_aim[first] = np.radians(min(reach, 0.5 * (high - low) - _ANGLE_MARGIN))
-    return windows
+    centre = np.zeros(max(n - 1, 0))
+    reach = np.full(max(n - 1, 0), np.inf)
+    angle_low = np.full(n, -np.inf)
+    angle_high = np.full(n, np.inf)
+    n_turned = 0
+    if prolines is not None and n >= 4:
+        twists = np.degrees(_twists(x))
+        angles = np.degrees(_angles(x))
+        has_twist = trans[:-2] & trans[1:-1] & trans[2:]
+        for first in np.flatnonzero(has_twist & prolines[2:-1]) + 1:
+            if prolines[first]:
+                real = BEFORE_PROLINE[RESIDUE_CLASS_PRO]
+            elif glycines is not None and glycines[first]:
+                real = BEFORE_PROLINE[RESIDUE_CLASS_GLY]
+            else:
+                real = BEFORE_PROLINE[RESIDUE_CLASS_ANY]
+            twist, angle = twists[first - 1], angles[first - 1]
+            if _is_within(twist, real.helix_twist) and angle <= real.helix_angle_max:
+                window = real.helix_twist
+                angle_high[first] = np.radians(real.helix_angle_max)
+            else:
+                extended = _is_within(twist, real.twist)
+                window = real.twist if extended else real.usual_twist
+                n_turned += not extended
+                angle_low[first], angle_high[first] = np.radians(real.angle)
+            centre[first] = np.radians(0.5 * (window[0] + window[1]))
+            reach[first] = np.radians(0.5 * (window[1] - window[0]))
+    return _ApproachWindows(n_turned, centre, reach, angle_low, angle_high)
 
 
 def _near_pairs(x: np.ndarray, bonded: np.ndarray, within: float = CA_CLASH_DISTANCE) -> np.ndarray:
@@ -673,7 +696,10 @@ def adjust_alpha_carbons(
         spacing, bonded, level
     )
     approach = _approach_windows(
-        start, bonded, prolines if level == ADJUST_STRICT else None, glycines
+        start,
+        bonded & ~_maybe_cis(spacing, bonded),
+        prolines if level == ADJUST_STRICT else None,
+        glycines,
     )
     angle_low, angle_high = _angle_windows(spacing, bonded, level, prolines)
     angle_low = np.maximum(angle_low, approach.angle_low)
@@ -691,7 +717,7 @@ def adjust_alpha_carbons(
         n_contacts=int(pairs.shape[0]),
         n_cis_kept=n_cis_kept,
         n_cis_refused=n_cis_refused,
-        n_twists=approach.outside(start),
+        n_twists=approach.n_turned,
     )
     if not (bad_links or bad_angles or pairs.shape[0] or found.n_twists):
         return ca, found
@@ -714,7 +740,7 @@ def adjust_alpha_carbons(
             angle_high - margin,
             approach.twist_centre,
             approach.twist_reach,
-            approach.twist_aim,
+            approach.twist_reach - margin,
             watched,
             CA_CLASH_DISTANCE,
             CA_CLASH_DISTANCE + _SPACING_MARGIN,

@@ -532,6 +532,47 @@ class TestTheLinkIntoAProline:
         assert np.all((_spacing(out) >= low) & (_spacing(out) <= high))
         np.testing.assert_array_equal(ca, given)
 
+    def test_it_is_turned_all_the_way_to_a_usual_twist(self) -> None:
+        """Stopping at the edge of what real links do would leave every one of them unusual."""
+        ca = _chain([3.81] * 5, angle=115.0, dihedral=180.0)
+        out, _ = adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=_only(6, 3))
+        low, high = BEFORE_PROLINE[RESIDUE_CLASS_ANY].usual_twist
+        assert low <= _twist(out, 2) <= high
+
+    @pytest.mark.parametrize("twist", [-60.0, -120.0, 160.0])
+    def test_an_unusual_twist_real_links_have_is_left_alone(self, twist: float) -> None:
+        ca = _chain([3.81] * 5, angle=115.0, dihedral=180.0 - twist)
+        out, tally = adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=_only(6, 3))
+        assert out is ca and tally.n_twists == 0
+
+    def test_a_cis_proline_is_left_alone(self) -> None:
+        """The windows are of trans links; a cis one turns the chain its own way."""
+        spacings = [3.81, 3.81, 2.95, 3.81, 3.81]
+        cis = _chain(spacings, angle=100.0, dihedral=50.0)
+        out, tally = adjust_alpha_carbons(cis, _bonded(6), level="strict", prolines=_only(6, 3))
+        assert out is cis and (tally.n_cis_kept, tally.n_twists) == (1, 0)
+        trans = _chain([3.81] * 5, angle=100.0, dihedral=50.0)
+        assert (
+            adjust_alpha_carbons(trans, _bonded(6), level="strict", prolines=_only(6, 3))[
+                1
+            ].n_twists
+            == 1
+        )
+
+    @pytest.mark.parametrize("spacing", [2.80, 3.20])
+    def test_nor_is_one_at_the_edges_of_what_real_cis_links_measure(self, spacing: float) -> None:
+        """A third of real cis links are outside the spacings one is BUILT cis at."""
+        ca = _chain([3.81, 3.81, spacing, 3.81, 3.81], angle=100.0, dihedral=50.0)
+        prolines = _only(6, 3)
+        assert (
+            adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=prolines)[1].n_twists == 0
+        )
+        # Beside a link that isn't sound, a spacing like that is noise and the twist is judged.
+        ca = _chain([3.81, 3.30, spacing, 3.81, 3.81], angle=115.0, dihedral=50.0)
+        assert (
+            adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=prolines)[1].n_twists == 1
+        )
+
     def test_repair_does_not_look(self) -> None:
         ca = _chain([3.81] * 5, angle=115.0, dihedral=50.0)
         prolines = _only(6, 2, 3)

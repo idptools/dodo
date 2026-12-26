@@ -2367,7 +2367,7 @@ class TestTraceDiagnosis:
 
         ca, *_ = _truth()
         ca = self._drawn_to(ca, 10, 2.98)  # a real cis peptide's spacing
-        ca = self._drawn_to(ca, 25, 3.20)  # inside the cis window, where no real peptide is
+        ca = self._drawn_to(ca, 25, 3.25)  # inside the cis window, where no real peptide is
         ca = self._drawn_to(ca, 40, 4.60)  # further than any peptide reaches
         names = ["ALA"] * 60
         names[11] = "PRO"

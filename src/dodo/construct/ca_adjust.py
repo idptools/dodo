@@ -72,12 +72,13 @@ by its ring, says which. The report goes on saying so.
 
 Cis peptides
 ------------
-A bonded pair 2.89 to 3.05 A apart has the spacing of a real cis peptide
+A bonded pair 2.70 to 3.20 A apart has the spacing of a real cis peptide
 (:data:`~.backbone_refine.REAL_CIS_CA_CA`) and is left alone -- IF the links either side of it
 are sound. Spacing alone cannot tell a cis peptide from noise that happens to land there, and
-the neighbours can. MEASURED: of 176 cis-spaced links in 200 AlphaFold models, 164 have a sound
-link on both sides (the 141 of them before a proline have a median pLDDT of 86); of 374 in the
-20 diffusion-model frames, 2 do. A cis-spaced link with an unsound neighbour is treated as
+the neighbours can. MEASURED: of 144 cis-spaced links in 200 AlphaFold models, 132 have a sound
+link on both sides; of 1,134 in the 20 diffusion-model frames, 5 do. On 619 X-ray, cryo-EM and
+NMR chains, 232 of 247 real cis peptides are kept, and 10 of the 15 that aren't are next to
+another cis one. A cis-spaced link with an unsound neighbour is treated as
 what it almost always is and made trans.
 """
 
@@ -204,12 +205,6 @@ BEFORE_PROLINE: Final[dict[int, ProlineApproach]] = {
         (-161.0, -55.0), (-129.0, -73.0), (99.0, 130.0), (34.0, 94.0), 104.0
     ),
 }
-
-#: Spacings, in Angstroms, at which a link between two sound ones may be a real cis peptide, for the
-#: one purpose of not judging its twist by :data:`BEFORE_PROLINE`. MEASURED: the 1st and 99th
-#: percentiles of 247 cis peptides in 619 X-ray, cryo-EM and NMR chains. It's wider than
-#: :data:`~.backbone_refine.REAL_CIS_CA_CA`, which holds 66% of them and decides what is BUILT cis.
-_MAYBE_CIS: Final[tuple[float, float]] = (2.75, 3.30)
 
 #: How far inside a spacing range a link moved into it is put, in Angstroms: enough that a
 #: coordinate file's rounding (0.001 A a coordinate in PDB) cannot carry it back out.
@@ -379,11 +374,12 @@ def _relax_function() -> Any:
 
 def _spacing_windows(
     spacing: np.ndarray, bonded: np.ndarray, level: str
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Decide, from the trace as given, the window and the aim of every consecutive pair.
 
-    Returns ``(low, high, aim_low, aim_high, n_cis_kept, n_cis_refused)``. A pair that is not
-    bonded gets a window nothing is outside of.
+    Returns ``(low, high, aim_low, aim_high, cis, n_cis_refused)``, where ``cis`` is ``(n - 1,)``
+    booleans: the pairs kept as cis peptides. A pair that is not bonded gets a window nothing is
+    outside of.
     """
     classes = classify_links(spacing)
     sound = classes == LINK_TRANS_SPAN
@@ -417,22 +413,9 @@ def _spacing_windows(
         high,
         aim_low,
         aim_high,
-        int(np.count_nonzero(cis)),
+        cis,
         int(np.count_nonzero(cis_spaced & ~cis)),
     )
-
-
-def _maybe_cis(spacing: np.ndarray, bonded: np.ndarray) -> np.ndarray:
-    """Say which links could be real cis peptides: :data:`_MAYBE_CIS` apart, beside sound links.
-
-    An end of a segment has no link there to doubt, which counts for it, as in
-    :func:`_spacing_windows`.
-    """
-    sound = (classify_links(spacing) == LINK_TRANS_SPAN) | ~bonded
-    padded = np.concatenate([[True], sound, [True]])
-    low, high = _MAYBE_CIS
-    maybe: np.ndarray = bonded & (spacing >= low) & (spacing <= high) & padded[:-2] & padded[2:]
-    return maybe
 
 
 def _angle_windows(
@@ -538,7 +521,7 @@ def _approach_windows(
     Which it is gets decided once, here, so that a link can't change its mind while the sweeps run,
     and one that is turned goes all the way and doesn't stop at the edge of what real ones do.
 
-    ``trans`` is ``(n - 1,)`` booleans: the bonded pairs there's no reason to think are cis. A link
+    ``trans`` is ``(n - 1,)`` booleans: the bonded pairs that aren't kept as cis. A link
     without one on each side has no twist :data:`BEFORE_PROLINE` speaks of and is left alone.
     ``prolines`` of ``None`` leaves them all alone.
     """
@@ -692,12 +675,11 @@ def adjust_alpha_carbons(
         raise GeometryError(
             "Two consecutive alpha carbons coincide, giving a zero-length virtual bond."
         )
-    low, high, aim_low, aim_high, n_cis_kept, n_cis_refused = _spacing_windows(
-        spacing, bonded, level
-    )
+    low, high, aim_low, aim_high, cis, n_cis_refused = _spacing_windows(spacing, bonded, level)
+    n_cis_kept = int(np.count_nonzero(cis))
     approach = _approach_windows(
         start,
-        bonded & ~_maybe_cis(spacing, bonded),
+        bonded & ~cis,
         prolines if level == ADJUST_STRICT else None,
         glycines,
     )

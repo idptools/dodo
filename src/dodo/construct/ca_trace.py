@@ -52,13 +52,13 @@ Cis peptides
 ------------
 Two alpha carbons closer than 3.30 A are not a compressed trans peptide: that distance is the
 measured boundary between the cis and the trans population
-(:data:`dodo.validate.reference.CA_CA_CIS_THRESHOLD`), and in this repository's fixtures every
-trustworthy link below it is cis, 2.97 to 3.04 A across. Such a pair is given a cis peptide unit
-(omega 0) with exact bond lengths, over the window 2.60 to 3.30 A
-(:func:`~dodo.construct.backbone_refine.peptide_unit_geometry`). Built as a trans unit, which is
-what used to happen, a real cis-proline came out with a C-N bond of 0.92 A. The report counts the
-units built cis: a handful before prolines is a protein, hundreds is a trace whose virtual bonds
-are simply too short.
+(:data:`dodo.validate.reference.CA_CA_CIS_THRESHOLD`), and in real structures nearly every link
+below it is cis, 2.70 to 3.20 A across (:data:`~dodo.construct.backbone_refine.REAL_CIS_CA_CA`).
+Such a pair is given a cis peptide unit (omega 0) with exact bond lengths, over the window 2.60
+to 3.30 A (:func:`~dodo.construct.backbone_refine.peptide_unit_geometry`). Built as a trans unit,
+which is what used to happen, a real cis-proline came out with a C-N bond of 0.92 A. The report
+counts the units built cis: a handful before prolines is a protein, hundreds is a trace whose
+virtual bonds are simply too short.
 
 What this cannot fix
 --------------------
@@ -80,7 +80,7 @@ peptide bond in the models it returns and counts those outside the window
 And it says what the alpha carbons could be at all. A backbone is built across every link of a
 segment, so "built" does not mean "a peptide": each link is classed by its spacing alone
 (:func:`~dodo.construct.backbone_refine.classify_links`) as the spacing of a real cis peptide
-(2.89 to 3.05 A), one a trans peptide spans (3.608 to 4.009 A), or one no peptide spans, and the
+(2.70 to 3.20 A), one a trans peptide spans (3.608 to 4.009 A), or one no peptide spans, and the
 report carries the three counts (:attr:`CATraceReport.diagnosis`). The units built cis are
 split the same way, real spacing against fallback; residues whose N-CA-C angle the alpha
 carbons force out of range are counted; and a trace whose built backbone has the wrong hand --
@@ -2111,7 +2111,7 @@ class CATraceReport:
 
     @property
     def n_real_cis_links(self) -> int:
-        """Those with the spacing of a real cis peptide (2.89 to 3.05 A)."""
+        """Those with the spacing of a real cis peptide (2.70 to 3.20 A)."""
         return self.diagnosis.n_real_cis
 
     @property

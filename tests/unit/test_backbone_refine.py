@@ -1367,10 +1367,10 @@ class TestLinkClasses:
     """What a pair of alpha carbons can be, from the distance between them alone.
 
     A backbone is built across every link, so "built" says nothing about whether a peptide
-    could be there. MEASURED on every trustworthy link of the all-atom data (29,019): ten cis
-    peptides 2.890 to 3.041 A across, no trans peptide under 3.50 A; and a trans unit keeps its
-    C-N bond inside the validator's window from 3.608 to 4.009 A. A diffusion model's raw
-    trajectory has 77% of its links in neither.
+    could be there. MEASURED on 619 X-ray, cryo-EM and NMR chains: 243 of 247 cis peptides are
+    2.70 to 3.20 A across, and 1 of 127,027 trans ones is; and a trans unit keeps its C-N bond
+    inside the validator's window from 3.608 to 4.009 A. A diffusion model's raw trajectory has
+    49% of its links in neither.
     """
 
     #: CA-CA of the ten trustworthy cis peptides (dnmt3a, arf19, p300 at pLDDT >= 70; frames).
@@ -1390,10 +1390,10 @@ class TestLinkClasses:
 
         cis, trans, neither = LINK_REAL_CIS, LINK_TRANS_SPAN, LINK_UNSPANNED
         assert len({cis, trans, neither}) == 3
-        assert REAL_CIS_CA_CA == (2.89, 3.05)
+        assert REAL_CIS_CA_CA == (2.70, 3.20)
         assert classify_links(np.array(self.TRUSTED_CIS)).tolist() == [cis] * 10
         shortest, longest = trans_span_range()
-        below = [0.3, 2.60, 2.889, 2.89, 3.05, 3.051, 3.30, 3.50, shortest - 1e-6]
+        below = [0.3, 2.60, 2.699, 2.70, 3.20, 3.201, 3.30, 3.50, shortest - 1e-6]
         spacing = np.array(
             [*below, shortest, 3.687, 3.81, 3.924, longest, longest + 1e-6, 4.95, 8.0]
         )

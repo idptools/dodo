@@ -139,15 +139,15 @@ LINK_REAL_CIS: Final[int] = 0
 LINK_TRANS_SPAN: Final[int] = 1
 LINK_UNSPANNED: Final[int] = 2
 
-#: CA-CA distances of real cis peptides, in Angstroms. MEASURED over every trustworthy link of
-#: this repository's all-atom data -- 6kn7, 100 simulation frames, three AlphaFold models at
-#: pLDDT >= 70; 29,019 links -- with omega within 30 degrees of zero and a sound C-N bond: ten
-#: of them, 2.890 to 3.041 A apart, eight preceding a proline; widened to the hundredth. Of the
-#: same links the shortest TRANS one is 3.50 A across, so nothing real lies between: an
-#: AlphaFold model's low-confidence tail is full of pairs 3.05 to 3.5 A apart, and every one
-#: of them, where there is a backbone to look at, is a twisted peptide (omega 30 to 150
-#: degrees), which is not a thing a protein has.
-REAL_CIS_CA_CA: Final[tuple[float, float]] = (2.89, 3.05)
+#: CA-CA distances of real cis peptides, in Angstroms. MEASURED over the 127,280 peptides of 619
+#: X-ray, cryo-EM and NMR chains, one per PDB entry: 247 are cis (omega within 60 degrees of
+#: zero), 184 of them before a proline, and 243 are in this range. One of the 127,027 trans
+#: peptides is. The rest of the cis ones run up to 3.57 A, where strained trans peptides start.
+#:
+#: Pairs 3.2 to 3.3 A apart are left out because in a model they're mostly noise: MEASURED, one of
+#: the 247 real cis peptides is there, against 26 of 70,020 links in coarse-grained simulations
+#: (counting those between two sound ones), which have 3 at 3.05 to 3.20 A.
+REAL_CIS_CA_CA: Final[tuple[float, float]] = (2.70, 3.20)
 
 #: Spread of the N-CA-C angle in real backbones: its standard deviation, in degrees. MEASURED
 #: over the same trustworthy residues (29,191): mean 110.34, sd 2.84, range 98.2 to 125.8.

@@ -210,7 +210,7 @@ all changed. Within one version a seed is still bit-identical.
   gives the alpha carbons running into a proline a twist and an angle that real chains have, and
   keeps the angle at the proline to 130°. The first proline of a pair also has its own Ramachandran
   map. On the same STARLING ensemble, residues before a proline with ψ between −120° and −60° go from
-  238 to 3 of 1,100, and the median energy after all-atom repacking from −1,083 to −1,655 kcal/mol.
+  238 to 2 of 1,100, and the median energy after all-atom repacking from −1,083 to −1,655 kcal/mol.
   `strict` moves alpha carbons further to do it: 0.67 Å root-mean-square there and 3.2 Å at most, up
   from 0.27 Å and 1.1 Å. The radius of gyration changes by 0.3% at most.
   Nearly all links real chains have are left alone, cis ones included: on 619 X-ray, cryo-EM and NMR chains,
@@ -246,6 +246,9 @@ all changed. Within one version a seed is still bit-identical.
 - Rebuilding accepts an anchor with a carbonyl oxygen but no carbonyl carbon; the unavailable
   seam constraint is omitted instead of aborting the run.
 - `add-backbone` built a 0.92 Å peptide bond across a real cis peptide and reported nothing.
+- `add-backbone` made about a third of real cis peptides trans, because it only took alpha carbons
+  2.89–3.05 Å apart for cis. The range is now 2.70–3.20 Å, measured on 619 X-ray, cryo-EM and NMR
+  chains: 232 of their 247 cis peptides are built cis, up from 159, and no more trans ones are.
 - The compiled refinement kernel and its numpy fallback gave different coordinates for the same
   seed (up to 1 Å). They now agree to rounding, which shifted the kernel's output once.
 - Refinement and the clash polish now treat atoms more than three bonds apart as contacts even

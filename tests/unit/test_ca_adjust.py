@@ -239,9 +239,9 @@ class TestWhatIsMovedEndsUpBuildable:
         assert (total.n_models, total.n_models_moved, total.n_unconverged) == (20, 20, 0)
         # MEASURED 0.83 A; a rebuild from one end moves atoms by tens.
         assert total.rms_shift < 1.0
-        # 374 links sit at a cis peptide's spacing by chance, and all but two have an unsound
+        # 1,134 links sit at a cis peptide's spacing by chance, and all but five have an unsound
         # link beside them.
-        assert (total.n_cis_kept, total.n_cis_refused) == (2, 372)
+        assert (total.n_cis_kept, total.n_cis_refused) == (5, 1129)
 
     def test_the_same_trace_gives_the_same_answer(self) -> None:
         ca = _scrambled(80, 3)
@@ -365,6 +365,24 @@ class TestCisPeptides:
         assert out is ca
         assert (tally.n_cis_kept, tally.n_cis_refused) == (1, 0)
 
+    @pytest.mark.parametrize("level", ["repair", "strict"])
+    @pytest.mark.parametrize("spacing", [2.72, 2.81, 2.88, 3.06, 3.12, 3.19])
+    def test_the_whole_range_of_real_cis_peptides_is_left_alone(
+        self, spacing: float, level: str
+    ) -> None:
+        """MEASURED: 243 of 247 cis peptides in 619 deposited chains are 2.70 to 3.20 A across."""
+        ca = _chain([3.81] * 6 + [spacing] + [3.81] * 7, angle=110.0)
+        out, tally = adjust_alpha_carbons(ca, _bonded(ca.shape[0]), level=level)
+        assert out is ca
+        assert (tally.n_cis_kept, tally.n_cis_refused) == (1, 0)
+
+    @pytest.mark.parametrize("spacing", [2.65, 3.25])
+    def test_a_link_just_outside_that_range_is_made_trans(self, spacing: float) -> None:
+        ca = _chain([3.81] * 6 + [spacing] + [3.81] * 7, angle=110.0)
+        out, tally = adjust_alpha_carbons(ca, _bonded(ca.shape[0]))
+        assert tally.n_cis_kept == 0
+        assert classify_links(_spacing(out))[6] == LINK_TRANS_SPAN
+
     def test_one_beside_an_unsound_link_is_made_trans(self) -> None:
         ca = self._with_cis(4.6)
         out, tally = adjust_alpha_carbons(ca, _bonded(ca.shape[0]))
@@ -378,15 +396,16 @@ class TestCisPeptides:
         assert out is ca and tally.n_cis_kept == 1
 
     def test_a_real_models_cis_prolines_are_kept(self) -> None:
-        """dnmt3a: four cis-spaced links, all with sound neighbours, among 57 unsound ones."""
+        """dnmt3a: 16 cis-spaced links, 15 with sound neighbours, all cis in the model itself."""
         trace = prepare_ca_trace(read_structure(DNMT3A))
         ca = trace.reference.xyz
         out, tally = adjust_alpha_carbons(ca, trace.bonded_to_next)
-        assert (tally.n_cis_kept, tally.n_cis_refused) == (4, 0)
+        assert (tally.n_cis_kept, tally.n_cis_refused) == (15, 1)
         before = classify_links(_spacing(ca)) == LINK_REAL_CIS
         after = classify_links(_spacing(out)) == LINK_REAL_CIS
-        assert np.array_equal(before, after) and int(before.sum()) == 4
-        assert REAL_CIS_CA_CA[0] <= _spacing(out)[before].min()
+        assert (int(before.sum()), int(after.sum())) == (16, 15)
+        assert not np.any(after & ~before)
+        assert REAL_CIS_CA_CA[0] <= _spacing(out)[after].min()
 
 
 class TestATraceThatWillNotSettle:
@@ -747,7 +766,7 @@ class TestRebuildBackboneAdjustsByDefault:
     def test_an_unbuildable_trace_is_repaired_and_the_report_says_so(self) -> None:
         given = read_structure(SYNUCLEIN).xyz
         left = rebuild_backbone(SYNUCLEIN, adjust_ca="off", workers=1, progress=False)
-        assert left.n_peptide_bonds_outside == 38 and left.n_unspanned_links == 110
+        assert left.n_peptide_bonds_outside == 38 and left.n_unspanned_links == 59
         report = rebuild_backbone(SYNUCLEIN, workers=1, progress=False)
         assert report.ok
         assert report.n_peptide_bonds_outside == 0
@@ -818,9 +837,9 @@ class TestRebuildBackboneAdjustsByDefault:
     def test_a_real_models_cis_prolines_are_still_cis(self) -> None:
         report = rebuild_backbone(DNMT3A, workers=1, progress=False)
         assert report.n_unspanned_links == 0 and report.n_peptide_bonds_outside == 0
-        assert (report.n_real_cis_links, report.diagnosis.n_built_cis_real) == (4, 4)
+        assert (report.n_real_cis_links, report.diagnosis.n_built_cis_real) == (15, 15)
         assert report.diagnosis.n_built_cis_fallback == 0
-        assert report.adjustment.n_cis_kept == 4
+        assert report.adjustment.n_cis_kept == 15
 
 
 @pytest.mark.usefixtures("_xtclib")

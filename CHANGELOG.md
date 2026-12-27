@@ -199,7 +199,7 @@ all changed. Within one version a seed is still bit-identical.
   coordinates a PDB file cannot hold are refused before the build, not after it.
 - **Prolines get a phi their ring can close on.** The refinement now scores proline on its own
   Ramachandran map, so all-atom models built on DODO's backbones clash far less. On a STARLING
-  ensemble with 22 prolines, 92% of them come out within 45° of −63° where 36% did
+  ensemble with 22 prolines, 93.7% of them come out within 45° of −63° where 34.5% did
   (`--adjust-ca strict`). The cost is N–CA–C: more residues have a strained angle on generated
   and coarse-grained traces. Real structures come out as accurately as before, or slightly better.
 - **The peptide after a proline faces the right way more often.** The refinement turns one peptide at
@@ -210,7 +210,8 @@ all changed. Within one version a seed is still bit-identical.
   gives the alpha carbons running into a proline a twist and an angle that real chains have, and
   keeps the angle at the proline to 130°. The first proline of a pair also has its own Ramachandran
   map. On the same STARLING ensemble, residues before a proline with ψ between −120° and −60° go from
-  238 to 2 of 1,100, and the median energy after all-atom repacking from −1,083 to −1,655 kcal/mol.
+  146 to 2 of 1,100. With all three proline changes, its median energy after all-atom repacking goes
+  from −377 to −1,647 kcal/mol, and it is lower in all 50 frames.
   `strict` moves alpha carbons further to do it: 0.67 Å root-mean-square there and 3.2 Å at most, up
   from 0.27 Å and 1.1 Å. The radius of gyration changes by 0.3% at most.
   Nearly all links real chains have are left alone, cis ones included: on 619 X-ray, cryo-EM and NMR chains,

@@ -533,9 +533,8 @@ dodo add-backbone system_ca.pdb -t run.xtc --frames ::10 -o run_backbone.xtc
 Exit status is `0` when every residue received a backbone and `2` when some residue stood alone
 and kept only its alpha carbon; errors and usage errors are as for [every command](#exit-status).
 A trace whose spacing is not a protein's does **not** change the exit status — see
-[what the report says](#what-the-report-says-about-the-trace). Trajectories need
-[xtclib](https://github.com/holehouse-lab/xtclib) (`pip install xtclib`); everything else works
-without it.
+[what the report says](#what-the-report-says-about-the-trace). Trajectories are read and written
+with [xtclib](https://github.com/holehouse-lab/xtclib), which is installed with DODO.
 
 Three refusals worth knowing, all made before anything is built:
 

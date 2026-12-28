@@ -18,9 +18,9 @@ and so are the unit-cell vectors.
 Why xtclib
 ----------
 The codec is `xtclib <https://github.com/holehouse-lab/xtclib>`_, a small C/Cython implementation
-of XTC compression whose only runtime dependency is numpy, which keeps DODO's base install as
-light as it is. It is optional: this module imports it on first use and asks for
-``pip install xtclib`` if it is absent, so ``import dodo.io`` never pays for it.
+of XTC compression whose only runtime dependency is numpy. It is installed with DODO, but this
+module still imports it on first use, so ``import dodo.io`` never pays for it, and asks for
+``pip install xtclib`` if an environment has lost it.
 Its reader is used frame by frame rather than through its read-everything convenience, so a
 frame selection never loads more of a long trajectory than it keeps.
 """

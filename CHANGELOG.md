@@ -80,8 +80,8 @@ all changed. Within one version a seed is still bit-identical.
   ensembles too; `read_structure` still reads such a file as one model, as the specification
   says. Frames of an ensemble are built in parallel processes when there is enough work to pay
   for them (`--workers`), with bit-identical results.
-- GROMACS `.xtc` trajectories, via the optional [xtclib](https://github.com/holehouse-lab/xtclib)
-  package (`pip install xtclib`, or the `xtc` extra): `dodo add-backbone -t run.xtc` builds one
+- GROMACS `.xtc` trajectories, via [xtclib](https://github.com/holehouse-lab/xtclib), which is now
+  installed with DODO: `dodo add-backbone -t run.xtc` builds one
   model per frame of an alpha-carbon trajectory, with `--frames` to select them (negative forms
   such as `-2:` included), and writes the result as a multi-model PDB/mmCIF or as an `.xtc` with
   a topology beside it, PDB or mmCIF. `dodo.io.xtc` exposes `read_xtc`, `iter_xtc_frames` and

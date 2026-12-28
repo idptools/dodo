@@ -16,7 +16,7 @@ MEASURED with the tables and the refinement as shipped::
     50 held-out frames, 11,057 residues
                           N        C        O      N-CA-C spread
     placed only       0.164    0.236    0.674   10.09 degrees
-    refined           0.132    0.167    0.478    3.20 degrees
+    refined           0.132    0.166    0.472    3.20 degrees
     the frames                                   2.83 degrees
 
 Mean distance from the true atom, in Angstroms, over every residue; the spread is a standard

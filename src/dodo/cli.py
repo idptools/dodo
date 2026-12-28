@@ -625,7 +625,7 @@ def _build_parser() -> _Parser:
         metavar="XTC",
         help=(
             "GROMACS .xtc trajectory over the structure's atoms; one model is built per frame and "
-            "the structure file supplies the topology only. Needs xtclib (pip install xtclib)"
+            "the structure file supplies the topology only"
         ),
     )
     backbone_parser.add_argument(

@@ -617,17 +617,18 @@ class TestResidueClasses:
     """
 
     def test_classes_come_from_the_residue_names(self) -> None:
-        """Glycine is the one class with its own map; proline is measured not to want one."""
+        """Glycine and proline each have a map of their own; everything else shares one."""
         from dodo.construct.backbone_refine import (
             RESIDUE_CLASS_ANY,
             RESIDUE_CLASS_GLY,
+            RESIDUE_CLASS_PRO,
             residue_classes,
         )
 
         names = ["ALA", "GLY", "PRO", "gly", "pro", "UNK", "X", "MSE"]
-        a, g = RESIDUE_CLASS_ANY, RESIDUE_CLASS_GLY
-        assert residue_classes(names).tolist() == [a, g, a, g, a, a, a, a]
-        assert residue_classes(np.array(names)).tolist() == [a, g, a, g, a, a, a, a]
+        a, g, p = RESIDUE_CLASS_ANY, RESIDUE_CLASS_GLY, RESIDUE_CLASS_PRO
+        assert residue_classes(names).tolist() == [a, g, p, g, p, a, a, a]
+        assert residue_classes(np.array(names)).tolist() == [a, g, p, g, p, a, a, a]
         assert residue_classes([]).shape == (0,)
 
     def test_no_classes_is_the_one_map_for_every_residue(self, initial) -> None:
@@ -670,11 +671,147 @@ class TestResidueClasses:
         one_map = refine_backbone(ca, n_xyz, c_xyz, backend="numpy", max_sweeps=0, **only)
         assert abs(one_map.energy_before - expected) > 1.0
 
+    def test_the_proline_map_shuts_out_a_phi_the_ring_forbids(self) -> None:
+        """Every phi outside -120 to -30 degrees costs a proline more than any other residue pays.
+
+        The general map all but gives the -180 to -150 bin away, which is how prolines on a
+        STARLING trace came out with a phi their ring can't close on.
+        """
+        from dodo.construct.backbone_refine import (
+            _RAMA_TABLES,
+            RESIDUE_CLASS_ANY,
+            RESIDUE_CLASS_PRO,
+        )
+
+        proline = _RAMA_TABLES[RESIDUE_CLASS_PRO]
+        assert proline[[0, 1, 5, 6, 7, 8, 9, 10, 11]].min() > _RAMA_TABLES[RESIDUE_CLASS_ANY].max()
+        assert proline[3:5].min(axis=1).max() < 0.3  # -90 to -30, where real prolines are
+        assert _RAMA_TABLES[RESIDUE_CLASS_ANY][0].min() < 0.5
+
+    def test_a_proline_before_a_proline_has_a_map_of_its_own(self) -> None:
+        """A psi the next ring forbids costs more there, but never as much as a phi of its own."""
+        from dodo.construct.backbone_refine import (
+            _RAMA_PENALTY_PRO_PRO,
+            _RAMA_TABLES,
+            RESIDUE_CLASS_PRO,
+        )
+
+        proline, pair = _RAMA_TABLES[RESIDUE_CLASS_PRO], np.asarray(_RAMA_PENALTY_PRO_PRO)
+        assert np.all(pair >= proline)
+        # phi -90 to -30, where the ring holds it; psi -120 to -60, where the next one's CD is.
+        assert pair[3:5, 2:4].min() == 3.0 and proline[3:5, 2:4].max() < 2.0
+        assert pair[3:5, 10:].max() < 1.0  # psi 120 to 180, where real ones are
+        ring_forbids = pair[[0, 1, 5, 6, 7, 8, 9, 10, 11]]
+        assert ring_forbids.min() > 3.0
+
+    def test_only_a_proline_minds_a_proline_after_it(self, initial) -> None:
+        """The Ramachandran term alone, with every residue flagged as before a proline."""
+        from dodo.construct.backbone_refine import _ALL_RAMA_TABLES, RESIDUE_CLASS_PRO
+
+        ca, n_xyz, c_xyz, _ = initial
+        flagged = np.ones(ca.shape[0], dtype=bool)
+        only = {"angle_weight": 0.0, "clash_weight": 0.0, "rama_weight": 20.0, "max_sweeps": 0}
+        plain = refine_backbone(ca, n_xyz, c_xyz, backend="numpy", **only)
+        same = refine_backbone(ca, n_xyz, c_xyz, backend="numpy", before_proline=flagged, **only)
+        assert same.energy_before == plain.energy_before
+
+        prolines = np.full(ca.shape[0], RESIDUE_CLASS_PRO)
+        result = refine_backbone(
+            ca,
+            n_xyz,
+            c_xyz,
+            backend="numpy",
+            residue_classes=prolines,
+            before_proline=flagged,
+            **only,
+        )
+        phi, psi = _phi_psi(result.n_xyz, ca, result.c_xyz)
+        i = np.clip((phi[:-1] + 180.0) // 30, 0, 11).astype(int)
+        j = np.clip((psi[1:] + 180.0) // 30, 0, 11).astype(int)
+        expected = 20.0 * float(np.sum(_ALL_RAMA_TABLES[-1][i, j] ** 2))
+        assert result.energy_before == pytest.approx(expected, rel=1e-9)
+
+    def test_the_backends_agree_on_pairs_of_prolines(self, initial) -> None:
+        from dodo.construct.backbone_refine import RESIDUE_CLASS_PRO
+
+        ca, n_xyz, c_xyz, _ = initial
+        proline = np.arange(ca.shape[0]) % 5 < 2
+        classes = np.where(proline, RESIDUE_CLASS_PRO, 0)
+        before = np.append(proline[1:], False)
+        slow, fast = (
+            refine_backbone(
+                ca, n_xyz, c_xyz, backend=b, residue_classes=classes, before_proline=before
+            )
+            for b in ("numpy", "numba")
+        )
+        assert np.allclose(slow.c_xyz, fast.c_xyz, atol=1e-9)
+        without = refine_backbone(ca, n_xyz, c_xyz, residue_classes=classes)
+        assert not np.allclose(without.c_xyz, fast.c_xyz)
+
+    def test_before_proline_of_the_wrong_shape_is_refused(self, initial) -> None:
+        ca, n_xyz, c_xyz, _ = initial
+        with pytest.raises(GeometryError, match="before_proline"):
+            refine_backbone(ca, n_xyz, c_xyz, before_proline=np.zeros(ca.shape[0] - 1, dtype=bool))
+
+    @pytest.mark.parametrize("backend", ["numba", "numpy"])
+    def test_a_proline_before_a_glycine_keeps_its_turn(self, backend: str) -> None:
+        """The peptide between a proline and a glycine comes out facing the way it really does.
+
+        Residues 67-75 of UniProt Q59WG7 (AlphaFold model v6), LINQPGLTY. The model has the
+        proline's psi at 138 degrees; one peptide at a time, the sweeps got stuck at -89.
+        """
+        from dodo.construct.backbone_refine import _dihedrals_batch, residue_classes
+
+        ca = np.array(
+            [
+                [-7.234, -7.520, 1.524],
+                [-5.564, -5.156, -0.971],
+                [-4.842, -6.173, -4.561],
+                [-2.641, -3.651, -6.421],
+                [-2.178, -4.825, -10.059],
+                [1.302, -4.035, -11.459],
+                [2.843, -3.596, -7.937],
+                [6.550, -4.516, -7.602],
+                [8.861, -4.965, -4.575],
+            ]
+        )
+        names = ["LEU", "ILE", "ASN", "GLN", "PRO", "GLY", "LEU", "THR", "TYR"]
+        placed = backbone_from_ca(ca)
+        built = refine_backbone(
+            ca, placed.n_xyz, placed.c_xyz, residue_classes=residue_classes(names), backend=backend
+        )
+        psi = _dihedrals_batch(built.n_xyz[4:5], ca[4:5], built.c_xyz[4:5], built.n_xyz[5:6])[0]
+        assert psi == pytest.approx(138.0, abs=30.0)
+
+    def test_turning_peptides_over_never_worsens_the_objective(self, initial, monkeypatch) -> None:
+        """Against the same refinement without the move, with every fourth residue a proline."""
+        from dodo.construct import backbone_refine
+
+        ca, n_xyz, c_xyz, _ = initial
+
+        def energies() -> list[float]:
+            """Return the objective reached with the prolines at each of the four offsets."""
+            reached = []
+            for offset in range(4):
+                proline = np.arange(ca.shape[0]) % 4 == offset
+                classes = np.where(proline, backbone_refine.RESIDUE_CLASS_PRO, 0)
+                refined = refine_backbone(ca, n_xyz, c_xyz, residue_classes=classes)
+                reached.append(refined.energy_after)
+            return reached
+
+        turned = energies()
+        monkeypatch.setattr(
+            backbone_refine, "_turn_over_after_prolines", lambda *_, energy, **__: energy()
+        )
+        swept_only = energies()
+        assert all(a <= b for a, b in zip(turned, swept_only, strict=True))
+        assert sum(turned) < sum(swept_only)  # at least one was worth turning
+
     def test_malformed_classes_are_refused(self, initial) -> None:
         ca, n_xyz, c_xyz, _ = initial
         with pytest.raises(GeometryError, match="residue_classes"):
             refine_backbone(ca, n_xyz, c_xyz, residue_classes=np.zeros(ca.shape[0] - 1))
-        for bad in (-1, 2):
+        for bad in (-1, 3):
             with pytest.raises(InvalidParameterError, match="residue_classes"):
                 refine_backbone(ca, n_xyz, c_xyz, residue_classes=np.full(ca.shape[0], bad))
 
@@ -1230,10 +1367,10 @@ class TestLinkClasses:
     """What a pair of alpha carbons can be, from the distance between them alone.
 
     A backbone is built across every link, so "built" says nothing about whether a peptide
-    could be there. MEASURED on every trustworthy link of the all-atom data (29,019): ten cis
-    peptides 2.890 to 3.041 A across, no trans peptide under 3.50 A; and a trans unit keeps its
-    C-N bond inside the validator's window from 3.608 to 4.009 A. A diffusion model's raw
-    trajectory has 77% of its links in neither.
+    could be there. MEASURED on 619 X-ray, cryo-EM and NMR chains: 243 of 247 cis peptides are
+    2.70 to 3.20 A across, and 1 of 127,027 trans ones is; and a trans unit keeps its C-N bond
+    inside the validator's window from 3.608 to 4.009 A. A diffusion model's raw trajectory has
+    49% of its links in neither.
     """
 
     #: CA-CA of the ten trustworthy cis peptides (dnmt3a, arf19, p300 at pLDDT >= 70; frames).
@@ -1253,10 +1390,10 @@ class TestLinkClasses:
 
         cis, trans, neither = LINK_REAL_CIS, LINK_TRANS_SPAN, LINK_UNSPANNED
         assert len({cis, trans, neither}) == 3
-        assert REAL_CIS_CA_CA == (2.89, 3.05)
+        assert REAL_CIS_CA_CA == (2.70, 3.20)
         assert classify_links(np.array(self.TRUSTED_CIS)).tolist() == [cis] * 10
         shortest, longest = trans_span_range()
-        below = [0.3, 2.60, 2.889, 2.89, 3.05, 3.051, 3.30, 3.50, shortest - 1e-6]
+        below = [0.3, 2.60, 2.699, 2.70, 3.20, 3.201, 3.30, 3.50, shortest - 1e-6]
         spacing = np.array(
             [*below, shortest, 3.687, 3.81, 3.924, longest, longest + 1e-6, 4.95, 8.0]
         )

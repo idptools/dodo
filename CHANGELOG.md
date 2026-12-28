@@ -80,8 +80,8 @@ all changed. Within one version a seed is still bit-identical.
   ensembles too; `read_structure` still reads such a file as one model, as the specification
   says. Frames of an ensemble are built in parallel processes when there is enough work to pay
   for them (`--workers`), with bit-identical results.
-- GROMACS `.xtc` trajectories, via the optional [xtclib](https://github.com/holehouse-lab/xtclib)
-  package (`pip install xtclib`, or the `xtc` extra): `dodo add-backbone -t run.xtc` builds one
+- GROMACS `.xtc` trajectories, via [xtclib](https://github.com/holehouse-lab/xtclib), which is now
+  installed with DODO: `dodo add-backbone -t run.xtc` builds one
   model per frame of an alpha-carbon trajectory, with `--frames` to select them (negative forms
   such as `-2:` included), and writes the result as a multi-model PDB/mmCIF or as an `.xtc` with
   a topology beside it, PDB or mmCIF. `dodo.io.xtc` exposes `read_xtc`, `iter_xtc_frames` and
@@ -197,6 +197,25 @@ all changed. Within one version a seed is still bit-identical.
   (262 of 7,750 were). `-j`, `--break-distance` and `--xtc-precision` are validated when the
   command line is parsed; an existing file at the default topology path is not overwritten;
   coordinates a PDB file cannot hold are refused before the build, not after it.
+- **Prolines get a phi their ring can close on.** The refinement now scores proline on its own
+  Ramachandran map, so all-atom models built on DODO's backbones clash far less. On a STARLING
+  ensemble with 22 prolines, 93.7% of them come out within 45° of −63° where 34.5% did
+  (`--adjust-ca strict`). The cost is N–CA–C: more residues have a strained angle on generated
+  and coarse-grained traces. Real structures come out as accurately as before, or slightly better.
+- **The peptide after a proline faces the right way more often.** The refinement turns one peptide at
+  a time, and could get stuck with this one upside down, mostly before a glycine. It now also tries
+  turning it over and keeps whichever scores better. On 200 AlphaFold models rebuilt from alpha
+  carbons, 3 of 158 proline–glycine peptides come out flipped, where 25 did before prolines had a map.
+- **Prolines fit after the residue before them, another proline included.** `--adjust-ca strict` now
+  gives the alpha carbons running into a proline a twist and an angle that real chains have, and
+  keeps the angle at the proline to 130°. The first proline of a pair also has its own Ramachandran
+  map. On the same STARLING ensemble, residues before a proline with ψ between −120° and −60° go from
+  146 to 2 of 1,100. With all three proline changes, its median energy after all-atom repacking goes
+  from −377 to −1,647 kcal/mol, and it is lower in all 50 frames.
+  `strict` moves alpha carbons further to do it: 0.67 Å root-mean-square there and 3.2 Å at most, up
+  from 0.27 Å and 1.1 Å. The radius of gyration changes by 0.3% at most.
+  Nearly all links real chains have are left alone, cis ones included: on 619 X-ray, cryo-EM and NMR chains,
+  about 1 link into a proline in 80 is turned.
 - **Speed.** The 600-structure proteome sample rebuilds in 109 s where it took 218 s (prediction
   cache off). `add-backbone` builds a 140-residue frame in 7–15 ms.
 
@@ -228,6 +247,9 @@ all changed. Within one version a seed is still bit-identical.
 - Rebuilding accepts an anchor with a carbonyl oxygen but no carbonyl carbon; the unavailable
   seam constraint is omitted instead of aborting the run.
 - `add-backbone` built a 0.92 Å peptide bond across a real cis peptide and reported nothing.
+- `add-backbone` made about a third of real cis peptides trans, because it only took alpha carbons
+  2.89–3.05 Å apart for cis. The range is now 2.70–3.20 Å, measured on 619 X-ray, cryo-EM and NMR
+  chains: 232 of their 247 cis peptides are built cis, up from 159, and no more trans ones are.
 - The compiled refinement kernel and its numpy fallback gave different coordinates for the same
   seed (up to 1 Å). They now agree to rounding, which shifted the kernel's output once.
 - Refinement and the clash polish now treat atoms more than three bonds apart as contacts even

@@ -1134,7 +1134,11 @@ class RegionKernel:
         self._prior_k = np.ascontiguousarray(strength, dtype=np.float64).copy()
 
     def _moving_tables(
-        self, n_live: np.ndarray, c_live: np.ndarray, o_live: np.ndarray
+        self,
+        n_live: np.ndarray,
+        c_live: np.ndarray,
+        o_live: np.ndarray,
+        units: tuple[int, int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Rebuild the self-avoidance tables for the CURRENT generated atoms.
 
@@ -1146,15 +1150,20 @@ class RegionKernel:
         once per sweep, as in the numpy path; WHERE they are is not frozen with it --
         :func:`sweep_region` writes each accepted placement back into the block, so a unit is
         scored against its neighbours' current positions.
+
+        ``units`` is the half-open range of units about to be scored, all of them by default. A
+        unit outside it is given no neighbours: a sweep over five units of an 800-residue region
+        has no use for the other 794 searches.
         """
+        first, end = (0, self._n_res - 1) if units is None else units
         live = np.ascontiguousarray(np.vstack([n_live, c_live, o_live]), dtype=np.float64)
         live_padded = np.vstack([live, np.full((1, 3), _PAD_COORDINATE)])
-        moving_idx, worst = _neighbour_indices_grid(
+        found, worst = _neighbour_indices_grid(
             live,
-            self._midpoints,
+            self._midpoints[first:end],
             self._reach,
-            self._own_chain,
-            self._own_oxygen,
+            np.ascontiguousarray(self._own_chain[:, first:end]),
+            np.ascontiguousarray(self._own_oxygen[:, first:end]),
             self._movable_chain,
             self._movable_oxygen,
             3 * self._n_res,
@@ -1162,6 +1171,10 @@ class RegionKernel:
             _MAX_GRID_CELLS,
         )
         _check_neighbour_cap(worst)
+        if found.shape[1] == self._n_res - 1:
+            return live_padded, found
+        moving_idx = np.full((found.shape[0], self._n_res - 1, found.shape[2]), 3 * self._n_res)
+        moving_idx[:, first:end] = found
         return live_padded, moving_idx
 
     def energy(
@@ -1210,6 +1223,52 @@ class RegionKernel:
             )
         )
 
+    def sweep_units(
+        self,
+        n_live: np.ndarray,
+        c_live: np.ndarray,
+        o_live: np.ndarray,
+        azimuths: np.ndarray,
+        *,
+        units: tuple[int, int],
+        span: float,
+        candidates: int = 24,
+    ) -> tuple[float, float]:
+        """Sweep the half-open range ``units`` once IN PLACE, in order.
+
+        Each unit tries ``candidates`` azimuths evenly spaced over ``span`` degrees either side
+        of where it is, and keeps the best. Returns ``(swept, largest)``: the sum of the accepted
+        scores, and the largest move in degrees.
+        """
+        live_padded, moving_idx = self._moving_tables(n_live, c_live, o_live, units)
+        swept, largest = sweep_region(
+            self.ca,
+            self.geometry,
+            n_live,
+            c_live,
+            o_live,
+            azimuths,
+            self._fixed_padded,
+            live_padded,
+            self._fixed_idx,
+            moving_idx,
+            self.rama_table,
+            span,
+            candidates,
+            self.angle_weight,
+            self.clash_weight,
+            self.rama_weight,
+            self.clash_distance,
+            self._contact2,
+            self._contact_step,
+            units[0],
+            units[1],
+            self._prior_az,
+            self._prior_k,
+            self._rama_class,
+        )
+        return float(swept), float(largest)
+
     def sweep_to_convergence(
         self,
         n_live: np.ndarray,
@@ -1226,33 +1285,15 @@ class RegionKernel:
         sweeps = 0
         converged = False
         for sweep in range(max_sweeps):
-            live_padded, moving_idx = self._moving_tables(n_live, c_live, o_live)
             sweeps = sweep + 1
-            swept, largest = sweep_region(
-                self.ca,
-                self.geometry,
+            swept, largest = self.sweep_units(
                 n_live,
                 c_live,
                 o_live,
                 azimuths,
-                self._fixed_padded,
-                live_padded,
-                self._fixed_idx,
-                moving_idx,
-                self.rama_table,
-                180.0 / (1.0 + sweep),
-                candidates,
-                self.angle_weight,
-                self.clash_weight,
-                self.rama_weight,
-                self.clash_distance,
-                self._contact2,
-                self._contact_step,
-                self._lo,
-                self._hi,
-                self._prior_az,
-                self._prior_k,
-                self._rama_class,
+                units=(self._lo, self._hi),
+                span=180.0 / (1.0 + sweep),
+                candidates=candidates,
             )
             improvement = float("inf") if previous is None else previous - swept
             previous = swept

@@ -124,9 +124,8 @@ jobs:
         include:
           # One leg installs the optional extras as well.
           #
-          # `xtc`: without it every test of the XTC reader and writer and of
-          # `dodo add-backbone --trajectory` skips -- 63 of the 64 in test_io_xtc.py when this
-          # was written -- and they skipped on EVERY leg, so the feature had no CI signal at all.
+          # `xtc`: xtclib is a normal dependency now, so every leg has it and this adds nothing.
+          # It is listed to check that the extra, kept for installs that already name it, resolves.
           #
           # `crosscheck` (mdtraj, gemmi, biotite): the tests that read DODO's PDB, mmCIF and XTC
           # output back with software that shares no code with it. Those skipped on every leg
@@ -134,7 +133,8 @@ jobs:
           #
           # `include` adds the key to the one existing leg that matches (it overwrites nothing),
           # so this is not an extra job; the other legs keep proving that everything else works
-          # with all of these absent, which is what `pip install idptools-dodo` gives a user.
+          # with the crosscheck readers absent, which is what `pip install idptools-dodo` gives a
+          # user.
           - os: ubuntu-latest
             python-version: "3.12"
             extras: "test,xtc,crosscheck"
@@ -214,7 +214,7 @@ jobs:
         run: |
           python -m pip install -e ".[test]"
           python -m pip install "numpy==2.0.*" "scipy==1.13.*" "getSequence==3.0.*" "tqdm==4.66.*" \
-            "numba==0.60.*"
+            "numba==0.60.*" "xtclib==0.1.4"
 
       - name: Show what actually resolved
         # Printed, because a floor job that silently resolved something newer would pass while

@@ -21,6 +21,13 @@ __all__ = ["relax"]
 #: opened or closed in is undefined and a perpendicular has to be chosen for it.
 _COLLINEAR_SINE = 1.0e-9
 
+#: Squared area, in A^4, below which three alpha carbons span no plane, so that a twist measured
+#: from it means nothing. The angle correction bends such a residue first.
+_NO_PLANE = 1.0e-6
+
+#: The most one correction turns a twist by, in radians: a little under 6 degrees.
+_MAX_TURN = 0.1
+
 
 def relax(
     x: np.ndarray,
@@ -32,6 +39,9 @@ def relax(
     angle_high: np.ndarray,
     angle_aim_low: np.ndarray,
     angle_aim_high: np.ndarray,
+    twist_centre: np.ndarray,
+    twist_reach: np.ndarray,
+    twist_aim: np.ndarray,
     pairs: np.ndarray,
     contact: float,
     contact_aim: float,
@@ -60,6 +70,12 @@ def relax(
         ``high`` of pi or more.
     angle_aim_low, angle_aim_high
         ``(n,)`` float64, radians: where an angle below or above its window is put.
+    twist_centre, twist_reach
+        ``(n - 1,)`` float64, radians: the dihedral of the four alpha carbons about each
+        consecutive pair must lie within ``twist_reach`` of ``twist_centre``. A pair with
+        nothing to constrain has a reach of pi or more.
+    twist_aim
+        ``(n - 1,)`` float64, radians: how far from the centre a twist outside is put.
     pairs
         ``(m, 2)`` int64: non-bonded pairs to hold at least ``contact`` apart.
     contact, contact_aim
@@ -207,6 +223,91 @@ def relax(
             x[i + 1, 0] += step * gnx
             x[i + 1, 1] += step * gny
             x[i + 1, 2] += step * gnz
+
+        # --- twist of the chain about a bonded pair ----------------------------------------
+        for i in range(1, n - 2):
+            if twist_reach[i] >= math.pi:
+                continue
+            # The dihedral over alpha carbons i - 1 to i + 2 and its gradient at each of the
+            # four, in the form that has no singularity at 0 or 180 degrees: Blondel & Karplus
+            # (1996) J. Comput. Chem. 17, 1132, equations 26 and 27, with their F, G, H, A and B.
+            fx = x[i - 1, 0] - x[i, 0]
+            fy = x[i - 1, 1] - x[i, 1]
+            fz = x[i - 1, 2] - x[i, 2]
+            gx = x[i, 0] - x[i + 1, 0]
+            gy = x[i, 1] - x[i + 1, 1]
+            gz = x[i, 2] - x[i + 1, 2]
+            hx = x[i + 2, 0] - x[i + 1, 0]
+            hy = x[i + 2, 1] - x[i + 1, 1]
+            hz = x[i + 2, 2] - x[i + 1, 2]
+            ax = fy * gz - fz * gy
+            ay = fz * gx - fx * gz
+            az = fx * gy - fy * gx
+            bx = hy * gz - hz * gy
+            by = hz * gx - hx * gz
+            bz = hx * gy - hy * gx
+            aa = ax * ax + ay * ay + az * az
+            bb = bx * bx + by * by + bz * bz
+            gg = math.sqrt(gx * gx + gy * gy + gz * gz)
+            if aa < _NO_PLANE or bb < _NO_PLANE or gg == 0.0:
+                continue
+            sine = (
+                (by * az - bz * ay) * gx + (bz * ax - bx * az) * gy + (bx * ay - by * ax) * gz
+            ) / gg
+            twist = math.atan2(sine, ax * bx + ay * by + az * bz)
+            off = twist - twist_centre[i]
+            off -= 2.0 * math.pi * math.floor(off / (2.0 * math.pi) + 0.5)
+            if abs(off) <= twist_reach[i]:
+                continue
+            moved = True
+            turn = (twist_aim[i] if off > 0.0 else -twist_aim[i]) - off
+            # A twist can be half a turn out, far beyond where one step along the gradient
+            # holds, so it is turned a little a sweep and the spacings and angles keep up.
+            turn = min(_MAX_TURN, max(-_MAX_TURN, turn))
+            fg = (fx * gx + fy * gy + fz * gz) / (aa * gg)
+            hg = (hx * gx + hy * gy + hz * gz) / (bb * gg)
+            g1x = -gg / aa * ax
+            g1y = -gg / aa * ay
+            g1z = -gg / aa * az
+            g4x = gg / bb * bx
+            g4y = gg / bb * by
+            g4z = gg / bb * bz
+            sx = fg * ax - hg * bx
+            sy = fg * ay - hg * by
+            sz = fg * az - hg * bz
+            g2x = sx - g1x
+            g2y = sy - g1y
+            g2z = sz - g1z
+            g3x = -sx - g4x
+            g3y = -sy - g4y
+            g3z = -sz - g4z
+            denominator = (
+                g1x * g1x
+                + g1y * g1y
+                + g1z * g1z
+                + g2x * g2x
+                + g2y * g2y
+                + g2z * g2z
+                + g3x * g3x
+                + g3y * g3y
+                + g3z * g3z
+                + g4x * g4x
+                + g4y * g4y
+                + g4z * g4z
+            )
+            step = turn / denominator
+            x[i - 1, 0] += step * g1x
+            x[i - 1, 1] += step * g1y
+            x[i - 1, 2] += step * g1z
+            x[i, 0] += step * g2x
+            x[i, 1] += step * g2y
+            x[i, 2] += step * g2z
+            x[i + 1, 0] += step * g3x
+            x[i + 1, 1] += step * g3y
+            x[i + 1, 2] += step * g3z
+            x[i + 2, 0] += step * g4x
+            x[i + 2, 1] += step * g4y
+            x[i + 2, 2] += step * g4z
 
         # --- alpha carbons that are not bonded and are too close ---------------------------
         for k in range(n_pairs):

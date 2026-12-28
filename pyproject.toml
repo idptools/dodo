@@ -43,6 +43,8 @@ dependencies = [
     "getSequence>=3.0",
     "tqdm>=4.66",
     "numba>=0.60",
+    # GROMACS XTC trajectories, for `dodo add-backbone --trajectory` and dodo.io.xtc.
+    "xtclib>=0.1.4",
     # Not on PyPI yet, so this has to be a direct git reference. Requires
     # tool.hatch.metadata.allow-direct-references below. DELIBERATE: DODO installs from a
     # GitHub checkout or URL until sparrow itself is on PyPI, at which point this becomes a
@@ -52,8 +54,8 @@ dependencies = [
 
 [project.optional-dependencies]
 
-# GROMACS XTC trajectories, for `dodo add-backbone --trajectory` and dodo.io.xtc. Optional because
-# it is a compiled extension and only trajectory users need it; everything else works without.
+# xtclib is a normal dependency now (see above), so this extra adds nothing. It is kept so that an
+# install which already asks for `idptools-dodo[xtc]` still resolves without a warning.
 xtc = [
     "xtclib>=0.1.3",
 ]
@@ -75,7 +77,7 @@ test = [
 # cross-checks skipped on every CI leg -- the writers were only ever read back by DODO's own
 # readers there. Kept out of `test` on purpose: three compiled packages are a lot to ask of
 # someone who wants to run the suite, and nothing but these cross-checks needs them. CI installs
-# this extra on the one leg that also installs `xtc`. No version bounds, because none has been
+# this extra on one leg of its test matrix. No version bounds, because none has been
 # measured; the suite passes with mdtraj 1.11.1, gemmi 0.7.5 and biotite 1.6.0.
 crosscheck = [
     "mdtraj",

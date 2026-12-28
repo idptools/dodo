@@ -5754,12 +5754,14 @@ class TestWhatTheBackboneLeftIsSaid:
     between rebuilt residues that are not neighbours. They do not make a run not ``ok``.
     """
 
-    @pytest.mark.parametrize("seed", [22, 242])
-    def test_the_summary_counts_what_the_validator_will_find(self, seed: int) -> None:
+    @pytest.mark.parametrize(("seed", "n_contacts"), [(22, 10), (242, 9)])
+    def test_the_summary_counts_what_the_validator_will_find(
+        self, seed: int, n_contacts: int
+    ) -> None:
         report = rebuild(FIXTURES / "p300.pdb", seed=seed, progress=False)
         (model,) = report.models
         expected = _rebuilt_contacts(model)
-        assert expected == 9, "this seed no longer leaves the contacts it was chosen for"
+        assert expected == n_contacts, "this seed no longer leaves the contacts it was chosen for"
         found = report.backbone_contacts[1]
         assert found.count == expected == report.backbone_contacts_total.count
         assert found.count == (
@@ -5795,11 +5797,11 @@ class TestWhatTheBackboneLeftIsSaid:
     def test_the_line_on_p300_seed_22_word_for_word(self) -> None:
         report = rebuild(FIXTURES / "p300.pdb", seed=22, progress=False)
         assert _contact_line(report) == [
-            "  9 pair(s) of atoms were left closer than `dodo validate` allows by the backbone "
-            "pass, in 1 of 1 model(s): 7 between rebuilt residues that are not neighbours, 2 "
+            "  10 pair(s) of atoms were left closer than `dodo validate` allows by the backbone "
+            "pass, in 1 of 1 model(s): 9 between rebuilt residues that are not neighbours, 1 "
             "between neighbouring rebuilt residues, 0 against residues that were not rebuilt; "
-            "the closest is A:ALA2076 N and A:GLY2102 N, 1.94 A apart where the limit is 2.20 A "
-            "(model 1); 6 of the 7 between non-neighbours are between residues whose alpha "
+            "the closest is A:ALA2076 N and A:GLY2102 N, 1.97 A apart where the limit is 2.20 A "
+            "(model 1); 8 of the 9 between non-neighbours are between residues whose alpha "
             "carbons the walk placed 3.2-3.7 A apart, where no turn of the peptide planes "
             "clears them"
         ]
@@ -5813,16 +5815,16 @@ class TestWhatTheBackboneLeftIsSaid:
         assert not report.backbone_contacts[1] and not report.backbone_contacts_total
 
     def test_each_model_is_given_its_own(self) -> None:
-        """p300, three models, seed 7: none in the first, two in the second, eight in the third."""
+        """p300, three models, seed 7: none in the first, two in the second, six in the third."""
         report = rebuild(FIXTURES / "p300.pdb", seed=7, n_models=3, progress=False)
         assert report.model_numbers == [1, 2, 3]
         per_model = [_rebuilt_contacts(model) for model in report.models]
-        assert per_model == [0, 2, 8], "this seed no longer spreads its contacts over models"
+        assert per_model == [0, 2, 6], "this seed no longer spreads its contacts over models"
         assert [report.backbone_contacts[n].count for n in (1, 2, 3)] == per_model
         total = report.backbone_contacts_total
-        assert total.count == 10
+        assert total.count == 8
         (line,) = _contact_line(report)
-        assert line.startswith("  10 pair(s) of atoms") and "in 2 of 3 model(s)" in line
+        assert line.startswith("  8 pair(s) of atoms") and "in 2 of 3 model(s)" in line
         # The closest of all is in the third model, and is named from THAT model.
         closest = total.closest
         assert closest is not None

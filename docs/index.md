@@ -55,11 +55,12 @@ api/index
 
 ## What gets installed
 
-Requires Python 3.10 or newer. The install brings numpy, scipy, numba, getSequence, tqdm and
-[sparrow](https://github.com/idptools/sparrow), which is installed from GitHub because it is not
-published on PyPI. sparrow is what provides ALBATROSS, and it brings torch with it; torch is only
-loaded when a prediction is actually needed, and predictions are cached, so most runs never load
-it. Reading GROMACS `.xtc` trajectories needs one optional package more, `pip install xtclib`.
+Requires Python 3.10 or newer. The install brings numpy, scipy, numba, getSequence, tqdm,
+[xtclib](https://github.com/holehouse-lab/xtclib), which reads and writes GROMACS `.xtc`
+trajectories, and [sparrow](https://github.com/idptools/sparrow), which is installed from GitHub
+because it is not published on PyPI. sparrow is what provides ALBATROSS, and it brings torch with
+it; torch is only loaded when a prediction is actually needed, and predictions are cached, so most
+runs never load it.
 
 The *dimensions* DODO builds to come from ALBATROSS, which predicts them from the sequence itself.
 There is a fallback — an analytical polymer scaling law that is blind to sequence composition —

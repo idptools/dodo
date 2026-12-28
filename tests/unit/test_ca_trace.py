@@ -1187,24 +1187,24 @@ class TestTheReportSaysWhatTheTraceCouldBe:
         assert "TENTH" not in text and "positive phi" not in text and "N-CA-C" not in text
 
     def test_an_alphafold_model_has_its_tail_counted(self, dnmt3a_report: CATraceReport) -> None:
-        """dnmt3a: 4 real cis peptides, and a low-confidence tail of 57 links no peptide spans."""
+        """dnmt3a: 16 cis-spaced links, and a low-confidence tail of 45 no peptide spans."""
         report = dnmt3a_report
         found = report.diagnosis
         assert report.ok
-        assert (report.n_links, report.n_real_cis_links) == (911, 4)
-        assert (report.n_trans_span_links, report.n_unspanned_links) == (850, 57)
-        assert report.fraction_unspanned_links == pytest.approx(57 / 911)
+        assert (report.n_links, report.n_real_cis_links) == (911, 16)
+        assert (report.n_trans_span_links, report.n_unspanned_links) == (850, 45)
+        assert report.fraction_unspanned_links == pytest.approx(45 / 911)
         # The cis units the report always counted, now split.
         assert report.n_cis_units == found.n_built_cis == 26
-        assert (found.n_built_cis_real, found.n_built_cis_fallback) == (4, 22)
+        assert (found.n_built_cis_real, found.n_built_cis_fallback) == (16, 10)
         assert found.n_built_cis_before_proline == 7
-        assert (found.n_angles_outside, report.n_forced_angles) == (42, 18)
+        assert (found.n_angles_outside, report.n_forced_angles) == (50, 18)
         assert not report.probably_mirrored
         text = report.summary()
-        assert "4 at the spacing of a real cis peptide and 22 cis only for want of anything" in text
+        assert "16 at the spacing of a real cis peptide and 10 cis only for want of any" in text
         assert "7 (27%) precede a proline" in text
-        assert "42 of 910 residue(s) have N-CA-C outside 94-128 degrees; at 18 of them" in text
-        assert "TENTH" not in text  # 6.3% of its links
+        assert "50 of 910 residue(s) have N-CA-C outside 94-128 degrees; at 18 of them" in text
+        assert "TENTH" not in text  # 4.9% of its links
 
     def test_the_classes_are_the_coordinates(self, dnmt3a_report: CATraceReport) -> None:
         """Recount from the model's own alpha carbons, sharing no code with the report."""
@@ -1213,7 +1213,7 @@ class TestTheReportSaysWhatTheTraceCouldBe:
             model.residue_number[1:] - model.residue_number[:-1] == 1
         )
         spacing = np.linalg.norm(np.diff(model.ca_xyz, axis=0), axis=1)[bonded]
-        cis = int(np.count_nonzero((spacing >= 2.89) & (spacing <= 3.05)))
+        cis = int(np.count_nonzero((spacing >= 2.70) & (spacing <= 3.20)))
         trans = int(np.count_nonzero((spacing >= 3.6077) & (spacing <= 4.0090)))
         assert (dnmt3a_report.n_real_cis_links, dnmt3a_report.n_trans_span_links) == (cis, trans)
         assert dnmt3a_report.n_unspanned_links == spacing.size - cis - trans
@@ -1227,15 +1227,15 @@ class TestTheReportSaysWhatTheTraceCouldBe:
         assert report.ok
         assert (report.n_short_bonds, report.n_long_bonds) == (419, 14)
         assert report.n_links == 2780
-        assert (report.n_real_cis_links, report.n_trans_span_links) == (374, 270)
-        assert report.n_unspanned_links == 2136
-        assert report.fraction_unspanned_links == pytest.approx(0.7683, abs=1e-4)
+        assert (report.n_real_cis_links, report.n_trans_span_links) == (1134, 270)
+        assert report.n_unspanned_links == 1376
+        assert report.fraction_unspanned_links == pytest.approx(0.4950, abs=1e-4)
         assert report.n_cis_units == 1533
-        assert report.diagnosis.n_built_cis_fallback == 1159
+        assert report.diagnosis.n_built_cis_fallback == 399
         assert report.n_forced_angles == 139
         assert report.probably_mirrored
         text = report.summary()
-        assert "2136 (76.8%) a length no peptide spans" in text
+        assert "1376 (49.5%) a length no peptide spans" in text
         assert "MORE THAN A TENTH of the virtual bonds are a length no peptide spans" in text
         assert "the default, adjust_ca='repair', moves the ones no backbone can be built on" in text
         assert "probably a mirror image, or comes from a model with no handedness" in text

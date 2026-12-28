@@ -301,7 +301,9 @@ unit's N and C sit. DODO bins that angle at 20° and looks the offsets up in a t
 real backbone, then closes each carbon onto the nitrogen already placed so that every bond inside
 a peptide unit is exact by construction. A second pass rotates each unit about its CA–CA axis —
 the single degree of freedom it has left — to improve bond angles, steric clashes and φ/ψ
-plausibility together.
+plausibility together. Turning one unit at a time can leave the peptide after a proline facing the
+wrong way, most often before a glycine, so that one is also tried the other way up and kept if the
+whole region scores better.
 
 One angle is not the most a CA trace will tell you, though. Conditioning a unit on **both** the
 pseudo-dihedrals that flank it — a five-carbon window rather than four — is measurably better, so
@@ -314,7 +316,9 @@ carbon on one side, have tables of their own.
 do not agree: 4,000 AlphaFold folded domains (residues with pLDDT of at least 70) and 50 of the
 100 all-atom IDR simulation frames committed under `tests/data/backbone/`, pooled so that each
 source carries the same total weight. The Ramachandran term the refinement scores φ and ψ with
-is derived from the same data, with a separate map for glycine. `scripts/derive_peptide_table.py`
+is derived from the same data, with a separate map for glycine. Proline has its own map too, whose
+folded half comes from whole AlphaFold human models instead, and so does a proline that's followed by
+another one, because the second ring limits the first residue's ψ. `scripts/derive_peptide_table.py`
 re-derives every constant and its docstring records the recipe; the folded-domain set is not in
 the repository, so `tests/unit/test_backbone_table.py` re-derives the tables only where that set
 is present (`$DODO_FOLDED_DOMAINS`) and checks the placement accuracy everywhere.
@@ -326,9 +330,9 @@ whose alpha carbons were the only input.
 |---|---|---|---|
 | N | 0.13 Å | 0.10 Å | 0.24 Å |
 | C | 0.17 Å | 0.13 Å | 0.31 Å |
-| O | 0.48 Å | 0.35 Å | 0.92 Å |
+| O | 0.47 Å | 0.35 Å | 0.91 Å |
 
-Over all 100 frames, the 50 used for the tables included, the means are 0.134 / 0.168 / 0.479 Å,
+Over all 100 frames, the 50 used for the tables included, the means are 0.133 / 0.167 / 0.475 Å,
 so this is a generalization figure rather than a fit. `python
 scripts/measure_backbone_accuracy.py tests/data/backbone/frames` reprints the means, and the
 same figures without refinement (0.164 / 0.236 / 0.674 Å).
@@ -339,8 +343,8 @@ angle comes out with a spread of 3.2° against 2.8° in the real backbone.
 
 **A region DODO generated is not a real trace, and its angles show it.** The backbone is inferred
 from the alpha carbons, and the walk's alpha carbons are a plausible chain rather than a measured
-one. Over the rebuilt residues of dnmt3a, arf19 and p300 at seeds 0–2, N–CA–C has a spread of 9.3°
-around a mean of 115° (the folded residues beside them: 1.9° around 112°), and 14% of rebuilt
+one. Over the rebuilt residues of dnmt3a, arf19 and p300 at seeds 0–2, N–CA–C has a spread of 10.5°
+around a mean of 116° (the folded residues beside them: 1.9° around 112°), and 19% of rebuilt
 residues are more than 15° from the ideal 111°. Bond lengths are unaffected; it is the angle at
 the alpha carbon that absorbs the difference.
 
@@ -529,9 +533,8 @@ dodo add-backbone system_ca.pdb -t run.xtc --frames ::10 -o run_backbone.xtc
 Exit status is `0` when every residue received a backbone and `2` when some residue stood alone
 and kept only its alpha carbon; errors and usage errors are as for [every command](#exit-status).
 A trace whose spacing is not a protein's does **not** change the exit status — see
-[what the report says](#what-the-report-says-about-the-trace). Trajectories need
-[xtclib](https://github.com/holehouse-lab/xtclib) (`pip install xtclib`); everything else works
-without it.
+[what the report says](#what-the-report-says-about-the-trace). Trajectories are read and written
+with [xtclib](https://github.com/holehouse-lab/xtclib), which is installed with DODO.
 
 Three refusals worth knowing, all made before anything is built:
 
@@ -555,7 +558,7 @@ rebuild, because the alpha carbons are somebody else's:
   `dodo validate` accepts for a spacing of 3.608–4.009 Å.
 - **Close pairs are built cis.** Two alpha carbons 2.60–3.30 Å apart are not a compressed trans
   peptide — 3.30 Å is the measured boundary between the cis and trans populations — so they get
-  a cis unit (omega 0) with exact bond lengths. Real cis peptides are 2.89–3.05 Å across; a unit
+  a cis unit (omega 0) with exact bond lengths. Real cis peptides are 2.70–3.20 Å across; a unit
   built cis outside that range is a fallback, and the report counts the two separately.
 
 What this command adds is the bookkeeping around it. A structure is reduced to one alpha carbon
@@ -711,12 +714,12 @@ and refinement is left with no irregular spacing to absorb:
 
 | | peptide bonds outside the validator's 1.278–1.398 Å window | N–CA–C |
 |---|---|---|
-| 6kn7, refined | 0 of 7,750 (1.311–1.366 Å) | spread 3.3° |
+| 6kn7, refined | 0 of 7,750 (1.311–1.366 Å) | spread 3.4° |
 | 6kn7, `--no-refine` | 0 of 7,750 (all 1.329 Å) | spread 9.8° |
 | 6kn7, deposited backbone | — | spread 2.7° |
-| dnmt3a, refined | 0 of 911 (1.279–1.337 Å) | 64 of 910 residues outside 94–128° |
+| dnmt3a, refined | 0 of 911 (1.279–1.337 Å) | 71 of 910 residues outside 94–128° |
 | dnmt3a, `--no-refine` | 0 of 911 (all 1.329 Å) | 203 of 910 residues outside 94–128° |
-| dnmt3a, refined, `--adjust-ca off` | 35 of 911 (shortest 1.115 Å) | 42 of 910 residues outside 94–128° |
+| dnmt3a, refined, `--adjust-ca off` | 35 of 911 (shortest 1.115 Å) | 49 of 910 residues outside 94–128° |
 | dnmt3a, `--no-refine`, `--adjust-ca off` | 0 of 911 (all 1.329 Å) | 198 of 910 residues outside 94–128° |
 
 Neither column is free. Refinement buys a realistic angle distribution and clears steric clashes;
@@ -740,7 +743,7 @@ carbon for three reasons only:
 
 | What is wrong | What counts | Where it is put |
 |---|---|---|
-| two bonded alpha carbons a distance apart that no peptide spans | outside 3.608–4.009 Å, and not a cis peptide's 2.89–3.05 Å | the nearer end of 3.687–3.924 Å, where the peptide's bonds are exact |
+| two bonded alpha carbons a distance apart that no peptide spans | outside 3.608–4.009 Å, and not a cis peptide's 2.70–3.20 Å | the nearer end of 3.687–3.924 Å, where the peptide's bonds are exact |
 | two virtual bonds meeting at an angle that leaves N–CA–C no sound value | outside 59–163° at the usual spacing | just inside it |
 | two alpha carbons that are not bonded, on top of each other | closer than 3.20 Å | 3.20 Å apart |
 
@@ -754,15 +757,20 @@ nothing wrong comes back untouched — bit for bit, not approximately — and ch
 | 6kn7, cryo-EM, 7,781 residues | none | — | 0, as before |
 | a 60-residue frame of an all-atom simulation | none | — | 0, as before |
 | a coarse-grained simulation, 20 frames × 1,909 residues | 32% | 0.07 Å / 0.59 Å | 5,407 of 38,120 → 0 |
-| dnmt3a, an AlphaFold model, 912 residues | 129, median pLDDT 37 | 0.08 Å / 0.38 Å | 35 of 911 → 0 |
-| STARLING, 20 frames × 140 residues | all but 13 | 0.83 Å / 3.30 Å | 962 of 2,780 → 0 |
+| dnmt3a, an AlphaFold model, 912 residues | 100, median pLDDT 37 | 0.06 Å / 0.38 Å | 35 of 911 → 0 |
+| STARLING, 20 frames × 140 residues | all but 14 | 0.83 Å / 3.30 Å | 962 of 2,780 → 0 |
 
 **`--adjust-ca strict`** goes further, for the output of a generative model, where buildable is
 not yet protein-like. Every trans link is brought inside 3.687–3.924 Å, so every peptide bond is
 exactly 1.329 Å, and every angle inside 85–146°, the range 99% of the angles of confident real
-structures fall in (measured on 6kn7 and on 200 AlphaFold models at pLDDT 90 or over). On the
-STARLING frames that takes the residues whose N–CA–C is outside 94–128° from 28% to 7%, for a
-root-mean-square movement of 0.87 Å in place of 0.83. It moves real structures too, a little —
+structures fall in (measured on 6kn7 and on 200 AlphaFold models at pLDDT 90 or over). At a proline
+the limit is 130°, because the ring holds φ and real prolines don't open further. The links into
+prolines get one more check: the way the chain twists there sets ψ of the residue before, and many
+twists would push its side chain into the ring. Where a trans link twists in a way real chains never
+do (measured on 88,000 links into prolines in 6,000 AlphaFold models), `strict` turns it to a usual
+one. Links that are fine, and cis ones, stay as they are. On the
+STARLING frames that takes the residues whose N–CA–C is outside 94–128° from 29% to 6%, for a
+root-mean-square movement of 0.90 Å in place of 0.83. It moves real structures too, a little —
 595 of 6kn7's 7,781 alpha carbons, by 0.22 Å at most — which is why it is asked for and is not
 the default. The summary suggests it when `repair` leaves more than a tenth of the residues with
 N–CA–C out of range.
@@ -771,10 +779,12 @@ N–CA–C out of range.
 whatever the trace holds; what cannot be built on is built on anyway, and
 [reported](#what-the-report-says-about-the-trace).
 
-**Cis peptides.** A bonded pair 2.89–3.05 Å apart is left alone, as a cis peptide, when the links
+**Cis peptides.** A bonded pair 2.70–3.20 Å apart is left alone, as a cis peptide, when the links
 on both sides of it are sound, and made trans otherwise. Spacing alone cannot tell a cis peptide
-from noise that happens to land there; the neighbours can. Of the 176 cis-spaced links in 200
-AlphaFold models, 164 have sound neighbours; of the 374 in the 20 STARLING frames, 2 do.
+from noise that happens to land there; the neighbours can. Of the 144 cis-spaced links in 200
+AlphaFold models, 132 have sound neighbours; of the 1,134 in the 20 STARLING frames, 5 do. On 619
+X-ray, cryo-EM and NMR chains, 232 of the 247 real cis peptides are built cis. Most of the ones
+that aren't sit next to another cis peptide.
 
 Three things the adjustment does not do:
 
@@ -785,7 +795,8 @@ Three things the adjustment does not do:
   repaired like any other.
 - **It does not give a trace a handedness.** After `strict`, 14% of the residues of the STARLING
   frames still come out with a positive phi, where a real disordered frame has none. Spacing and
-  angles are distances; chirality is not, and the summary goes on saying so.
+  angles are distances; chirality is not, and the summary goes on saying so. The links into
+  prolines are the exception, because there the ring says which way the chain has to turn.
 - **It does not untangle a chain that passes through itself.** Every real conformation tried
   settles, with up to 3 Å of noise added to every coordinate (480 of 480). A chain laid down as
   a random walk can jam instead; that model is built on as far as the adjustment got, and a note
@@ -799,7 +810,7 @@ built on**. Every link is classed by its spacing alone:
 | A link is | Spacing | What is built across it |
 |---|---|---|
 | a length a trans peptide spans | 3.608–4.009 Å | a trans unit, C–N inside the validator's window |
-| that of a real cis peptide | 2.89–3.05 Å | a cis unit with exact bonds |
+| that of a real cis peptide | 2.70–3.20 Å | a cis unit with exact bonds |
 | a length no peptide spans | anything else | atoms are placed, but what they make is not a peptide |
 
 STARLING's raw output is the case in point. Across the 20-frame fixture in
@@ -810,19 +821,19 @@ by default nearly every one of them is moved:
 20 model(s), 140/140 residue(s) given a full backbone across 1/1 segment(s)
   chain A: 0-139 (140 residues)
   CA-CA virtual bonds built across span 0.26-8.46 A as given; 14 longer than 4.31 A, which a peptide unit cannot span exactly; 419 shorter than 2.77 A, the shortest a real peptide allows over all frames
-  2787 of 2800 alpha carbon(s) over all frames moved so that a backbone can be built on them (--adjust-ca repair): root-mean-square 0.83 A over all of them, 3.30 A at most, 1923 further than 0.5 A. As given, 2513 bonded pair(s) were a distance apart no peptide spans, at 139 residue(s) the virtual bonds met at an angle no sound N-CA-C fits, and 14 unbonded pair(s) were closer than 3.20 A; 372 pair(s) at a cis peptide's spacing were made trans, a link beside each being unsound. --adjust-ca off keeps every alpha carbon where it was given
+  2786 of 2800 alpha carbon(s) over all frames moved so that a backbone can be built on them (--adjust-ca repair): root-mean-square 0.83 A over all of them, 3.30 A at most, 1921 further than 0.5 A. As given, 2510 bonded pair(s) were a distance apart no peptide spans, at 139 residue(s) the virtual bonds met at an angle no sound N-CA-C fits, and 14 unbonded pair(s) were closer than 3.20 A; 1129 pair(s) at a cis peptide's spacing were made trans, a link beside each being unsound. --adjust-ca off keeps every alpha carbon where it was given
   2780 peptide C-N bond(s) built over all frames, 1.279-1.395 A, all inside the 1.278-1.398 A that `dodo validate` accepts
-  of 2780 virtual bond(s) built across over all frames: 2778 (99.9%) a length a trans peptide spans, 2 (0.1%) that of a real cis peptide, 0 (0.0%) a length no peptide spans
-  37 pair(s) of atoms over all frames closer than `dodo validate` allows, which refinement and the clash polish did not clear: 1 between neighbouring residues, 36 between residues further apart. The closest is 1.40 A against a limit of 2.20, A:THR91 N and A:ASN121 N, in model 15 of those built
-  2 peptide unit(s) built cis over all frames: their alpha carbons are closer than 3.30 A, too close for a trans peptide; 2 at the spacing of a real cis peptide and 0 cis only for want of anything that fits; 0 (0%) precede a proline, as 8 in 10 real cis peptides do
-  761 of 2760 residue(s) over all frames have N-CA-C outside 94-128 degrees; at 0 of them the alpha carbons allow nothing else. That is more than a tenth: --adjust-ca strict moves the alpha carbons further, into the spacings and angles real structures keep to, and leaves fewer
-  18.8% of the 2397 non-glycine residues on sound links came out with a positive phi, where a protein has under 4%: this trace is probably a mirror image, or comes from a model with no handedness
+  of 2780 virtual bond(s) built across over all frames: 2775 (99.8%) a length a trans peptide spans, 5 (0.2%) that of a real cis peptide, 0 (0.0%) a length no peptide spans
+  38 pair(s) of atoms over all frames closer than `dodo validate` allows, which refinement and the clash polish did not clear: 1 between neighbouring residues, 37 between residues further apart. The closest is 1.40 A against a limit of 2.20, A:THR91 N and A:ASN121 N, in model 15 of those built
+  5 peptide unit(s) built cis over all frames: their alpha carbons are closer than 3.30 A, too close for a trans peptide; 5 at the spacing of a real cis peptide and 0 cis only for want of anything that fits; 0 (0%) precede a proline, as 8 in 10 real cis peptides do
+  802 of 2760 residue(s) over all frames have N-CA-C outside 94-128 degrees; at 0 of them the alpha carbons allow nothing else. That is more than a tenth: --adjust-ca strict moves the alpha carbons further, into the spacings and angles real structures keep to, and leaves fewer
+  18.7% of the 2391 non-glycine residues on sound links came out with a positive phi, where a protein has under 4%: this trace is probably a mirror image, or comes from a model with no handedness
   note: 20 frame(s) of synuclein_ca_20frames.xtc built; the structure file's own coordinates supplied the atoms, not a model.
 ```
 
 Every peptide bond is now one `dodo validate` accepts, and no link is a length no peptide spans.
-What is left is what moving alpha carbons by under an ångström cannot mend: a quarter of the
-residues with N–CA–C out of range (`--adjust-ca strict` leaves 7%), 37 contacts where the chain
+What is left is what moving alpha carbons by under an ångström cannot mend: 29% of the
+residues with N–CA–C out of range (`--adjust-ca strict` leaves 6%), 38 contacts where the chain
 crowds itself, and no handedness. With `--adjust-ca off` the same trajectory is built on as given,
 and the same lines read:
 
@@ -830,11 +841,11 @@ and the same lines read:
   CA-CA virtual bonds built across span 0.26-8.46 A; 14 longer than 4.31 A, which a peptide unit cannot span exactly; 419 shorter than 2.77 A, the shortest a real peptide allows over all frames
   every alpha carbon is exactly where it was given (--adjust-ca off)
   2780 peptide C-N bond(s) built over all frames, 1.018-5.651 A; 962 outside the 1.278-1.398 A that `dodo validate` accepts (916 short, 46 long). A trans peptide unit flexes to span 3.687-3.924 A between alpha carbons with exact bonds; a virtual bond outside that lands the rest in this bond
-  of 2780 virtual bond(s) built across over all frames: 270 (9.7%) a length a trans peptide spans, 374 (13.5%) that of a real cis peptide, 2136 (76.8%) a length no peptide spans
+  of 2780 virtual bond(s) built across over all frames: 270 (9.7%) a length a trans peptide spans, 1134 (40.8%) that of a real cis peptide, 1376 (49.5%) a length no peptide spans
   MORE THAN A TENTH of the virtual bonds are a length no peptide spans. Atoms were placed across them and what they make there is not a protein backbone. The alpha carbons were left as given (--adjust-ca off): the default, --adjust-ca repair, moves the ones no backbone can be built on, by the least that will do
-  188 pair(s) of atoms over all frames closer than `dodo validate` allows, which refinement and the clash polish did not clear: 25 between neighbouring residues, 163 between residues further apart. The closest is 0.72 A against a limit of 2.65, A:ALA29 CA and A:PRO127 N, in model 3 of those built
-  1533 peptide unit(s) built cis over all frames: their alpha carbons are closer than 3.30 A, too close for a trans peptide; 374 at the spacing of a real cis peptide and 1159 cis only for want of anything that fits; 45 (3%) precede a proline, as 8 in 10 real cis peptides do
-  502 of 2760 residue(s) over all frames have N-CA-C outside 94-128 degrees; at 139 of them the alpha carbons allow nothing else
+  187 pair(s) of atoms over all frames closer than `dodo validate` allows, which refinement and the clash polish did not clear: 25 between neighbouring residues, 162 between residues further apart. The closest is 0.70 A against a limit of 2.65, A:ALA29 CA and A:PRO127 N, in model 3 of those built
+  1533 peptide unit(s) built cis over all frames: their alpha carbons are closer than 3.30 A, too close for a trans peptide; 1134 at the spacing of a real cis peptide and 399 cis only for want of anything that fits; 45 (3%) precede a proline, as 8 in 10 real cis peptides do
+  522 of 2760 residue(s) over all frames have N-CA-C outside 94-128 degrees; at 139 of them the alpha carbons allow nothing else
 ```
 
 Either run exits `0` and `trace_report.ok` is true: every residue received its backbone, which is
@@ -842,9 +853,9 @@ what `ok` means. Whether the spacing was a peptide's is a property of the input,
 it and never folded into the exit status.
 
 A real protein reads differently. dnmt3a as an AlphaFold model has 93% of its links at a trans
-spacing as given, and after the default adjustment every one of them but four — which are at a
-real cis spacing, are left alone and are built cis. A handful of cis units before prolines is a
-protein; hundreds is a trace whose virtual bonds are simply too short. Its contact line reads
+spacing as given, and after the default adjustment every one of them but 15, which are cis in the
+model too and are built cis. Three are before prolines in its confident parts, and the other 12 are
+in its low-confidence tail. A handful of cis units is a protein; hundreds is a trace whose virtual bonds are simply too short. Its contact line reads
 ``no pair of atoms closer than `dodo validate` allows`` — which `--no-refine` on the same trace
 does not achieve (21 pairs, the closest two oxygens 1.41 Å apart), since clearing contacts is
 part of what refinement does.

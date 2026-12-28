@@ -69,7 +69,7 @@ Then you can install DODO in the environment!
 pip install git+https://github.com/idptools/dodo.git
 ```
 
-The base install depends on **numpy, scipy, numba, tqdm, getSequence, and sparrow**.
+The base install depends on **numpy, scipy, numba, tqdm, getSequence, xtclib, and sparrow**.
 
 ## Command line
 
@@ -457,8 +457,8 @@ print(trace_report.summary())
 trace_report.write("model_backbone.pdb")
 ```
 
-Trajectories need [xtclib](https://github.com/holehouse-lab/xtclib) (`pip install xtclib`). A chain
-is cut wherever two consecutive residues are not bonded — a gap in the numbering, or alpha carbons
+Trajectories are read and written with [xtclib](https://github.com/holehouse-lab/xtclib), which is
+installed with DODO. A chain is cut wherever two consecutive residues are not bonded — a gap in the numbering, or alpha carbons
 too far apart in every frame.
 
 **Alpha carbons no backbone can be built on are moved first, by the least that will do.** A

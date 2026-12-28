@@ -32,6 +32,9 @@ from dodo.construct.backbone_refine import (
     LINK_TRANS_SPAN,
     LINK_UNSPANNED,
     REAL_CIS_CA_CA,
+    RESIDUE_CLASS_ANY,
+    RESIDUE_CLASS_GLY,
+    RESIDUE_CLASS_PRO,
     classify_links,
     n_ca_c_reach,
     n_ca_c_window,
@@ -40,7 +43,9 @@ from dodo.construct.backbone_refine import (
 )
 from dodo.construct.ca_adjust import (
     ADJUST_LEVELS,
+    BEFORE_PROLINE,
     STRICT_ANGLE_WINDOW,
+    STRICT_PROLINE_ANGLE_MAX,
     CAAdjustment,
     adjust_alpha_carbons,
     check_adjust_level,
@@ -234,9 +239,9 @@ class TestWhatIsMovedEndsUpBuildable:
         assert (total.n_models, total.n_models_moved, total.n_unconverged) == (20, 20, 0)
         # MEASURED 0.83 A; a rebuild from one end moves atoms by tens.
         assert total.rms_shift < 1.0
-        # 374 links sit at a cis peptide's spacing by chance, and all but two have an unsound
+        # 1,134 links sit at a cis peptide's spacing by chance, and all but five have an unsound
         # link beside them.
-        assert (total.n_cis_kept, total.n_cis_refused) == (2, 372)
+        assert (total.n_cis_kept, total.n_cis_refused) == (5, 1129)
 
     def test_the_same_trace_gives_the_same_answer(self) -> None:
         ca = _scrambled(80, 3)
@@ -360,6 +365,24 @@ class TestCisPeptides:
         assert out is ca
         assert (tally.n_cis_kept, tally.n_cis_refused) == (1, 0)
 
+    @pytest.mark.parametrize("level", ["repair", "strict"])
+    @pytest.mark.parametrize("spacing", [2.72, 2.81, 2.88, 3.06, 3.12, 3.19])
+    def test_the_whole_range_of_real_cis_peptides_is_left_alone(
+        self, spacing: float, level: str
+    ) -> None:
+        """MEASURED: 243 of 247 cis peptides in 619 deposited chains are 2.70 to 3.20 A across."""
+        ca = _chain([3.81] * 6 + [spacing] + [3.81] * 7, angle=110.0)
+        out, tally = adjust_alpha_carbons(ca, _bonded(ca.shape[0]), level=level)
+        assert out is ca
+        assert (tally.n_cis_kept, tally.n_cis_refused) == (1, 0)
+
+    @pytest.mark.parametrize("spacing", [2.65, 3.25])
+    def test_a_link_just_outside_that_range_is_made_trans(self, spacing: float) -> None:
+        ca = _chain([3.81] * 6 + [spacing] + [3.81] * 7, angle=110.0)
+        out, tally = adjust_alpha_carbons(ca, _bonded(ca.shape[0]))
+        assert tally.n_cis_kept == 0
+        assert classify_links(_spacing(out))[6] == LINK_TRANS_SPAN
+
     def test_one_beside_an_unsound_link_is_made_trans(self) -> None:
         ca = self._with_cis(4.6)
         out, tally = adjust_alpha_carbons(ca, _bonded(ca.shape[0]))
@@ -373,15 +396,16 @@ class TestCisPeptides:
         assert out is ca and tally.n_cis_kept == 1
 
     def test_a_real_models_cis_prolines_are_kept(self) -> None:
-        """dnmt3a: four cis-spaced links, all with sound neighbours, among 57 unsound ones."""
+        """dnmt3a: 16 cis-spaced links, 15 with sound neighbours, all cis in the model itself."""
         trace = prepare_ca_trace(read_structure(DNMT3A))
         ca = trace.reference.xyz
         out, tally = adjust_alpha_carbons(ca, trace.bonded_to_next)
-        assert (tally.n_cis_kept, tally.n_cis_refused) == (4, 0)
+        assert (tally.n_cis_kept, tally.n_cis_refused) == (15, 1)
         before = classify_links(_spacing(ca)) == LINK_REAL_CIS
         after = classify_links(_spacing(out)) == LINK_REAL_CIS
-        assert np.array_equal(before, after) and int(before.sum()) == 4
-        assert REAL_CIS_CA_CA[0] <= _spacing(out)[before].min()
+        assert (int(before.sum()), int(after.sum())) == (16, 15)
+        assert not np.any(after & ~before)
+        assert REAL_CIS_CA_CA[0] <= _spacing(out)[after].min()
 
 
 class TestATraceThatWillNotSettle:
@@ -428,9 +452,203 @@ class TestStrict:
         assert out is not ca and tally.n_angles == 1
         assert _angles(out).max() <= STRICT_ANGLE_WINDOW[1]
 
+    def test_a_proline_is_held_to_a_narrower_angle(self) -> None:
+        """140 degrees is an angle real residues have, and one no proline does."""
+        ca = _with_angle(_chain([3.81] * 14, angle=110.0, dihedral=300.0), 7, 140.0)
+        bonded = _bonded(ca.shape[0])
+        proline = np.arange(ca.shape[0]) == 7
+        elsewhere = np.arange(ca.shape[0]) == 3
+        assert adjust_alpha_carbons(ca, bonded, level="strict")[0] is ca
+        assert adjust_alpha_carbons(ca, bonded, level="strict", prolines=elsewhere)[0] is ca
+        assert adjust_alpha_carbons(ca, bonded, level="repair", prolines=proline)[0] is ca
+        out, tally = adjust_alpha_carbons(ca, bonded, level="strict", prolines=proline)
+        assert tally.n_angles == 1 and tally.n_unconverged == 0
+        assert _angles(out)[6] <= STRICT_PROLINE_ANGLE_MAX
+
+    def test_the_build_says_which_residues_are_prolines(self) -> None:
+        """``rebuild_backbone`` reads them off the residue names."""
+        given = _ca_only(_with_angle(_chain([3.81] * 14, angle=110.0), 7, 140.0))
+        plain = rebuild_backbone(given, adjust_ca="strict", workers=1, progress=False)
+        assert plain.adjustment.n_angles == 0
+        given.residue_name[7] = "PRO"
+        report = rebuild_backbone(given, adjust_ca="strict", workers=1, progress=False)
+        assert report.adjustment.n_angles == 1
+        assert _angles(report.models[0].ca_xyz)[6] <= STRICT_PROLINE_ANGLE_MAX
+
+    def test_prolines_of_the_wrong_shape_are_refused(self) -> None:
+        with pytest.raises(InvalidParameterError, match="prolines"):
+            adjust_alpha_carbons(_helix(8), _bonded(8), prolines=np.zeros(7, dtype=bool))
+
+    def test_glycines_of_the_wrong_shape_are_refused(self) -> None:
+        with pytest.raises(InvalidParameterError, match="glycines"):
+            adjust_alpha_carbons(_helix(8), _bonded(8), glycines=np.zeros(7, dtype=bool))
+
     def test_a_helix_is_inside_it(self) -> None:
         ca = _helix(40)
         assert adjust_alpha_carbons(ca, _bonded(40), level="strict")[0] is ca
+
+
+def _twist(x: np.ndarray, first: int) -> float:
+    """Dihedral, in degrees, of the four alpha carbons about the link ``first`` to the next.
+
+    By projecting the outer two bonds on the plane across the link: not the module's own formula.
+    """
+    axis = x[first + 1] - x[first]
+    axis = axis / np.linalg.norm(axis)
+    back = x[first - 1] - x[first]
+    ahead = x[first + 2] - x[first + 1]
+    back = back - (back @ axis) * axis
+    ahead = ahead - (ahead @ axis) * axis
+    return float(np.degrees(np.arctan2(np.cross(axis, back) @ ahead, back @ ahead)))
+
+
+def _only(n: int, *residues: int) -> np.ndarray:
+    return np.isin(np.arange(n), residues)
+
+
+class TestTheLinkIntoAProline:
+    """The twist about it is the psi of the residue before, which the ring limits.
+
+    ``_chain`` counts its dihedral the other way round: it lays down a twist of 180 less it.
+    """
+
+    @pytest.mark.parametrize(
+        ("before", "residue_class", "twist"),
+        [
+            ("ALA", RESIDUE_CLASS_ANY, -30.0),
+            ("ALA", RESIDUE_CLASS_ANY, 0.0),
+            ("ALA", RESIDUE_CLASS_ANY, 100.0),
+            ("ALA", RESIDUE_CLASS_ANY, 130.0),
+            ("GLY", RESIDUE_CLASS_GLY, 100.0),
+            ("GLY", RESIDUE_CLASS_GLY, 130.0),
+            ("PRO", RESIDUE_CLASS_PRO, -30.0),
+            ("PRO", RESIDUE_CLASS_PRO, 0.0),
+            ("PRO", RESIDUE_CLASS_PRO, 100.0),
+            ("PRO", RESIDUE_CLASS_PRO, 130.0),
+        ],
+    )
+    def test_a_twist_no_real_one_has_is_turned(
+        self, before: str, residue_class: int, twist: float
+    ) -> None:
+        real = BEFORE_PROLINE[residue_class]
+        ca = _chain([3.81] * 14, angle=115.0, dihedral=180.0 - twist)
+        n = ca.shape[0]
+        assert _twist(ca, 6) == pytest.approx(twist, abs=1e-6)
+        prolines = _only(n, 7) | (_only(n, 6) if before == "PRO" else _only(n))
+        glycines = _only(n, 6) if before == "GLY" else _only(n)
+        # A coil this tight touches itself, which is another fault: keep the links near the proline.
+        ca, prolines, glycines = ca[4:10], prolines[4:10], glycines[4:10]
+        given = ca.copy()
+        out, tally = adjust_alpha_carbons(
+            ca, _bonded(6), level="strict", prolines=prolines, glycines=glycines
+        )
+        assert tally.n_twists >= 1 and tally.n_unconverged == 0
+        centre = 0.5 * sum(real.twist)
+        off = (_twist(out, 2) - centre + 180.0) % 360.0 - 180.0
+        assert abs(off) <= 0.5 * (real.twist[1] - real.twist[0]) + 1e-6
+        assert real.angle[0] - 1e-6 <= _angles(out)[1] <= real.angle[1] + 1e-6
+        low, high = trans_flex_range()
+        assert np.all((_spacing(out) >= low) & (_spacing(out) <= high))
+        np.testing.assert_array_equal(ca, given)
+
+    def test_it_is_turned_all_the_way_to_a_usual_twist(self) -> None:
+        """Stopping at the edge of what real links do would leave every one of them unusual."""
+        ca = _chain([3.81] * 5, angle=115.0, dihedral=180.0)
+        out, _ = adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=_only(6, 3))
+        low, high = BEFORE_PROLINE[RESIDUE_CLASS_ANY].usual_twist
+        assert low <= _twist(out, 2) <= high
+
+    @pytest.mark.parametrize("twist", [-60.0, -120.0, 160.0])
+    def test_an_unusual_twist_real_links_have_is_left_alone(self, twist: float) -> None:
+        ca = _chain([3.81] * 5, angle=115.0, dihedral=180.0 - twist)
+        out, tally = adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=_only(6, 3))
+        assert out is ca and tally.n_twists == 0
+
+    def test_a_cis_proline_is_left_alone(self) -> None:
+        """The windows are of trans links; a cis one turns the chain its own way."""
+        spacings = [3.81, 3.81, 2.95, 3.81, 3.81]
+        cis = _chain(spacings, angle=100.0, dihedral=50.0)
+        out, tally = adjust_alpha_carbons(cis, _bonded(6), level="strict", prolines=_only(6, 3))
+        assert out is cis and (tally.n_cis_kept, tally.n_twists) == (1, 0)
+        trans = _chain([3.81] * 5, angle=100.0, dihedral=50.0)
+        assert (
+            adjust_alpha_carbons(trans, _bonded(6), level="strict", prolines=_only(6, 3))[
+                1
+            ].n_twists
+            == 1
+        )
+
+    @pytest.mark.parametrize("spacing", [2.80, 3.20])
+    def test_nor_is_one_at_the_edges_of_what_real_cis_links_measure(self, spacing: float) -> None:
+        """A third of real cis links are outside the spacings one is BUILT cis at."""
+        ca = _chain([3.81, 3.81, spacing, 3.81, 3.81], angle=100.0, dihedral=50.0)
+        prolines = _only(6, 3)
+        assert (
+            adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=prolines)[1].n_twists == 0
+        )
+        # Beside a link that isn't sound, a spacing like that is noise and the twist is judged.
+        ca = _chain([3.81, 3.30, spacing, 3.81, 3.81], angle=115.0, dihedral=50.0)
+        assert (
+            adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=prolines)[1].n_twists == 1
+        )
+
+    def test_repair_does_not_look(self) -> None:
+        ca = _chain([3.81] * 5, angle=115.0, dihedral=50.0)
+        prolines = _only(6, 2, 3)
+        out, tally = adjust_alpha_carbons(ca, _bonded(6), level="repair", prolines=prolines)
+        assert out is ca and tally.n_twists == 0
+
+    def test_a_proline_in_a_helix_stays_there(self) -> None:
+        ca = _helix(30)
+        out, tally = adjust_alpha_carbons(
+            ca, _bonded(30), level="strict", prolines=_only(30, 10, 20, 21)
+        )
+        assert out is ca and tally.n_twists == 0
+
+    def test_a_helical_twist_at_an_extended_angle_is_not_a_helix(self) -> None:
+        """Real links have the two together or not at all."""
+        ca = _chain([3.81] * 5, angle=125.0, dihedral=130.0)
+        prolines = _only(6, 2, 3)
+        out, tally = adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=prolines)
+        # Both links into a proline have it: the one before the pair and the one inside.
+        assert tally.n_twists == 2 and tally.n_unconverged == 0
+        low, high = BEFORE_PROLINE[RESIDUE_CLASS_PRO].twist
+        assert low <= _twist(out, 2) <= high
+
+    def test_a_link_with_no_twist_is_left_alone(self) -> None:
+        """The first link, the last, and one beside a break have three alpha carbons or fewer."""
+        ca = _chain([3.81] * 5, angle=115.0, dihedral=50.0)
+        ends = adjust_alpha_carbons(ca, _bonded(6), level="strict", prolines=_only(6, 1, 5))
+        assert ends[0] is ca
+        broken = _bonded(6)
+        broken[3] = False
+        assert adjust_alpha_carbons(ca, broken, level="strict", prolines=_only(6, 3))[0] is ca
+
+    def test_the_build_reads_the_residues_and_reports_it(self) -> None:
+        given = _ca_only(_chain([3.81] * 5, angle=115.0, dihedral=180.0))
+        given.residue_name[3] = "PRO"
+        report = rebuild_backbone(given, adjust_ca="strict", workers=1, progress=False)
+        assert report.adjustment.n_twists == 1
+        assert "at 1 link(s) into a proline the chain was twisted" in report.summary()
+        given.residue_name[2] = "GLY"
+        report = rebuild_backbone(given, adjust_ca="strict", workers=1, progress=False)
+        assert report.adjustment.n_twists == 0
+
+    def test_two_tallies_add(self) -> None:
+        assert (CAAdjustment(n_twists=2) + CAAdjustment(n_twists=3)).n_twists == 5
+
+    def test_the_compiled_and_interpreted_loops_agree(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("numba")
+        ca = _scrambled(60, 11)
+        prolines = _only(60, 8, 9, 20, 33, 34, 35, 50)
+        assert ca_adjust._relax_function() is not _ca_relax.relax
+        fast, tally = adjust_alpha_carbons(ca, _bonded(60), level="strict", prolines=prolines)
+        assert tally.n_twists > 0 and tally.n_unconverged == 0
+        monkeypatch.setattr(ca_adjust._relax_function, "_cached", _ca_relax.relax)
+        slow, _ = adjust_alpha_carbons(ca, _bonded(60), level="strict", prolines=prolines)
+        assert np.max(np.abs(fast - slow)) < 1e-9
 
 
 class TestRefusals:
@@ -548,7 +766,7 @@ class TestRebuildBackboneAdjustsByDefault:
     def test_an_unbuildable_trace_is_repaired_and_the_report_says_so(self) -> None:
         given = read_structure(SYNUCLEIN).xyz
         left = rebuild_backbone(SYNUCLEIN, adjust_ca="off", workers=1, progress=False)
-        assert left.n_peptide_bonds_outside == 38 and left.n_unspanned_links == 110
+        assert left.n_peptide_bonds_outside == 38 and left.n_unspanned_links == 59
         report = rebuild_backbone(SYNUCLEIN, workers=1, progress=False)
         assert report.ok
         assert report.n_peptide_bonds_outside == 0
@@ -619,9 +837,9 @@ class TestRebuildBackboneAdjustsByDefault:
     def test_a_real_models_cis_prolines_are_still_cis(self) -> None:
         report = rebuild_backbone(DNMT3A, workers=1, progress=False)
         assert report.n_unspanned_links == 0 and report.n_peptide_bonds_outside == 0
-        assert (report.n_real_cis_links, report.diagnosis.n_built_cis_real) == (4, 4)
+        assert (report.n_real_cis_links, report.diagnosis.n_built_cis_real) == (15, 15)
         assert report.diagnosis.n_built_cis_fallback == 0
-        assert report.adjustment.n_cis_kept == 4
+        assert report.adjustment.n_cis_kept == 15
 
 
 @pytest.mark.usefixtures("_xtclib")
